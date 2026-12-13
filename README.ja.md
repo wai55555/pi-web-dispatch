@@ -1,0 +1,179 @@
+# pi-web-dispatch
+
+**外部オーケストレーターから、[PI WEB](https://github.com/Gang-of-Beads/pi-web)
+経由で固定の [Pi](https://pi.dev) セッションへ作業を送出し、構造化報告を
+機械回収する道具です。**
+
+[English](README.md) | 日本語
+
+> **非公式ツールです。** pi-web-dispatch は PI WEB、Pi、その他いかなる
+> オーケストレーター製品とも提携していません。自分で運用する PI WEB
+> インスタンスへ話しかける第三者クライアントです。
+
+送出者は任意の外部オーケストレーターで構いません。別のコーディング
+エージェントでも、個人エージェントサービスでも、スクリプトやスケジューラ
+でもよく、本ツールは特定の送出者に依存しません。生メッセージ送信との差は
+次の点です。
+
+- **宛先の固定。** 作業はプロジェクトキーで宛て、registry が各プロジェクトを
+  固定の Pi セッションと作業ディレクトリに対応付けます。記憶頼みの
+  セッションID直指定はありません。
+- **送出前確認（preflight）。** セッションの存在、idle 状態、想定モデル
+  （任意）、プロジェクトの `max_active` 上限を確認してから送ります。
+  宛先が稼働中なら割り込まずキューに入れます。
+- **冪等性。** 同一内容（プロジェクト＋base＋本文）は、前回の dispatch が
+  未終了の間は二度送りません。台帳とセッション既存メッセージの両方で
+  確認します。
+- **台帳。** すべての dispatch は追記専用 JSONL のイベント列
+  （`queued → sent → replied / blocked / unknown …`）です。状態はイベント
+  から導出し、上書き式の状態ファイルは持ちません。
+- **報告契約。** 各パッケージの末尾に構造化ブロック
+  （`status / commits / tests / decisions / unresolved`）を必須とし、
+  `collect` が機械解析します。ブロックの無い返信では状態は進みません。
+- **`/goal` モード。** 長い仕様実装向けに、ヘッダなしの `/goal <パス>`
+  メッセージを送って pi-goal 拡張を実際に発火させます。ファイル同一性
+  （sha256）の照合と、`goal_complete` からの報告回収を含みます。
+  `--save-first` は goal-package を対象マシンへ保存し、完了確認後に
+  `/goal` を送ります。
+- **fail-closed なガード。** 秘密情報らしきパターンを含む本文は拒否します。
+  結果を確認できない送信は `unknown` として記録し、自動再送しません
+  （`collect` がセッション内の dispatch id で確定させます）。未完了の
+  `/goal` があるセッションへ新しい `/goal` は重ねません。
+
+## 信頼境界（最初に読んでください）
+
+PI WEB 自体が、信頼できる利用者が私的ネットワークで使う前提です。
+ユーザーアカウントはなく、到達できる者はエージェント起動・ターミナル・
+ファイル読み書きをそのユーザーとして行えます。pi-web-dispatch の境界も
+まったく同じです。**あなたの PI WEB に対して本ツールを実行できる者は
+Pi セッションに作業をさせられますし、`--save-first` は加えてエージェント
+経由で対象マシンへファイルを書き込みます。** PI WEB は localhost、
+tailnet／VPN、SSH トンネル、認証付きリバースプロキシのいずれかの内側に
+置き、公開インターネットへ直接出さないでください。二層目として PI WEB の
+access token（下記 `PI_WEB_ACCESS_TOKEN`）の併用も検討してください。
+
+## 互換性：内部プロトコル依存、確認済みは1バージョンのみ
+
+ここで使う HTTP 経路
+（`/api/machines/local/sessions/.../operations/apply`、`/sessions/statuses`、
+`/sessions/:id/messages`、`/api/pi-web/status`）は PI WEB の内部クライアント
+プロトコルです。**文書化された公開APIではなく、安定性保証はありません。**
+PI WEB の更新で変わる可能性があります。
+
+実働確認済みは PI WEB **2.202611.10** のみです。他のバージョンでも動く
+かもしれませんが未確認です。`pi-web-dispatch doctor` が接続先のバージョンを
+表示し、確認済みでなければ警告します。新しい PI WEB バージョンに頼る前に、
+使い捨てセッションで send / collect / goal を試してください。
+
+## インストール
+
+Python 3.11 以上。実行時依存はありません（標準ライブラリのみ）。
+
+```sh
+git clone <this-repo> && cd pi-web-dispatch
+pip install .
+```
+
+インストールせずに `PYTHONPATH=src python3 -m pi_web_dispatch.cli …` でも
+動きます（モジュール直接実行も可）。
+
+## 設定
+
+設定は環境変数で行い、コマンドラインの `--base-url` / `--data-dir` が
+優先されます。
+
+| 変数 | 意味 | 既定 |
+|---|---|---|
+| `PI_WEB_BASE_URL` | PI WEB のベースURL | `http://127.0.0.1:8504` |
+| `PI_WEB_ACCESS_TOKEN` | PI WEB の access token。`Authorization: Bearer …` で送り、台帳・ログには出しません | 未設定 |
+| `PI_WEB_DISPATCH_HOME` | データディレクトリ | `$XDG_DATA_HOME/pi-web-dispatch` または `~/.local/share/pi-web-dispatch` |
+| `PI_WEB_DISPATCH_DEVICE_ID` | 生成済み device id の上書き（移行用） | 初回生成してデータディレクトリに保存 |
+
+標準のプロキシ変数（`HTTPS_PROXY` 等）は urllib が尊重します。
+
+データディレクトリには `registry.json`、`ledger.jsonl`、`queue/`、
+`packages/`、`locks/`、`state/`（seq 番号と device id）が入ります。
+[examples/registry.example.json](examples/registry.example.json) から
+始めてください。
+
+- `cwd` は **PI WEB マシン側**の作業ディレクトリ（Pi から見たパス）です。
+- `session: null` のプロジェクトは `register-session` で固定セッションを
+  一度だけ作成して記録します。`send` 中にセッションを自動作成することは
+  なく、セッションが無ければ作り直さず停止します。
+- `allowed_types` はプロジェクトが受け付ける dispatch 種別を制限します。
+- `max_active` は送信済み・未返信の上限です（既定1＝厳密に直列）。
+- `expected_model`（任意、`"provider/model-id"`）は、セッションの実モデルが
+  違う場合に送出を止めます。本ツールはモデルを切り替えません。モデルは
+  セッション側の設定に従います。
+
+## 使い方
+
+```sh
+pi-web-dispatch doctor                     # 接続とバージョンの確認
+pi-web-dispatch register-session --project demo-app
+
+# 既定は非同期：PI WEB が受理したら戻る
+pi-web-dispatch send --project demo-app --type review-fix \
+    --base <head-sha> --body-file finding.md
+
+# 構造化返信を待つ（対話利用）
+pi-web-dispatch send --project demo-app --type question \
+    --body-file question.md --wait 600
+
+pi-web-dispatch collect    # 返信を回収して台帳を進める
+pi-web-dispatch status     # 未完了の dispatch 一覧
+pi-web-dispatch flush      # idle になった宛先のキューを送る
+```
+
+オーケストレーターやスケジューラの典型ループは `collect` → `flush` →
+次の `send` の判断です。常駐プロセスはなく、すべてのコマンドは一回限りの
+プロセスで、実行間の記憶は台帳だけです。
+
+### `/goal` モード
+
+前提として、対象セッションに pi-goal 拡張が入っている必要があります。
+通常パッケージでは `[pi-dispatch]` ヘッダが先頭に付くため `/goal` が
+メッセージ先頭に来ず、拡張は発火しません（そのため通常送出で本文が
+`/goal` で始まる場合は検証エラーで止めます）。
+
+```sh
+pi-web-dispatch send --project demo-app --type spec-impl \
+    --base <head-sha> --body-file goal-package.md \
+    --goal --save-first \
+    --goal-path /home/user/projects/demo-app/goal-package.md
+```
+
+`--body-file` は goal-package のローカル控えです。`--save-first` では
+まず保存指示を送出し、その構造化完了報告を確認してから `/goal` を
+送ります。`/goal` メッセージにはローカル控えの LF 正規化 sha256 が
+埋め込まれ、エージェントは開始前に対象マシン側ファイルの一致を確認し、
+一致しなければ `status: blocked` で止まります。報告は `goal_complete` の
+summary から回収します（`goal_complete` 後は最終テキストが出ないことが
+あるため）。`goal_blocked` で終わった goal は `blocked` として回収します。
+
+### 終了コード
+
+| コード | 意味 |
+|---|---|
+| 0 | 正常（受理・重複検出・dry-run・collect/status/flush/doctor 正常） |
+| 2 | `--wait` タイムアウト。dispatch 自体は受理済みで `sent` のまま |
+| 3 | 設定エラー（未知のプロジェクト、セッション未登録・不存在、モデル不一致、未完了 `/goal`、doctor 到達不可） |
+| 4 | キュー投入（宛先 busy、`max_active` 到達、PI WEB 到達不可） |
+| 5 | 送信結果不明。`unknown` として記録し、自動再送しない |
+| 6 | パッケージ検証エラー |
+
+## 設計
+
+状態機械、報告契約、unknown を再送しない理由は
+[docs/design.md](docs/design.md) を参照してください。
+
+## 謝辞
+
+Gang of Beads contributors の [PI WEB](https://github.com/Gang-of-Beads/pi-web)
+（MIT）の上に成り立っています。本ツールは PI WEB のコードを含まず、自分で
+運用するインスタンスへ HTTP で話しかけるだけです。Pi コーディング
+エージェントプロジェクトにも感謝します。
+
+## ライセンス
+
+MIT。[LICENSE](LICENSE) を参照してください。

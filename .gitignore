@@ -1,0 +1,16 @@
+# Local runtime data (never commit a real registry, ledger, or packages)
+registry.json
+ledger.jsonl
+queue/
+packages/
+locks/
+state/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/

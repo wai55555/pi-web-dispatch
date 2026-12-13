@@ -1,0 +1,195 @@
+# pi-web-dispatch
+
+**Dispatch work from an external orchestrator to fixed [Pi](https://pi.dev)
+sessions via [PI WEB](https://github.com/Gang-of-Beads/pi-web), and collect
+structured reports mechanically.**
+
+English | [日本語](README.ja.md)
+
+> **Unofficial tool.** pi-web-dispatch is not affiliated with PI WEB, Pi, or
+> any orchestrator product. It is a third-party client that talks to a PI WEB
+> instance you run yourself.
+
+The sender can be any external orchestrator — another coding agent, a
+personal-agent service, a script, or a scheduler. pi-web-dispatch has no
+dependency on a particular one. What it adds over sending a raw message:
+
+- **Fixed destinations.** Work is addressed by project key; a registry maps
+  each project to one fixed Pi session and working directory. No sending to
+  a session id typed from memory.
+- **Preflight.** Before sending it checks that the session exists, is idle,
+  is running the expected model (optional), and is under the project's
+  `max_active` limit. If the destination is busy, the package is queued
+  instead of interrupting.
+- **Idempotency.** Identical content (project + base + body) is never sent
+  twice while a previous dispatch is unfinished, checked against both the
+  ledger and the session's existing messages.
+- **A ledger.** Every dispatch is an append-only JSONL event stream
+  (`queued → sent → replied / blocked / unknown …`). State is derived from
+  events; there is no overwrite-style state file to corrupt.
+- **A report contract.** Each package ends with a required structured block
+  (`status / commits / tests / decisions / unresolved`) that `collect`
+  parses mechanically. A reply without the block does not advance the state.
+- **`/goal` mode.** For long spec-implementation work, dispatch a headerless
+  `/goal <path>` message so the pi-goal extension actually fires, with
+  file-identity (sha256) verification and report recovery from
+  `goal_complete`. `--save-first` saves the goal package to the target
+  machine, confirms completion, and only then sends `/goal`.
+- **Fail-closed guards.** Bodies containing secret-like patterns are
+  rejected. A send whose outcome cannot be confirmed is recorded as
+  `unknown` and never resent automatically; `collect` settles it by looking
+  for the dispatch id in the session. A new `/goal` is never stacked on a
+  session with an unfinished one.
+
+## Trust boundary — read this first
+
+PI WEB itself assumes trusted users on a private network: it has no user
+accounts, and anyone who can reach it can start agents, open terminals, and
+read and write files as that user. pi-web-dispatch inherits that boundary
+exactly. **Anyone who can run this tool against your PI WEB can make your Pi
+sessions do work, and `--save-first` additionally writes a file to the
+target machine through the agent.** Keep PI WEB on localhost, a tailnet/VPN,
+an SSH tunnel, or an authenticated reverse proxy — never directly on the
+public internet — and consider enabling PI WEB's access token
+(`PI_WEB_ACCESS_TOKEN` below) as a second layer.
+
+## Compatibility: internal protocol, one verified version
+
+The HTTP routes used here (`/api/machines/local/sessions/.../operations/apply`,
+`/sessions/statuses`, `/sessions/:id/messages`, `/api/pi-web/status`) are
+PI WEB's internal client protocol. They are **not a documented public API
+and carry no stability guarantee**; a PI WEB update can change them.
+
+Verified against PI WEB **2.202611.10** only. Other versions may work, but
+have not been exercised. `pi-web-dispatch doctor` prints the version it
+finds and warns when it is not a verified one. Before relying on a new
+PI WEB version, test send / collect / goal against a disposable session.
+
+## Install
+
+Requires Python 3.11+. No runtime dependencies (standard library only).
+
+```sh
+git clone <this-repo> && cd pi-web-dispatch
+pip install .
+```
+
+Or run it without installing: `PYTHONPATH=src python3 -m pi_web_dispatch.cli …`
+(the module is also directly executable).
+
+## Configure
+
+Configuration is by environment variable, with `--base-url` / `--data-dir`
+overrides on the command line:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `PI_WEB_BASE_URL` | PI WEB base URL | `http://127.0.0.1:8504` |
+| `PI_WEB_ACCESS_TOKEN` | PI WEB access token, sent as `Authorization: Bearer …`; never written to the ledger or logs | unset |
+| `PI_WEB_DISPATCH_HOME` | data directory | `$XDG_DATA_HOME/pi-web-dispatch` or `~/.local/share/pi-web-dispatch` |
+| `PI_WEB_DISPATCH_DEVICE_ID` | override the generated device id (migration use) | generated once, stored in the data directory |
+
+Standard proxy variables (`HTTPS_PROXY` etc.) are honored by urllib.
+
+The data directory holds `registry.json`, `ledger.jsonl`, `queue/`,
+`packages/`, `locks/`, and `state/` (sequence numbers and the device id).
+Start from [examples/registry.example.json](examples/registry.example.json):
+
+```json
+{
+  "projects": {
+    "demo-app": {
+      "repo": "example/demo-app",
+      "cwd": "/home/user/projects/demo-app",
+      "session": null,
+      "session_policy": "fixed",
+      "allowed_types": ["review-fix", "spec-impl", "research", "question"],
+      "max_active": 1
+    }
+  }
+}
+```
+
+- `cwd` is the working directory **on the PI WEB machine**, as Pi sees it.
+- `session: null` plus `register-session` creates the fixed session once and
+  records its id. Sessions are never created automatically during `send`,
+  and a missing session stops the dispatch instead of being recreated.
+- `allowed_types` restricts which dispatch types a project accepts.
+- `max_active` caps sent-but-unanswered dispatches per project (default 1:
+  strictly serial).
+- `expected_model` (optional, `"provider/model-id"`) stops a dispatch when
+  the session is running a different model. The tool never switches models;
+  the model follows the session's own settings.
+
+## Use
+
+```sh
+pi-web-dispatch doctor                     # connectivity + version check
+pi-web-dispatch register-session --project demo-app
+
+# Asynchronous by default: returns once PI WEB accepts the package
+pi-web-dispatch send --project demo-app --type review-fix \
+    --base <head-sha> --body-file finding.md
+
+# Wait for the structured reply (interactive use)
+pi-web-dispatch send --project demo-app --type question \
+    --body-file question.md --wait 600
+
+pi-web-dispatch collect    # collect replies, advance the ledger
+pi-web-dispatch status     # unfinished dispatches
+pi-web-dispatch flush      # send queued packages whose destination is idle
+```
+
+A typical loop for an orchestrator or scheduler: `collect`, then `flush`,
+then decide what to `send` next. There is no daemon; every command is a
+one-shot process, and the ledger is the only memory between runs.
+
+### `/goal` mode
+
+Prerequisite: the pi-goal extension must be installed for the target
+session. A normal package cannot start a goal — its `[pi-dispatch]` header
+means `/goal` is not at the start of the message and the extension never
+fires (a body starting with `/goal` in a normal dispatch is therefore
+rejected as a validation error).
+
+```sh
+pi-web-dispatch send --project demo-app --type spec-impl \
+    --base <head-sha> --body-file goal-package.md \
+    --goal --save-first \
+    --goal-path /home/user/projects/demo-app/goal-package.md
+```
+
+`--body-file` is your local copy of the goal package. With `--save-first`
+the tool first dispatches a save instruction, waits for its structured
+completion report, and only then sends `/goal`. The `/goal` message embeds
+the LF-normalized sha256 of the local copy; the agent must verify the file
+on the target machine matches before starting, and stop with
+`status: blocked` if it does not. The report is collected from the
+`goal_complete` summary (final text may not appear after `goal_complete`),
+and a goal ending in `goal_blocked` is collected as `blocked`.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | ok (accepted, duplicate detected, dry-run, collect/status/flush/doctor ok) |
+| 2 | `--wait` timed out; the dispatch was accepted and stays `sent` |
+| 3 | configuration error (unknown project, unregistered/missing session, model mismatch, active `/goal`, doctor unreachable) |
+| 4 | queued (destination busy, `max_active` reached, or PI WEB unreachable) |
+| 5 | send outcome unknown; recorded as `unknown`, never resent automatically |
+| 6 | package validation error |
+
+## Design
+
+See [docs/design.md](docs/design.md) for the state machine, the report
+contract, and why unknown sends are never resent.
+
+## Acknowledgements
+
+Built on [PI WEB](https://github.com/Gang-of-Beads/pi-web) by the Gang of
+Beads contributors (MIT). This tool contains no PI WEB code; it only speaks
+HTTP to an instance you run. Thanks also to the Pi coding agent project.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

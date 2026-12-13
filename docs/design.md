@@ -1,0 +1,255 @@
+# pi-web-dispatch design
+
+pi-web-dispatch turns ad-hoc message sending into a reusable tool: an
+external orchestrator (any agent, script, or scheduler) dispatches work
+packages to fixed Pi sessions through PI WEB, and collects structured
+reports mechanically. It was built for a review loop in which an
+orchestrator reviews pull requests and sends fix instructions to Pi, but
+nothing in the design is specific to that use.
+
+## Goals and non-goals
+
+Goals:
+
+- Resolve destinations (project → Pi session / working directory) in one
+  place, so work cannot go to the wrong session.
+- Make a pre-send state check mandatory (is Pi busy? is a human using the
+  session? is it running the expected model?).
+- Fix the package format, and validate before sending.
+- Record dispatches in a ledger and collect replies separately from sending,
+  so neither depends on anyone's memory.
+- Structurally prevent double sends, misdelivery, and resending a dispatch
+  whose outcome is unknown.
+
+Non-goals:
+
+- The tool writes no code and nothing to GitHub; that is Pi's side of the work.
+- It does not guarantee the correctness of Pi's replies; verification is the
+  orchestrator's review step.
+- It does not modify PI WEB. It speaks HTTP to an instance the user runs,
+  using PI WEB's internal client protocol (see "Compatibility" in the README).
+
+## PI WEB surface used
+
+- Create session: `POST /api/machines/local/sessions` (body: `cwd`)
+- Read messages: `GET /api/machines/local/sessions/<id>/messages?cwd=...`
+- Send: `POST /api/machines/local/sessions/<id>/operations/apply`
+  - body: `{cwd, deviceId, ackedThrough, operations: [{kind: "message",
+    seq, clientMessageId, text, sentAt}]}`
+  - `seq` is a per-device sequence number kept by this tool. If it drifts,
+    the response's `standing.appliedThrough` resynchronizes it (up to 4 tries).
+- Read statuses: `GET /api/machines/local/sessions/statuses`
+  → `{sessionId, isStreaming, activity.phase, model}`
+- Version: `GET /api/pi-web/status` (used by `doctor`)
+
+These routes are PI WEB's internal client protocol, not a documented public
+API. Verified against PI WEB 2.202611.10 only.
+
+## Layout
+
+A single CLI (Python standard library only) plus data files in a data
+directory (`--data-dir` / `PI_WEB_DISPATCH_HOME`, default
+`$XDG_DATA_HOME/pi-web-dispatch` or `~/.local/share/pi-web-dispatch`):
+
+```
+<data-dir>/
+  registry.json   destination table (maintained by hand)
+  ledger.jsonl    dispatch ledger (append-only, one event per line)
+  queue/          packages waiting to send (busy destination, etc.)
+  packages/       copies of sent packages, per dispatch_id
+  locks/          per-session exclusion locks
+  state/          seq numbers and the generated device id
+```
+
+Subcommands:
+
+- `send`: validate the package, run preflight, dispatch. Asynchronous by
+  default: returns once PI WEB accepts the package. `--wait N` waits for the
+  structured reply (interactive use).
+- `collect`: check uncollected dispatches against the session's messages and
+  advance the ledger.
+- `status`: list unfinished dispatches.
+- `flush`: send queued packages whose destination is now idle.
+- `register-session`: create a project's fixed session once and record it.
+- `doctor`: connectivity and PI WEB version check.
+
+There is no daemon. A scheduler or orchestrator loop runs `collect`, then
+`flush`, then decides the next `send`. The ledger is the only memory between
+runs.
+
+## Registry
+
+```json
+{
+  "projects": {
+    "<project-key>": {
+      "repo": "<owner>/<name>",
+      "cwd": "/path/on/the/pi-web/machine",
+      "session": "<session-id or null>",
+      "session_policy": "fixed",
+      "allowed_types": ["review-fix", "spec-impl", "research", "question"],
+      "max_active": 1,
+      "expected_model": "provider/model-id"
+    }
+  }
+}
+```
+
+- Dispatches are addressed by project key only; raw session ids are not a
+  normal input. A project not in the registry cannot be sent to.
+- `session_policy: fixed` with `max_active: 1` is the intended default: one
+  fixed session per project, strictly serial. Sessions are created only by
+  `register-session`, never implicitly during `send`, and a missing session
+  stops the dispatch rather than being recreated — the fixed-session
+  assumption breaking should be loud, not papered over.
+- `expected_model` is optional. When set, a session running a different
+  model stops the dispatch. The tool never switches models.
+
+## Package format
+
+A normal dispatch is a fixed structure: header, body, report-contract footer.
+
+```
+[pi-dispatch] id:<dispatch_id> type:<type> project:<key> base:<sha> hash:<hash12>
+---
+<body: background, target, rationale, acceptance criteria, prohibitions>
+---
+Report contract: ...
+  [pi-dispatch-report] id:<dispatch_id>
+  status: done | partial | blocked
+  commits: <sha, ...> | none
+  tests: <summary of tests run and their results> | not-run
+  decisions: <finding-id>=adopted | <finding-id>=rejected:<reason>, separated by ; | none
+  unresolved: <remaining items, separated by ;> | none
+```
+
+- `dispatch_id` is a random 16-hex id. The idempotency key is separate: a
+  content hash over project + base + body.
+- `decisions` is where Pi reports, per finding, whether a suggestion sent as
+  a proposal was adopted or rejected with a reason.
+- `collect` advances a dispatch to `replied` only when this block is present
+  with a single status value. The contract template itself
+  (`status: done | partial | blocked`) is never mistaken for a reply.
+- Bodies containing secret-like patterns (common token/key shapes) are
+  rejected before sending. Credentials do not belong in packages.
+
+## Send flow
+
+1. Validate the package (type allowed for the project, non-empty body, no
+   secret-like patterns; a body starting with `/goal` is rejected in normal
+   mode because the header prevents the extension from firing).
+2. Idempotency check against the ledger, then against the destination
+   session's existing messages (hash marker). Identical unfinished content
+   is not sent again.
+3. Preflight: session registered and existing, expected model matches,
+   session idle, unfinished count below `max_active`. Busy or full means
+   queue, not interrupt.
+4. Take the per-session lock, read seq state, send via `operations/apply`.
+   Seq drift resynchronizes from `standing.appliedThrough`. Seq state is
+   written atomically (tmp + rename).
+5. On `applied`, record `sent` in the ledger and keep a copy of the package.
+6. If the outcome cannot be confirmed, record `unknown` and **do not
+   resend**. The next `collect` settles it by looking for the dispatch id in
+   the session. An unknown send may or may not have landed; resending risks
+   doing the work twice, while the session transcript is ground truth.
+
+PI WEB unreachable at send time queues the package instead of failing, so a
+scheduler loop can simply retry on its next cycle.
+
+## State machine and ledger
+
+The ledger is append-only JSONL; state is derived from events (the last
+event for a dispatch is its state). There is no overwrite-style state file.
+
+```
+drafted → queued → sent → replied → verified → closed
+branches: blocked (needs a decision), unknown (outcome unconfirmed),
+          cancelled
+```
+
+- `replied`: `collect` found the structured report for the dispatch id.
+- `verified` / `closed` are for the orchestrator's own bookkeeping after it
+  has checked the actual artifacts (pushed head, test results). Pi's
+  self-report alone never advances a dispatch that far.
+- `blocked` dispatches are never resent automatically; they go back to a
+  human or to the orchestrator's judgement.
+
+## `/goal` mode
+
+A normal package cannot start a goal: the `[pi-dispatch]` header means
+`/goal` is not at the start of the message and the pi-goal extension never
+fires. Goal mode therefore sends a headerless standalone message:
+
+```
+/goal Read <goal-path> and complete the work exactly as instructed there.
+
+Before starting, verify that the sha256 of <goal-path> (newlines normalized
+to LF) equals <hash>. If the file is missing or does not match, do not
+start work; write status: blocked with the reason in the summary and stop.
+
+On completion, include the following structured block ... in the
+goal_complete summary (not in final text). ...
+[pi-dispatch-report] id:<dispatch_id>
+...
+(hash:<hash12>)
+```
+
+Design points, each from an observed failure mode:
+
+- The extension does not read the file; the path becomes the objective and
+  the agent reads the file itself. So file identity must be verified by the
+  agent against a hash the tool embeds — a forgotten save, a stale file, or
+  a copy mismatch stops the goal before work starts, instead of relying on
+  the sender's memory.
+- The report goes into the `goal_complete` summary, because final assistant
+  text may not appear after `goal_complete`. `collect` and `--wait` check
+  assistant text and `goal_complete` tool results. A `Goal complete` text
+  carrying the dispatch id but no structured block is still collected as
+  `done` with its summary, so a format slip does not lose the report.
+- Inability to complete is reported as `status: blocked` in the summary and
+  ends the goal; otherwise the continuation loop would retry forever.
+  A goal ending via `goal_blocked` is likewise collected as `blocked`.
+- A new `/goal` is never sent to a session with an unfinished goal
+  (including one in `goal_wait`); queued goal packages are held at `flush`
+  the same way. Detection correlates Goal mode injections (`<goal_id>`)
+  with `goal_complete` / `goal_blocked` calls.
+- `--save-first` folds the two-step dance (save the goal package to the
+  target machine, confirm, then send `/goal`) into one command. If saving
+  is queued, fails, or its completion report cannot be confirmed, `/goal`
+  is not sent; rerunning resumes, with the already-saved package passing
+  via duplicate detection.
+- The ledger records `mode: goal` and `goal_path`, preserved through
+  queue → flush. The body file is hashed and validated but not sent; the
+  content hash includes the goal path, so goal and normal dispatches of the
+  same body are distinct.
+- Prerequisite: the pi-goal extension is installed for the target session.
+  The model follows the session's settings; `expected_model` is the guard.
+
+## Error handling
+
+| Situation | Handling |
+|---|---|
+| PI WEB unreachable | Queue the package; retry next cycle |
+| Session busy / human using it | Queue; do not interrupt |
+| Session does not exist | Stop and report; never recreate automatically |
+| Model differs from `expected_model` | Stop; nothing sent |
+| Unfinished `/goal` in session | Stop (send) / hold (flush) |
+| `apply` not `applied` | Resync seq up to the limit, then `unknown` |
+| Send outcome unconfirmed | No resend; `collect` settles by dispatch id |
+| Pi does not reply for a long time | State stays `sent`; no automatic nudging |
+| Reply lacks the structured block | State does not advance |
+
+Exit codes are part of the interface; see the README table.
+
+## Security scope
+
+- Destinations are limited to projects in the registry.
+- The tool writes nothing to GitHub and holds no credentials of its own.
+  The optional PI WEB access token comes from the environment and is never
+  written to the ledger or logs.
+- The trust boundary is PI WEB's: trusted users on a private network.
+  Anyone who can run this tool against a PI WEB instance can make its Pi
+  sessions work, and `--save-first` writes a file on the target machine
+  through the agent. See "Trust boundary" in the README.
+- Data files (registry, ledger, packages) stay on the orchestrator side;
+  nothing is installed on the target machine by this tool itself.

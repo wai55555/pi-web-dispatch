@@ -1,0 +1,29 @@
+{
+  "projects": {
+    "demo-app": {
+      "allowed_types": [
+        "review-fix",
+        "spec-impl",
+        "research",
+        "question"
+      ],
+      "cwd": "/home/user/projects/demo-app",
+      "max_active": 1,
+      "repo": "example/demo-app",
+      "session": null,
+      "session_policy": "fixed"
+    },
+    "docs-site": {
+      "allowed_types": [
+        "spec-impl",
+        "question"
+      ],
+      "cwd": "/home/user/projects/docs-site",
+      "expected_model": "provider-a/model-x",
+      "max_active": 1,
+      "repo": "example/docs-site",
+      "session": "replace-with-a-session-id",
+      "session_policy": "fixed"
+    }
+  }
+}
