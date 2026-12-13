@@ -157,6 +157,7 @@ pi-web-dispatch collect
 ## Use
 
 ```sh
+pi-web-dispatch --version                  # print the version
 pi-web-dispatch doctor                     # connectivity + version check
 pi-web-dispatch register-session --project demo-app
 

@@ -141,6 +141,7 @@ pi-web-dispatch collect
 ## 使い方
 
 ```sh
+pi-web-dispatch --version                  # バージョンを表示
 pi-web-dispatch doctor                     # 接続とバージョンの確認
 pi-web-dispatch register-session --project demo-app
 
