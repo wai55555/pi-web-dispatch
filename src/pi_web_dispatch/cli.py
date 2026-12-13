@@ -52,6 +52,8 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+from . import __version__
+
 # ---------------------------------------------------------------- pi-web connection
 DEFAULT_BASE_URL = "http://127.0.0.1:8504"
 MACHINE = "local"
@@ -991,6 +993,8 @@ def build_parser():
     ap.add_argument("--data-dir", default=None,
                     help="data directory (default: $PI_WEB_DISPATCH_HOME or "
                          "$XDG_DATA_HOME/pi-web-dispatch)")
+    ap.add_argument("--version", action="version",
+                    version=f"pi-web-dispatch {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("send", help="dispatch a work package")
