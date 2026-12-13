@@ -10,9 +10,10 @@ English | [日本語](README.ja.md)
 > any orchestrator product. It is a third-party client that talks to a PI WEB
 > instance you run yourself.
 
-The sender can be any external orchestrator — another coding agent, a
-personal-agent service, a script, or a scheduler. pi-web-dispatch has no
-dependency on a particular one. What it adds over sending a raw message:
+The sender can be any external orchestrator — for example Muse, Codex,
+Claude Code, or Grok Build — or simply a script or a scheduler.
+pi-web-dispatch has no dependency on a particular one, and is not affiliated
+with any of them. What it adds over sending a raw message:
 
 - **Fixed destinations.** Work is addressed by project key; a registry maps
   each project to one fixed Pi session and working directory. No sending to
