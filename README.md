@@ -122,6 +122,38 @@ Start from [examples/registry.example.json](examples/registry.example.json):
   the session is running a different model. The tool never switches models;
   the model follows the session's own settings.
 
+## Quick start: paste this to your orchestrator
+
+If your orchestrator can run shell commands — Muse, Codex, Claude Code, Grok Build, or similar — paste this prompt to it, filling in the placeholders:
+
+```text
+Set up pi-web-dispatch so you can dispatch work to my Pi sessions through PI WEB.
+
+1. Clone https://github.com/wai55555/pi-web-dispatch and run `pip install .` in it.
+2. My PI WEB is at <PI_WEB_BASE_URL> (for example http://127.0.0.1:8504, or a tailnet/VPN URL). If it requires an access token, ask me for it and pass it as PI_WEB_ACCESS_TOKEN; never print the token.
+3. Run `pi-web-dispatch doctor` with PI_WEB_BASE_URL set, and show me the result.
+4. Create the registry in the data directory from examples/registry.example.json, with one project: key <PROJECT_KEY>, cwd <WORKSPACE_PATH_ON_THE_PI_WEB_MACHINE>. Then run `pi-web-dispatch register-session --project <PROJECT_KEY>`.
+5. Send a first test dispatch of type `question` asking the Pi session to report its working directory and current git branch, wait for the structured reply, and show it to me.
+
+Rules: keep max_active at 1 unless I say otherwise. If a send outcome is unknown, never resend it; run `pi-web-dispatch collect` first. Before any long spec-implementation dispatch, show me the package you are about to send.
+```
+
+Prefer to set it up yourself? The same steps as shell commands:
+
+```sh
+git clone https://github.com/wai55555/pi-web-dispatch
+cd pi-web-dispatch && pip install .
+export PI_WEB_BASE_URL=http://127.0.0.1:8504   # your PI WEB URL
+# export PI_WEB_ACCESS_TOKEN=...               # only if your PI WEB requires one
+pi-web-dispatch doctor
+mkdir -p ~/.local/share/pi-web-dispatch
+cp examples/registry.example.json ~/.local/share/pi-web-dispatch/registry.json
+# edit registry.json: project key and cwd (the path as Pi sees it)
+pi-web-dispatch register-session --project demo-app
+pi-web-dispatch send --project demo-app --type question --body-file question.md --wait 600
+pi-web-dispatch collect
+```
+
 ## Use
 
 ```sh

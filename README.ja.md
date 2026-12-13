@@ -106,6 +106,38 @@ pip install .
   違う場合に送出を止めます。本ツールはモデルを切り替えません。モデルは
   セッション側の設定に従います。
 
+## クイックスタート：オーケストレーターに貼る
+
+Muse、Codex、Claude Code、Grok Build など、シェルコマンドを実行できるオーケストレーターを使っている場合は、プレースホルダを埋めて次のプロンプトをそのまま貼ってください。
+
+```text
+pi-web-dispatch を導入して、PI WEB 経由で私の Pi セッションへ作業を送出できるようにしてください。
+
+1. https://github.com/wai55555/pi-web-dispatch を clone し、その中で `pip install .` を実行する。
+2. 私の PI WEB は <PI_WEB_BASE_URL> にあります（例: http://127.0.0.1:8504、または tailnet/VPN の URL）。access token が必要な場合は私に聞き、PI_WEB_ACCESS_TOKEN として渡すこと。トークンを表示しないこと。
+3. PI_WEB_BASE_URL を設定して `pi-web-dispatch doctor` を実行し、結果を見せる。
+4. examples/registry.example.json を基にデータディレクトリへ registry を作る。プロジェクトは1件で、キー <PROJECT_KEY>、cwd は <PI_WEB側マシンでのワークスペースパス>。続けて `pi-web-dispatch register-session --project <PROJECT_KEY>` を実行する。
+5. 最初のテストとして type `question` の送出を1件送り、Pi セッションに作業ディレクトリと現在の git ブランチを報告させ、構造化された返信を待って見せる。
+
+規則: 私が言わない限り max_active は 1 のままにすること。送信結果が unknown になったら決して再送せず、まず `pi-web-dispatch collect` を実行すること。長い仕様実装の送出の前には、送ろうとしているパッケージを私に見せること。
+```
+
+自分で導入する場合は、同じ手順をシェルコマンドで実行できます。
+
+```sh
+git clone https://github.com/wai55555/pi-web-dispatch
+cd pi-web-dispatch && pip install .
+export PI_WEB_BASE_URL=http://127.0.0.1:8504   # あなたの PI WEB の URL
+# export PI_WEB_ACCESS_TOKEN=...               # PI WEB が token を要求する場合のみ
+pi-web-dispatch doctor
+mkdir -p ~/.local/share/pi-web-dispatch
+cp examples/registry.example.json ~/.local/share/pi-web-dispatch/registry.json
+# registry.json を編集する: プロジェクトキーと cwd（Pi から見たパス）
+pi-web-dispatch register-session --project demo-app
+pi-web-dispatch send --project demo-app --type question --body-file question.md --wait 600
+pi-web-dispatch collect
+```
+
 ## 使い方
 
 ```sh
