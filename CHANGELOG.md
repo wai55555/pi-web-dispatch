@@ -20,7 +20,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failures, and `status`/`collect`/`flush` show dispatch ages and the
   occupying dispatch when held.
 - Report blocks written with `id=<dispatch_id>` are now collected, not
-  just `id:<dispatch_id>`.
+  just `id:<dispatch_id>`; `--wait` returns them too.
+- Abandonment grace is measured from the latest available evidence
+  (last activity, dispatch message, tail assistant, or state record), so
+  a just-sent dispatch is never settled as no-report. Aborted immediate
+  settling also respects pending work and later user turns, and
+  same-goal continuation injections are matched by goal id when known.
+- Terminal `abandoned`/`cancelled` content may be resent, including when
+  the duplicate's session is absent from statuses. `unknown` confirmation
+  is restricted to dispatch user messages and reports, and a sent
+  dispatch whose message has disappeared is settled after grace.
+  `flush` refreshes states after an unknown outcome so `max_active` is
+  enforced. Ledger transition races return the actual ledger state.
+- Abandonment evidence records the dispatch message entry id/timestamp
+  and queue-lost queued time/elapsed age.
 
 ## [0.1.0] - 2026-12-13
 

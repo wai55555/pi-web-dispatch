@@ -181,20 +181,26 @@ project's `max_active` slot forever, blocking every queued dispatch behind
 it. `collect` settles such dispatches into the terminal `abandoned` state,
 but only on conclusive evidence:
 
-- **aborted**: the session is idle, the dispatch is the last user turn
-  (goal auto-continuation injections do not count), the tail assistant
-  message has `stopReason: aborted`, and there is no structured report.
-  Settles immediately. A session absent from the statuses list is not
-  loaded in PI WEB and cannot be running; failing to fetch statuses at
-  all settles nothing.
+- **aborted**: the session is idle with nothing pending (not compacting,
+  not running bash, no pending/queued messages), the dispatch is the last
+  user turn (same-goal auto-continuation injections do not count), no user
+  message follows the tail assistant message, the tail assistant message
+  has `stopReason: aborted`, and there is no structured report. Settles
+  immediately. A session absent from the statuses list is not loaded in
+  PI WEB and cannot be running; failing to fetch statuses at all settles
+  nothing.
 - **no-report**: the turn ended without the structured block (including
-  work abandoned after an abort followed by later turns). Requires an
-  idle session with nothing pending, no unfinished `/goal`, and 30
-  minutes since last activity. During the grace period `collect` warns.
-  A report block written with `id=<dispatch_id>` instead of
-  `id:<dispatch_id>` is still collected as a report.
-- **undelivered**: an `unknown` dispatch whose id never appeared in the
-  session, idle, 30 minutes after the unknown record.
+  work abandoned after an abort followed by later turns), or the dispatch
+  message disappeared from the session. Requires an idle session with
+  nothing pending, no unfinished `/goal`, and 30 minutes since the latest
+  available evidence (last activity, dispatch message timestamp, tail
+  assistant timestamp, or the dispatch state record). During the grace
+  period `collect` warns. A report block written with
+  `id=<dispatch_id>` instead of `id:<dispatch_id>` is still collected as a
+  report.
+- **undelivered**: an `unknown` dispatch whose id never appeared in a
+  dispatch user message or structured report, idle, 30 minutes after the
+  unknown record.
 - **queue-lost**: a `queued` dispatch whose queue file is gone (it was
   invalidated or cleaned up). A queue file in a terminal state is never
   sent by `flush`.
@@ -269,8 +275,9 @@ Design points, each from an observed failure mode:
 | Unfinished `/goal` in session | Stop (send) / hold (flush) |
 | `apply` not `applied` | Resync seq up to the limit, then `unknown` |
 | Send outcome unconfirmed | No resend; `collect` settles by dispatch id |
-| Pi does not reply for a long time | State stays `sent`; no automatic nudging |
+| Pi does not reply for a long time | State stays `sent` during the 30-minute grace; then `abandoned` (no-report); no automatic nudging |
 | Reply lacks the structured block | State does not advance during the 30-minute grace; then `abandoned` (no-report) |
+| Dispatch message missing from session history | `abandoned` (no-report) once idle and the grace elapses |
 | Session stopped mid-dispatch (aborted) | `abandoned` (aborted) once idle; slot freed |
 | `unknown` and dispatch never reached the session | `abandoned` (undelivered) after 30 minutes |
 | Queue file missing for a `queued` dispatch | `abandoned` (queue-lost); terminal queue files are never sent |

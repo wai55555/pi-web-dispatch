@@ -738,8 +738,7 @@ def wait_for_reply(session, cwd, dispatch_id, wait_seconds):
                     if msg.get("role") not in ("assistant", "toolResult"):
                         continue
                     txt = message_text(msg)
-                    if f"id:{dispatch_id}" in txt and (
-                            parse_report(txt, dispatch_id)
+                    if (parse_report(txt, dispatch_id)
                             or parse_goal_report(txt, dispatch_id)):
                         return txt
         except Exception:
@@ -790,7 +789,9 @@ def _is_goal_injection(msg, dispatch_id, goal_id):
     gid = GOAL_ID_RE.search(txt)
     if not gid:
         return False
-    return gid.group(1) == goal_id or dispatch_id in txt
+    if goal_id:
+        return gid.group(1) == goal_id
+    return dispatch_id in txt
 
 
 def _session_idle(status_entry, status_absent=False):
@@ -856,6 +857,9 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
     if state == "queued":
         if queue_file_exists is False:
             evidence["queue_file_exists"] = False
+            evidence["queued_at"] = st.get("state_ts")
+            if st.get("state_ts") is not None:
+                evidence["queued_age_seconds"] = int(now - st["state_ts"])
             return abandoned("queue-lost", "queue file is gone; abandoning")
         return keep("queued")
 
@@ -864,6 +868,9 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
 
     idx = _dispatch_message_index(msgs, did)
     evidence["dispatch_message_index"] = idx
+    if idx is not None:
+        evidence["dispatch_entry_id"] = msgs[idx].get("entryId")
+        evidence["dispatch_timestamp"] = msgs[idx].get("timestamp")
 
     # unknown and the id is nowhere in the session: undelivered check
     if state == "unknown" and idx is None:
@@ -879,16 +886,38 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
         return warn(f"unknown unconfirmed, in grace period ({fmt_age(now - state_ts)})")
 
     if idx is None:
-        return warn("dispatch message not found in session")
+        # The dispatch message is no longer in the session history. Do not
+        # warn forever: settle it after the grace period, measured from the
+        # latest available evidence (last activity or the sent record time).
+        if not _idle_guards_ok(status_entry, status_absent):
+            return keep("awaiting reply (session not idle)")
+        candidates = [parse_ts(status_entry.get("lastActivityAt"))
+                      if status_entry else None,
+                      st.get("state_ts")]
+        times = [t for t in candidates if t is not None]
+        if not times:
+            return warn("dispatch message not found; no time evidence; not abandoning")
+        last_activity = max(times)
+        evidence["idle_seconds"] = int(now - last_activity)
+        if now - last_activity >= GRACE_SECONDS:
+            return abandoned("no-report",
+                             "dispatch message not found in session and grace elapsed; abandoning")
+        return warn(f"dispatch message not found, in grace period "
+                    f"(idle {fmt_age(now - last_activity)})")
 
     goal_id = goal_dispatch_map(msgs).get(did)
     later_user = any(
         m.get("role") == "user" and not _is_goal_injection(m, did, goal_id)
         for m in msgs[idx + 1:])
-    tail_assistant = next(
-        (m for m in reversed(msgs[idx + 1:]) if m.get("role") == "assistant"),
+    tail_idx = next(
+        (i for i in range(len(msgs) - 1, idx, -1)
+         if msgs[i].get("role") == "assistant"),
         None)
+    tail_assistant = msgs[tail_idx] if tail_idx is not None else None
+    user_after_tail = tail_idx is not None and any(
+        m.get("role") == "user" for m in msgs[tail_idx + 1:])
     evidence["later_user_turn"] = later_user
+    evidence["user_after_tail"] = user_after_tail
     evidence["active_goal_id"] = active_goal_id(msgs)
     evidence["tail_stop_reason"] = tail_assistant.get("stopReason") \
         if tail_assistant else None
@@ -899,11 +928,13 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
     evidence["tail_timestamp"] = tail_assistant.get("timestamp") \
         if tail_assistant else None
 
-    # Strict segment rule: the dispatch is the last user turn and the tail
-    # assistant message was aborted, so no report can ever arrive
-    if (not later_user and tail_assistant is not None
+    # Strict segment rule: the dispatch is the last user turn, no user
+    # message (including a goal continuation) follows the tail, the tail
+    # assistant message was aborted, and the session has nothing pending
+    if (not later_user and not user_after_tail
+            and tail_assistant is not None
             and tail_assistant.get("stopReason") == "aborted"
-            and _session_idle(status_entry, status_absent)):
+            and _idle_guards_ok(status_entry, status_absent)):
         return abandoned("aborted", "session was stopped (aborted); abandoning")
 
     # Turn ended without a report (including abandonment after an abort
@@ -912,17 +943,26 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
         return keep("awaiting reply (session not idle)")
     if active_goal_id(msgs) is not None:
         return keep("unfinished /goal in session; not abandoning")
-    last_activity = parse_ts(status_entry.get("lastActivityAt")) \
-        if status_entry else None
-    if last_activity is None and msgs:
-        last_activity = parse_ts(msgs[-1].get("timestamp"))
-    if last_activity is None:
+    candidates = [parse_ts(status_entry.get("lastActivityAt"))
+                  if status_entry else None,
+                  parse_ts(msgs[idx].get("timestamp")),
+                  parse_ts(tail_assistant.get("timestamp"))
+                  if tail_assistant else None,
+                  st.get("state_ts")]
+    times = [t for t in candidates if t is not None]
+    if not times:
         return warn("last activity time unknown; not abandoning")
+    last_activity = max(times)
     evidence["idle_seconds"] = int(now - last_activity)
     if now - last_activity >= GRACE_SECONDS:
         return abandoned("no-report",
                          "turn ended without a report and grace elapsed; abandoning")
     return warn(f"ended without report, in grace period (idle {fmt_age(now - last_activity)})")
+
+
+def _ledger_state(dispatch_id, default):
+    """Current ledger state, used when a conditional transition loses a race."""
+    return derive_states(read_ledger()).get(dispatch_id, {}).get("state", default)
 
 
 def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
@@ -949,7 +989,7 @@ def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
                      "detected_by": detected_by},
                     expected_states=("queued",)):
                 return "abandoned", decision["note"]
-            return cur, "already settled by another run"
+            return _ledger_state(did, cur), "already settled by another run"
         return cur, decision["note"]
 
     if msgs is None:
@@ -966,14 +1006,24 @@ def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
         status_absent = session not in statuses
 
     if cur == "unknown":
-        texts = [message_text(m) for m in msgs]
-        if any(re.search(rf"id[:=]{re.escape(did)}", t) for t in texts):
-            append_ledger_if_current(did, st["project"], session, "sent",
-                                     {"confirmed_by": detected_by},
-                                     expected_states=("unknown",))
-            cur = "sent"
-            st = dict(st, state="sent")
-            notes.append("settled unknown->sent")
+        # Confirm unknown->sent only when the id appears in a dispatch user
+        # message or in a structured report. An incidental mention in other
+        # text must not strand the dispatch in sent without its user message.
+        user_has_id = any(
+            m.get("role") == "user"
+            and re.search(rf"id[:=]{re.escape(did)}", message_text(m))
+            for m in msgs)
+        if user_has_id or find_report(msgs, did):
+            if append_ledger_if_current(
+                    did, st["project"], session, "sent",
+                    {"confirmed_by": detected_by},
+                    expected_states=("unknown",)):
+                cur = "sent"
+                st = dict(st, state="sent")
+                notes.append("settled unknown->sent")
+            else:
+                return (_ledger_state(did, cur),
+                        "already settled by another run")
         else:
             decision = classify_dispatch(
                 st, msgs, status_entry, now, status_absent=status_absent)
@@ -985,21 +1035,25 @@ def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
                          "detected_by": detected_by},
                         expected_states=("unknown",)):
                     return "abandoned", decision["note"]
-                return cur, "already settled by another run"
+                return _ledger_state(did, cur), "already settled by another run"
             return cur, decision["note"]
 
     report = find_report(msgs, did)
     if report:
-        append_ledger_if_current(did, st["project"], session, "replied",
-                                 {"report": report},
-                                 expected_states=("sent", "unknown"))
+        if not append_ledger_if_current(
+                did, st["project"], session, "replied",
+                {"report": report},
+                expected_states=("sent", "unknown")):
+            return _ledger_state(did, cur), "already settled by another run"
         cur = "replied"
         notes.append(f"status={report.get('status')} "
                      f"decisions={report.get('decisions')}")
         if report.get("status") == "blocked":
-            append_ledger_if_current(did, st["project"], session, "blocked",
-                                     {"report": report},
-                                     expected_states=("replied",))
+            if not append_ledger_if_current(
+                    did, st["project"], session, "blocked",
+                    {"report": report},
+                    expected_states=("replied",)):
+                return _ledger_state(did, cur), "already settled by another run"
             cur = "blocked"
         return cur, " ".join(notes)
 
@@ -1014,7 +1068,7 @@ def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
                 expected_states=("sent", "unknown")):
             notes.append(decision["note"])
             return "abandoned", " ".join(notes)
-        return cur, "already settled by another run"
+        return _ledger_state(did, cur), "already settled by another run"
     notes.append(decision["note"])
     return cur, " ".join(notes)
 
@@ -1073,8 +1127,10 @@ def cmd_send(args):
     dup = find_duplicate(states, content_hash)
     if dup and dup.get("state") in ("sent", "unknown") and not args.dry_run:
         try:
-            entry = fetch_statuses().get(proj.get("session"))
-            if _session_idle(entry):
+            statuses = fetch_statuses()
+            dup_session = dup.get("session") or proj.get("session")
+            entry = statuses.get(dup_session)
+            if dup_session not in statuses or _session_idle(entry):
                 reconcile_project_blockers(registry, args.project, "send")
         except Exception:
             pass
@@ -1152,9 +1208,18 @@ def cmd_send(args):
     except Exception:
         msgs = []
     if any(f"hash:{content_hash[:12]}" in message_text(m) for m in msgs):
-        print(f"DUPLICATE: a package with the same hash is already in the session"
-              f" (hash={content_hash[:12]})")
-        return 0
+        # Same content in an abandoned/cancelled dispatch may be resent.
+        # Keep the session check when the ledger has no record of the hash
+        # (e.g. ledger loss) or the matching dispatch is not terminal in a
+        # resendable state.
+        resendable = any(
+            s.get("content_hash") == content_hash
+            and s.get("state") in ("abandoned", "cancelled")
+            for s in states.values())
+        if not resendable:
+            print(f"DUPLICATE: a package with the same hash is already in the session"
+                  f" (hash={content_hash[:12]})")
+            return 0
 
     # Never stack a new /goal on a session with an unfinished one
     if args.goal:
@@ -1353,6 +1418,7 @@ def cmd_flush(args):
             print(f"flush: sent {meta['dispatch_id']}")
         else:
             qf.unlink()
+            states = derive_states(read_ledger())
             print(f"flush: {meta['dispatch_id']} became unknown (not resent)")
     return 0
 

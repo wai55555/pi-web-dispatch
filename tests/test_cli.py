@@ -1,7 +1,9 @@
 """Tests for pi-web-dispatch. No real pi-web traffic: `call` is replaced
 with a fake transport."""
+import datetime
 import json
 import sys
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -674,7 +676,9 @@ def test_classify_no_report_grace():
 def test_classify_no_report_without_time_evidence_keeps():
     msgs = _dispatch_msgs(tail_stop="stop", tail_ts=None)
     msgs[0].pop("timestamp", None)
-    d = pd.classify_dispatch(_state(), msgs, _idle_status(None), NOW)
+    st = _state()
+    st["state_ts"] = None
+    d = pd.classify_dispatch(st, msgs, _idle_status(None), NOW)
     assert d["action"] in ("warn", "keep")
 
 
@@ -836,3 +840,303 @@ def test_status_shows_age(env, capsys):
     assert pd.main(["status"]) == 0
     out = capsys.readouterr().out
     assert "age" in out.splitlines()[0]
+
+
+# ---------------------------------------------------------------- review fixes
+def _append_old_event(env, did, event, age_seconds, detail=None):
+    ts = time.time() - age_seconds
+    rec = {"ts": datetime.datetime.fromtimestamp(
+               ts, datetime.timezone.utc).isoformat(),
+           "dispatch_id": did, "project": "demo-app", "session": "sess-1",
+           "event": event, "detail": detail or {}}
+    with open(env["tmp"] / "ledger.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def test_classify_no_report_grace_starts_at_latest_evidence():
+    did = "d" * 16
+    # Old lastActivityAt but a recent dispatch message: must not abandon yet.
+    msgs = [_msg("user", f"[pi-dispatch] id:{did} type:review-fix", ts=NOW - 600),
+            _msg("assistant", "working", ts=NOW - 650, stopReason="stop",
+                 entryId="e-tail")]
+    d = pd.classify_dispatch(_state(), msgs, _idle_status(NOW - 7200), NOW)
+    assert d["action"] == "warn"
+    assert d["reason_code"] is None
+    # After 30 minutes from the dispatch message, it abandons.
+    msgs[0]["timestamp"] = int((NOW - 1801) * 1000)
+    msgs[1]["timestamp"] = int((NOW - 1801) * 1000)
+    d = pd.classify_dispatch(_state(), msgs, _idle_status(NOW - 7200), NOW)
+    assert d["action"] == "abandoned"
+    assert d["reason_code"] == "no-report"
+
+
+def test_classify_no_report_grace_uses_recent_state_ts():
+    did = "d" * 16
+    msgs = [_msg("user", f"[pi-dispatch] id:{did} type:review-fix", ts=NOW - 7200),
+            _msg("assistant", "working", ts=NOW - 7200, stopReason="stop")]
+    d = pd.classify_dispatch(_state(state_ts=NOW - 600), msgs,
+                             _idle_status(NOW - 7200), NOW)
+    assert d["action"] == "warn"
+
+
+@pytest.mark.parametrize("status_kw", [
+    {"isStreaming": True},
+    {"isCompacting": True},
+    {"isBashRunning": True},
+    {"pendingMessageCount": 1},
+    {"queuedMessages": [{"text": "x"}]},
+])
+def test_classify_aborted_respects_idle_guards(status_kw):
+    d = pd.classify_dispatch(_state(), _dispatch_msgs(),
+                             _idle_status(**status_kw), NOW)
+    assert d["action"] == "keep"
+
+
+def test_classify_aborted_not_immediate_when_goal_injection_follows_tail():
+    did = "d" * 16
+    gid = "123e4567-e89b-12d3-a456-426614174003"
+    msgs = [_msg("user", f"[pi-dispatch] id:{did} type:review-fix", ts=NOW - 7200),
+            _msg("assistant", "working", ts=NOW - 3600, stopReason="aborted",
+                 entryId="e-tail"),
+            _msg("user", GOAL_INJECTION.format(did=did, gid=gid), ts=NOW - 3500)]
+    d = pd.classify_dispatch(_state(), msgs, _idle_status(NOW - 600), NOW)
+    assert d["action"] != "abandoned"
+    assert d.get("reason_code") != "aborted"
+
+
+def test_is_goal_injection_requires_goal_match_when_known():
+    did = "d" * 16
+    other = GOAL_INJECTION.format(did=did, gid="123e4567-e89b-12d3-a456-426614174004")
+    msg = _msg("user", other)
+    assert pd._is_goal_injection(msg, did, "123e4567-e89b-12d3-a456-426614174005") is False
+    assert pd._is_goal_injection(msg, did, None) is True
+    same = _msg("user", GOAL_INJECTION.format(
+        did="0" * 16, gid="123e4567-e89b-12d3-a456-426614174005"))
+    assert pd._is_goal_injection(
+        same, did, "123e4567-e89b-12d3-a456-426614174005") is True
+
+
+def test_classify_later_other_goal_injection_is_a_user_turn():
+    did = "d" * 16
+    gid_a = "123e4567-e89b-12d3-a456-426614174006"
+    gid_b = "123e4567-e89b-12d3-a456-426614174007"
+    msgs = [_msg("user", f"[pi-dispatch] id:{did} type:review-fix", ts=NOW - 7200),
+            _msg("user", GOAL_INJECTION.format(did=did, gid=gid_a), ts=NOW - 7100),
+            _msg("user", f"<goal_id>\n{gid_b}\n</goal_id> note {did}", ts=NOW - 600),
+            _msg("assistant", "working", ts=NOW - 600, stopReason="stop")]
+    d = pd.classify_dispatch(_state(), msgs, _idle_status(NOW - 600), NOW)
+    assert d["evidence"]["later_user_turn"] is True
+
+
+def test_send_after_abandoned_allows_same_content_resend(env):
+    assert pd.main(send_args(env["body"])) == 0
+    did = _sent_dispatch_id(env)
+    env["fake"].messages["sess-1"].append(
+        {"role": "assistant", "content": [{"type": "text", "text": "working"}],
+         "stopReason": "aborted", "entryId": "e-abort"})
+    env["fake"].statuses["sess-1"] = _idle_status()
+    assert pd.main(["collect"]) == 0
+    states = pd.derive_states(pd.read_ledger())
+    assert states[did]["state"] == "abandoned"
+    assert env["fake"].apply_count == 1
+    assert pd.main(send_args(env["body"])) == 0
+    assert env["fake"].apply_count == 2
+    states = pd.derive_states(pd.read_ledger())
+    assert states[did]["state"] == "abandoned"
+    assert any(s["dispatch_id"] != did and s["state"] == "sent"
+               for s in states.values())
+
+
+def test_send_settles_duplicate_when_session_absent_from_statuses(env):
+    assert pd.main(send_args(env["body"])) == 0
+    did = _sent_dispatch_id(env)
+    env["fake"].messages["sess-1"].append(
+        {"role": "assistant", "content": [{"type": "text", "text": "working"}],
+         "stopReason": "aborted", "entryId": "e-abort"})
+    env["fake"].statuses.pop("sess-1")
+    assert pd.main(send_args(env["body"])) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "abandoned"
+    assert env["fake"].apply_count == 2
+
+
+def test_session_hash_check_remains_when_ledger_has_no_record(env):
+    assert pd.main(send_args(env["body"])) == 0
+    (env["tmp"] / "ledger.jsonl").unlink()
+    assert pd.main(send_args(env["body"])) == 0
+    assert env["fake"].apply_count == 1
+
+
+def test_collect_unknown_incidental_id_abandons_after_grace(env):
+    did = "b" * 16
+    _append_old_event(env, did, "unknown", 3600,
+                      {"content_hash": "h" * 64, "base": "b", "type": "review-fix"})
+    env["fake"].messages["sess-1"] = [
+        _msg("assistant", f"mentioned id:{did} in passing")]
+    env["fake"].statuses["sess-1"] = _idle_status(time.time() - 3600)
+    assert pd.main(["collect"]) == 0
+    st = pd.derive_states(pd.read_ledger())[did]
+    assert st["state"] == "abandoned"
+    assert pd.read_ledger()[-1]["detail"]["reason_code"] == "undelivered"
+
+
+def test_collect_sent_missing_message_abandons_after_grace(env):
+    did = "c" * 16
+    _append_old_event(env, did, "sent", 3600,
+                      {"content_hash": "h" * 64, "base": "b", "type": "review-fix"})
+    env["fake"].messages["sess-1"] = [_msg("assistant", "some old reply")]
+    env["fake"].statuses["sess-1"] = _idle_status(time.time() - 3600)
+    assert pd.main(["collect"]) == 0
+    st = pd.derive_states(pd.read_ledger())[did]
+    assert st["state"] == "abandoned"
+    assert pd.read_ledger()[-1]["detail"]["reason_code"] == "no-report"
+
+
+def test_classify_sent_missing_message_in_grace_warns():
+    did = "c" * 16
+    d = pd.classify_dispatch(_state(state_ts=NOW - 600), [],
+                             _idle_status(NOW - 600), NOW)
+    assert d["action"] == "warn"
+
+
+def test_flush_first_unknown_counts_against_max_active(env, monkeypatch):
+    calls = []
+
+    def fake_apply(session, cwd, text):
+        calls.append(text)
+        return "unknown"
+
+    monkeypatch.setattr(pd, "apply_message", fake_apply)
+    pd.queue_package("1" * 16, "demo-app", {"session": "sess-1"},
+                     "review-fix", "b", "h" * 64,
+                     "[pi-dispatch] id:" + "1" * 16 + " body1", "max_active")
+    pd.queue_package("2" * 16, "demo-app", {"session": "sess-1"},
+                     "review-fix", "b", "h" * 64,
+                     "[pi-dispatch] id:" + "2" * 16 + " body2", "max_active")
+    assert pd.main(["flush"]) == 0
+    states = pd.derive_states(pd.read_ledger())
+    assert states["1" * 16]["state"] == "unknown"
+    assert states["2" * 16]["state"] == "queued"
+    assert len(calls) == 1
+
+
+def test_wait_for_reply_accepts_equals_form(env, monkeypatch):
+    did = "a" * 16
+    env["fake"].messages["sess-1"].append(
+        _msg("assistant", REPORT.format(did=did).replace("id:", "id=", 1)))
+    env["fake"].set_idle("sess-1")
+    monkeypatch.setattr(pd.time, "sleep", lambda _: None)
+    reply = pd.wait_for_reply("sess-1", "/home/user/projects/demo-app", did, 10)
+    assert reply is not None
+    assert "status: done" in reply
+
+
+def test_collect_report_wins_over_aborted_tail(env):
+    did = _seed_sent(env)
+    env["fake"].messages["sess-1"] = [
+        _msg("user", f"[pi-dispatch] id:{did} type:review-fix", ts=NOW - 7200),
+        {"role": "assistant",
+         "content": [{"type": "text", "text": REPORT.format(did=did)}],
+         "stopReason": "aborted", "entryId": "e-tail"}]
+    env["fake"].statuses["sess-1"] = _idle_status()
+    assert pd.main(["collect"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "replied"
+
+
+def test_collect_same_goal_injection_not_counted_as_later_turn(env):
+    did = _seed_sent(env)
+    gid = "123e4567-e89b-12d3-a456-426614174008"
+    env["fake"].messages["sess-1"] = [
+        _msg("user", f"[pi-dispatch] id:{did} type:review-fix", ts=NOW - 7200),
+        _msg("user", GOAL_INJECTION.format(did=did, gid=gid), ts=NOW - 7100),
+        {"role": "assistant", "content": [{"type": "text", "text": "working"}],
+         "stopReason": "aborted", "entryId": "e-tail"}]
+    env["fake"].statuses["sess-1"] = _idle_status()
+    assert pd.main(["collect"]) == 0
+    st = pd.derive_states(pd.read_ledger())[did]
+    assert st["state"] == "abandoned"
+    last = [e for e in pd.read_ledger() if e["dispatch_id"] == did][-1]
+    assert last["detail"]["reason_code"] == "aborted"
+    assert last["detail"]["evidence"]["later_user_turn"] is False
+
+
+def test_collect_unknown_confirmed_then_aborted_terminal_same_run(env):
+    did = "9" * 16
+    pd.append_ledger(did, "demo-app", "sess-1", "unknown",
+                     {"content_hash": "h" * 64, "base": "b", "type": "review-fix"})
+    env["fake"].messages["sess-1"] = _dispatch_msgs(did=did)
+    env["fake"].statuses["sess-1"] = _idle_status()
+    assert pd.main(["collect"]) == 0
+    st = pd.derive_states(pd.read_ledger())[did]
+    assert st["state"] == "abandoned"
+    assert pd.read_ledger()[-1]["detail"]["reason_code"] == "aborted"
+
+
+def test_collect_statuses_absent_settles_aborted(env):
+    did = _seed_sent(env)
+    env["fake"].messages["sess-1"] = _dispatch_msgs(did=did)
+    env["fake"].statuses.pop("sess-1")
+    assert pd.main(["collect"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "abandoned"
+
+
+def test_collect_statuses_fetch_failure_settles_nothing(env, monkeypatch):
+    did = _seed_sent(env)
+    env["fake"].messages["sess-1"] = _dispatch_msgs(did=did)
+
+    def fail():
+        raise RuntimeError("pi-web down")
+
+    monkeypatch.setattr(pd, "fetch_statuses", fail)
+    assert pd.main(["collect"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "sent"
+
+
+def test_flush_never_sends_abandoned_queue_file(env):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    did = _sent_dispatch_id(env)
+    pd.append_ledger(did, "demo-app", "sess-1", "abandoned", {})
+    env["fake"].set_idle("sess-1")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    assert not list((env["tmp"] / "queue").glob("*.json"))
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "abandoned"
+
+
+def test_classify_evidence_includes_dispatch_message_and_queue_age():
+    did = "d" * 16
+    msgs = _dispatch_msgs(tail_stop="stop")
+    msgs[0]["entryId"] = "e-dispatch"
+    msgs[0]["timestamp"] = int((NOW - 600) * 1000)
+    d = pd.classify_dispatch(_state(), msgs, _idle_status(NOW - 600), NOW)
+    assert d["evidence"]["dispatch_entry_id"] == "e-dispatch"
+    assert d["evidence"]["dispatch_timestamp"] == int((NOW - 600) * 1000)
+    qst = _state(state="queued", state_ts=NOW - 120)
+    qd = pd.classify_dispatch(qst, [], None, NOW, queue_file_exists=False)
+    assert qd["action"] == "abandoned"
+    assert qd["evidence"]["queued_at"] == NOW - 120
+    assert qd["evidence"]["queued_age_seconds"] == 120
+
+
+def test_reconcile_returns_actual_state_on_transition_race(env):
+    proj = {"session": "sess-1", "cwd": "/home/user/projects/demo-app"}
+    did = "e" * 16
+    pd.append_ledger(did, "demo-app", "sess-1", "abandoned",
+                     {"reason_code": "no-report"})
+    st = {"dispatch_id": did, "project": "demo-app", "session": "sess-1",
+          "state": "sent", "state_ts": NOW - 7200}
+    msgs = [_msg("user", f"[pi-dispatch] id:{did}", ts=NOW - 7200),
+            _msg("assistant", REPORT.format(did=did))]
+    state, _ = pd.reconcile_dispatch(st, proj, "collect", now=NOW, msgs=msgs,
+                                     statuses={})
+    assert state == "abandoned"
+    did2 = "e2" * 8
+    pd.append_ledger(did2, "demo-app", "sess-1", "abandoned",
+                     {"reason_code": "no-report"})
+    st2 = {"dispatch_id": did2, "project": "demo-app", "session": "sess-1",
+           "state": "unknown", "state_ts": NOW - 7200}
+    msgs2 = [_msg("user", f"[pi-dispatch] id:{did2}", ts=NOW - 7200)]
+    state2, _ = pd.reconcile_dispatch(st2, proj, "collect", now=NOW,
+                                      msgs=msgs2, statuses={})
+    assert state2 == "abandoned"
