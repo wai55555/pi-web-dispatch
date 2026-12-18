@@ -35,6 +35,12 @@ Claude Code、Grok Build、あるいは単なるスクリプトやスケジュ�
   （sha256）の照合と、`goal_complete` からの報告回収を含みます。
   `--save-first` は goal-package を対象マシンへ保存し、完了確認後に
   `/goal` を送ります。
+- **abandoned 終端化。** セッションが途中で止められた、報告なしでターンが
+  終わった、送信が届いていなかった、といった dispatch は放置すると
+  `max_active` の枠を永久占有します。`collect`（および idle なのに
+  詰まった `flush`／`send`）が、証拠が揃ったものを終端状態 `abandoned`
+  へ遷移させます。abort は即時、報告なし・未達は30分の猶予後で、理由と
+  根拠は台帳に残ります。
 - **fail-closed なガード。** 秘密情報らしきパターンを含む本文は拒否します。
   結果を確認できない送信は `unknown` として記録し、自動再送しません
   （`collect` がセッション内の dispatch id で確定させます）。未完了の

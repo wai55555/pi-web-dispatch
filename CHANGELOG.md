@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Abandonment settling: dispatches whose report can never arrive (session
+  stopped mid-dispatch, turn ended without the structured report, send
+  never delivered, queue file lost) are settled into the new terminal
+  `abandoned` state with reason and evidence recorded in the ledger,
+  instead of holding their project's `max_active` slot forever. Aborted
+  tails settle immediately; missing reports and undelivered sends settle
+  after a 30-minute grace period. `flush`/`send` settle the occupying
+  dispatch when idle yet blocked, `collect` isolates per-dispatch
+  failures, and `status`/`collect`/`flush` show dispatch ages and the
+  occupying dispatch when held.
+- Report blocks written with `id=<dispatch_id>` are now collected, not
+  just `id:<dispatch_id>`.
+
 ## [0.1.0] - 2026-12-13
 
 First public release.

@@ -36,6 +36,14 @@ with any of them. What it adds over sending a raw message:
   file-identity (sha256) verification and report recovery from
   `goal_complete`. `--save-first` saves the goal package to the target
   machine, confirms completion, and only then sends `/goal`.
+- **Abandonment settling.** If a session is stopped mid-dispatch, a turn
+  ends without the structured report, or a send never arrived, the
+  dispatch would otherwise hold its `max_active` slot forever. `collect`
+  (and `flush`/`send` when idle yet blocked) settles such dispatches into
+  the terminal `abandoned` state once the evidence is conclusive — an
+  aborted tail settles immediately, a missing report or undelivered send
+  after a 30-minute grace period — recording the reason and evidence in
+  the ledger.
 - **Fail-closed guards.** Bodies containing secret-like patterns are
   rejected. A send whose outcome cannot be confirmed is recorded as
   `unknown` and never resent automatically; `collect` settles it by looking
