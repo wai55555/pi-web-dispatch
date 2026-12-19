@@ -22,7 +22,6 @@ def test_version_flag_matches_dunder_version(capsys):
         assert exc.code == 0
     out = capsys.readouterr().out.strip()
     assert out == f"pi-web-dispatch {__version__}"
-    assert out == "pi-web-dispatch 0.1.0"
 
 
 def test_pyproject_has_no_static_version():
