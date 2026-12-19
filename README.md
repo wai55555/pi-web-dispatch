@@ -30,12 +30,24 @@ with any of them. What it adds over sending a raw message:
   events; there is no overwrite-style state file to corrupt.
 - **A report contract.** Each package ends with a required structured block
   (`status / commits / tests / decisions / unresolved`) that `collect`
-  parses mechanically. A reply without the block does not advance the state.
+  parses mechanically. A reply without the block does not advance the state
+  during the grace period; once the grace elapses it is settled as
+  `abandoned` (no-report).
 - **`/goal` mode.** For long spec-implementation work, dispatch a headerless
   `/goal <path>` message so the pi-goal extension actually fires, with
   file-identity (sha256) verification and report recovery from
   `goal_complete`. `--save-first` saves the goal package to the target
   machine, confirms completion, and only then sends `/goal`.
+- **Abandonment settling.** If a session is stopped mid-dispatch, a turn
+  ends without the structured report, a send never arrived, or a queued
+  package lost its queue file, the dispatch would otherwise hold its
+  `max_active` slot forever. `collect` (and `flush`/`send` when idle yet
+  blocked) settles such dispatches into the terminal `abandoned` state
+  once the evidence is conclusive — an aborted tail settles immediately,
+  a missing report, missing dispatch message, or undelivered send after a
+  30-minute grace period, and a `queued` dispatch whose queue file is gone
+  immediately (`queue-lost`) — recording the reason and evidence in the
+  ledger.
 - **Fail-closed guards.** Bodies containing secret-like patterns are
   rejected. A send whose outcome cannot be confirmed is recorded as
   `unknown` and never resent automatically; `collect` settles it by looking
