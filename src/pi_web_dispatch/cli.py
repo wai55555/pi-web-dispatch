@@ -889,8 +889,11 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
         # The dispatch message is no longer in the session history. Do not
         # warn forever: settle it after the grace period, measured from the
         # latest available evidence (last activity or the sent record time).
+        evidence["active_goal_id"] = active_goal_id(msgs)
         if not _idle_guards_ok(status_entry, status_absent):
             return keep("awaiting reply (session not idle)")
+        if active_goal_id(msgs) is not None:
+            return keep("unfinished /goal in session; not abandoning")
         candidates = [parse_ts(status_entry.get("lastActivityAt"))
                       if status_entry else None,
                       st.get("state_ts")]
@@ -1212,10 +1215,11 @@ def cmd_send(args):
         # Keep the session check when the ledger has no record of the hash
         # (e.g. ledger loss) or the matching dispatch is not terminal in a
         # resendable state.
-        resendable = any(
-            s.get("content_hash") == content_hash
-            and s.get("state") in ("abandoned", "cancelled")
-            for s in states.values())
+        same_hash = [s for s in states.values()
+                     if s.get("content_hash") == content_hash]
+        resendable = bool(same_hash) and all(
+            s.get("state") in ("abandoned", "cancelled")
+            for s in same_hash)
         if not resendable:
             print(f"DUPLICATE: a package with the same hash is already in the session"
                   f" (hash={content_hash[:12]})")

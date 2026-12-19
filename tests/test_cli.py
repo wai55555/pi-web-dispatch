@@ -1140,3 +1140,31 @@ def test_reconcile_returns_actual_state_on_transition_race(env):
     state2, _ = pd.reconcile_dispatch(st2, proj, "collect", now=NOW,
                                       msgs=msgs2, statuses={})
     assert state2 == "abandoned"
+
+
+def test_classify_missing_dispatch_message_respects_active_goal():
+    did = "d" * 16
+    gid = "123e4567-e89b-12d3-a456-426614174009"
+    msgs = [_msg("user", GOAL_INJECTION.format(did="e" * 16, gid=gid),
+                 ts=NOW - 3600)]
+    st = _state(state_ts=NOW - 7200)
+    d = pd.classify_dispatch(st, msgs, _idle_status(NOW - 7200), NOW)
+    assert d["action"] != "abandoned"
+    assert d["evidence"]["active_goal_id"] == gid
+
+
+def test_send_session_hash_blocks_when_any_same_hash_is_closed(env, capsys):
+    body_text = env["body"].read_text(encoding="utf-8")
+    content_hash = pd.compute_content_hash("demo-app", "abc1234", body_text)
+    pd.append_ledger("1" * 16, "demo-app", "sess-1", "abandoned",
+                     {"content_hash": content_hash, "base": "abc1234",
+                      "type": "review-fix"})
+    pd.append_ledger("2" * 16, "demo-app", "sess-1", "closed",
+                     {"content_hash": content_hash, "base": "abc1234",
+                      "type": "review-fix"})
+    env["fake"].messages["sess-1"].append(
+        _msg("user", f"[pi-dispatch] hash:{content_hash[:12]}"))
+    rc = pd.main(send_args(env["body"]))
+    assert rc == 0
+    assert env["fake"].apply_count == 0
+    assert "DUPLICATE" in capsys.readouterr().out

@@ -27,7 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   settling also respects pending work and later user turns, and
   same-goal continuation injections are matched by goal id when known.
 - Terminal `abandoned`/`cancelled` content may be resent, including when
-  the duplicate's session is absent from statuses. `unknown` confirmation
+  the duplicate's session is absent from statuses, but only if every
+  ledger dispatch with the same content hash is abandoned/cancelled; a
+  closed dispatch still blocks resending. `unknown` confirmation
   is restricted to dispatch user messages and reports, and a sent
   dispatch whose message has disappeared is settled after grace.
   `flush` refreshes states after an unknown outcome so `max_active` is
