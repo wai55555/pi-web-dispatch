@@ -116,7 +116,7 @@ def test_build_package_header_and_footer():
     # The report-contract footer carries the structured block (incl. decisions)
     assert "[pi-dispatch-report] id:deadbeefcafe1234" in pkg
     assert "decisions:" in pkg
-    assert "status: done | partial | blocked" in pkg
+    assert "status: <exactly one of done|partial|blocked>" in pkg
 
 
 def test_content_hash_stable_and_base_sensitive():
@@ -1001,7 +1001,7 @@ def test_classify_sent_missing_message_in_grace_warns():
 def test_flush_first_unknown_counts_against_max_active(env, monkeypatch):
     calls = []
 
-    def fake_apply(session, cwd, text):
+    def fake_apply(session, cwd, text, **kw):
         calls.append(text)
         return "unknown"
 
@@ -1168,3 +1168,71 @@ def test_send_session_hash_blocks_when_any_same_hash_is_closed(env, capsys):
     assert rc == 0
     assert env["fake"].apply_count == 0
     assert "DUPLICATE" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- steer
+def test_send_steer_bypasses_busy_queue(env, monkeypatch):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    seen = {}
+    real_call = env["fake"].__call__
+
+    def spy(method, path, body=None):
+        if path.endswith("/operations/apply"):
+            seen["op"] = body["operations"][0]
+        return real_call(method, path, body)
+
+    monkeypatch.setattr(pd, "call", spy)
+    rc = pd.main(send_args(env["body"]) + ["--steer"])
+    assert rc == 0
+    assert seen["op"]["streamingBehavior"] == "steer"
+    assert "[pi-dispatch-steer]" in seen["op"]["text"]
+    states = pd.derive_states(pd.read_ledger())
+    st = next(iter(states.values()))
+    assert st["state"] == "steered"
+    assert st["state"] in pd.TERMINAL_STATES
+    assert pd.active_count(states, "demo-app") == 0
+
+
+def test_send_steer_rejects_goal_and_wait(env):
+    assert pd.main(send_args(env["body"]) + ["--steer", "--goal",
+                                              "--goal-path", "/x/y.md"]) == 6
+    assert pd.main(send_args(env["body"]) + ["--steer", "--wait", "10"]) == 6
+
+
+def test_collect_ignores_steered(env):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"]) + ["--steer"]) == 0
+    assert pd.main(["collect"]) == 0
+    st = next(iter(pd.derive_states(pd.read_ledger()).values()))
+    assert st["state"] == "steered"
+
+
+# ------------------------------------------------------- status normalization
+def _report_text(status_line, extra="commits: abc1234\ntests: ok"):
+    return f"[pi-dispatch-report] id:0123456789abcdef\nstatus: {status_line}\n{extra}\n"
+
+
+def test_parse_report_status_synonyms():
+    for raw, want in [("completed", "done"), ("complete", "done"),
+                      ("success", "done"), ("DONE", "done"),
+                      ("failed", "blocked"), ("error", "blocked"),
+                      ("in-progress", "partial")]:
+        rep = pd.parse_report(_report_text(raw), "0123456789abcdef")
+        assert rep is not None and rep["status"] == want, raw
+
+
+def test_parse_report_template_echo_rejected():
+    assert pd.parse_report(_report_text("done | partial | blocked"),
+                            "0123456789abcdef") is None
+
+
+def test_parse_report_unknown_status_salvaged_as_partial():
+    rep = pd.parse_report(_report_text("mostly-ok"), "0123456789abcdef")
+    assert rep["status"] == "partial"
+    assert rep["status_raw"] == "mostly-ok"
+
+
+def test_report_template_states_single_choice():
+    assert "exactly one of" in pd.REPORT_BLOCK_SPEC

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `send --steer`: deliver a correction to a running session immediately,
+  bypassing the busy/`max_active` queue via PI WEB's
+  `streamingBehavior: "steer"`. Recorded as the terminal `steered` state;
+  no report contract and no `max_active` slot.
+
+### Fixed
+
+- Report `status` synonyms (`completed`, `failed`, …) are normalized
+  instead of being discarded, and an unknown status with other report
+  fields present is collected as `partial` (original kept in
+  `status_raw`), so finished work is not settled as report-less. The
+  contract template now states the status is exactly one value.
+
 ## [0.2.0] - 2026-12-19
 
 ### Added

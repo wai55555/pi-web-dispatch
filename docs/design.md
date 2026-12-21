@@ -284,6 +284,24 @@ Design points, each from an observed failure mode:
 
 Exit codes are part of the interface; see the README table.
 
+## Steer corrections and status normalization
+
+`send --steer` bypasses the busy/`max_active` queue and applies the
+message with `streamingBehavior: "steer"`, so a correction joins the
+running turn at the next injection point (on an idle session it is a
+normal prompt). The message carries no report contract — the correction
+is absorbed into the running turn's final report — and the ledger event
+is the terminal `steered` state, occupying no slot. `--goal`,
+`--save-first`, and `--wait` cannot be combined with `--steer`.
+Idempotency and secret checks match a normal send.
+
+Report parsing normalizes `status` synonyms (`completed`/`success` →
+`done`, `failed`/`error` → `blocked`, `in-progress` → `partial`); the
+contract template copied verbatim (choice notation) is still rejected.
+An unknown status with other report fields present is collected as
+`partial` with the original in `status_raw`, so finished work is never
+settled as report-less over a wording variant.
+
 ## Security scope
 
 - Destinations are limited to projects in the registry.

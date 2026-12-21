@@ -195,10 +195,10 @@ def save_registry(registry):
 
 # ---------------------------------------------------------------- ledger
 EVENTS = ("drafted", "queued", "sent", "replied", "verified",
-          "blocked", "unknown", "cancelled", "closed", "abandoned")
+          "blocked", "unknown", "cancelled", "closed", "abandoned", "steered")
 # "abandoned" is the automatic terminal state settled by collect/flush/send
 # when a report can no longer arrive; "cancelled" remains manual/user.
-TERMINAL_STATES = ("closed", "cancelled", "abandoned")
+TERMINAL_STATES = ("closed", "cancelled", "abandoned", "steered")
 
 
 @contextlib.contextmanager
@@ -350,7 +350,7 @@ SECRET_PATTERNS = [
 
 REPORT_BLOCK_SPEC = """\
   [pi-dispatch-report] id:{dispatch_id}
-  status: done | partial | blocked
+  status: <exactly one of done|partial|blocked>
   commits: <sha, ...> | none
   tests: <summary of tests run and their results> | not-run
   decisions: <finding-id>=adopted | <finding-id>=rejected:<reason>, separated by ; | none
@@ -400,6 +400,18 @@ def build_package(dispatch_id, dtype, project, base, content_hash, body):
         + REPORT_BLOCK_SPEC.format(dispatch_id=dispatch_id)
     )
     return f"{header}\n---\n{body.rstrip()}\n---\n{footer}\n"
+
+
+def build_steer_message(dispatch_id, project, content_hash, body):
+    """Interruption/correction message. No report contract: the correction
+    is absorbed into the running turn's final report."""
+    return (f"[pi-dispatch-steer] id:{dispatch_id} project:{project} "
+            f"hash:{content_hash[:12]}\n"
+            "[steer correction] This instruction corrects work in progress. "
+            "It takes priority over the current work; switch immediately "
+            "where they conflict. No structured report is needed for this "
+            "message itself.\n---\n"
+            + body.rstrip() + "\n")
 
 
 def validate_goal_path(goal_path):
@@ -497,7 +509,7 @@ def save_seq(state):
 
 
 # ---------------------------------------------------------------- sending
-def apply_message(session, cwd, text):
+def apply_message(session, cwd, text, streaming_behavior=None):
     """Send one message via operations/apply. Returns "applied" | "unknown".
 
     Seq state is read/written under a per-session lock. On communication
@@ -520,7 +532,9 @@ def apply_message(session, cwd, text):
                                    "cwd": cwd, "deviceId": device_id(), "ackedThrough": seq,
                                    "operations": [{"kind": "message", "seq": seq + 1,
                                                    "clientMessageId": cmid, "text": text,
-                                                   "sentAt": int(time.time() * 1000)}],
+                                                   "sentAt": int(time.time() * 1000),
+                                                   **({"streamingBehavior": streaming_behavior}
+                                                      if streaming_behavior else {})}],
                                })
                 except Exception:
                     return "unknown"
@@ -592,16 +606,18 @@ def queue_package(dispatch_id, project_key, proj, dtype, base, content_hash, pac
     return meta
 
 
-def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_text, extra=None):
-    """Actually send, assuming preflight passed. Returns "sent" | "unknown"."""
-    outcome = apply_message(proj["session"], proj["cwd"], package_text)
+def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_text,
+            extra=None, streaming_behavior=None, event="sent"):
+    """Actually send, assuming preflight passed. Returns event | "unknown"."""
+    outcome = apply_message(proj["session"], proj["cwd"], package_text,
+                            streaming_behavior=streaming_behavior)
     if outcome == "applied":
         _ensure_dirs()
         (packages_dir() / f"{dispatch_id}.txt").write_text(package_text, encoding="utf-8")
-        append_ledger(dispatch_id, project_key, proj["session"], "sent",
+        append_ledger(dispatch_id, project_key, proj["session"], event,
                       {"content_hash": content_hash, "base": base, "type": dtype,
                        **(extra or {})})
-        return "sent"
+        return event
     append_ledger(dispatch_id, project_key, proj["session"], "unknown",
                   {"content_hash": content_hash, "base": base, "type": dtype,
                    "reason": "could not confirm the apply result (not resent)",
@@ -611,6 +627,15 @@ def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_t
 
 # ---------------------------------------------------------------- report parsing
 REPORT_MARKER = "[pi-dispatch-report]"
+
+
+STATUS_SYNONYMS = {
+    "done": "done", "completed": "done", "complete": "done",
+    "success": "done", "succeeded": "done", "ok": "done",
+    "partial": "partial", "in-progress": "partial", "in_progress": "partial",
+    "blocked": "blocked", "failed": "blocked", "failure": "blocked",
+    "error": "blocked",
+}
 
 
 def parse_report(text, dispatch_id):
@@ -625,11 +650,22 @@ def parse_report(text, dispatch_id):
         m = re.match(r"\s*(status|commits|tests|decisions|unresolved)\s*:\s*(.*)", line)
         if m:
             report[m.group(1)] = m.group(2).strip()
-    # Only a single status value counts, so the contract template itself
-    # (status: done | partial | blocked) is never mistaken for a reply
-    if report.get("status") not in ("done", "partial", "blocked"):
+    # The contract template itself (choice notation copied verbatim) must
+    # never count as a reply. Synonyms are normalized, and an unknown
+    # status with other fields present is collected as partial so finished
+    # work is not misjudged as report-less and resent.
+    raw = (report.get("status") or "").strip()
+    if "|" in raw or "<" in raw:
         return None
-    return report
+    norm = STATUS_SYNONYMS.get(raw.lower())
+    if norm:
+        report["status"] = norm
+        return report
+    if any(k in report for k in ("commits", "tests", "decisions", "unresolved")):
+        report["status_raw"] = raw
+        report["status"] = "partial"
+        return report
+    return None
 
 
 def parse_goal_report(text, dispatch_id):
@@ -1109,6 +1145,9 @@ def cmd_send(args):
     proj = get_project(registry, args.project)
     body = Path(args.body_file).read_text(encoding="utf-8")
     validate_body(body, args.type, proj.get("allowed_types", []))
+    if getattr(args, "steer", False) and (args.goal or getattr(args, "save_first", False)
+                                          or getattr(args, "wait", 0)):
+        raise ValidationError("--steer cannot be combined with --goal / --save-first / --wait")
     if getattr(args, "save_first", False) and not args.goal:
         raise ValidationError("--save-first must be combined with --goal")
     if args.goal:
@@ -1157,7 +1196,7 @@ def cmd_send(args):
         save_args = _ap.Namespace(
             project=args.project, type=args.type, base=args.base,
             body_file=str(save_file), wait=getattr(args, "save_wait", 600),
-            dry_run=False, goal=False, goal_path="", save_first=False,
+            dry_run=False, goal=False, goal_path="", save_first=False, steer=False,
             save_wait=getattr(args, "save_wait", 600))
         rc = cmd_send(save_args)
         if rc != 0:
@@ -1177,7 +1216,11 @@ def cmd_send(args):
 
     dispatch_id = uuid.uuid4().hex[:16]
     extra = {"mode": "goal", "goal_path": args.goal_path} if args.goal else {}
-    if args.goal:
+    if getattr(args, "steer", False):
+        extra = {"mode": "steer"}
+        package_text = build_steer_message(dispatch_id, args.project,
+                                           content_hash, body)
+    elif args.goal:
         package_text = build_goal_message(dispatch_id, args.goal_path, content_hash, body)
     else:
         package_text = build_package(dispatch_id, args.type, args.project,
@@ -1218,7 +1261,7 @@ def cmd_send(args):
         same_hash = [s for s in states.values()
                      if s.get("content_hash") == content_hash]
         resendable = bool(same_hash) and all(
-            s.get("state") in ("abandoned", "cancelled")
+            s.get("state") in ("abandoned", "cancelled", "steered")
             for s in same_hash)
         if not resendable:
             print(f"DUPLICATE: a package with the same hash is already in the session"
@@ -1233,6 +1276,19 @@ def cmd_send(args):
                   f"(goal_id={active}); wait for it to finish or be cleared, "
                   "then retry", file=sys.stderr)
             return 3
+
+    if getattr(args, "steer", False):
+        # Correction: bypass the busy/max_active queue and steer immediately
+        result = deliver(dispatch_id, args.project, proj, args.type, args.base,
+                         content_hash, package_text, extra,
+                         streaming_behavior="steer", event="steered")
+        if result == "unknown":
+            print(f"UNKNOWN: could not confirm steer dispatch {dispatch_id}; "
+                  "not resent. Settle it with collect", file=sys.stderr)
+            return 5
+        print(f"STEERED: dispatch {dispatch_id} (project={args.project}, "
+              f"session={proj['session']}, hash={content_hash[:12]})")
+        return 0
 
     try:
         outcome, reason = preflight(args.project, proj, states)
@@ -1494,6 +1550,8 @@ def build_parser():
     p.add_argument("--wait", type=int, default=0,
                    help="wait up to N seconds for the reply (default 0: do not wait)")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--steer", action="store_true",
+                   help="correction: bypass the busy/max_active queue and steer immediately")
     p.add_argument("--goal", action="store_true",
                    help="/goal mode: send a headerless /goal message")
     p.add_argument("--goal-path", default="",

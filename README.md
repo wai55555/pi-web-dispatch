@@ -48,6 +48,11 @@ with any of them. What it adds over sending a raw message:
   30-minute grace period, and a `queued` dispatch whose queue file is gone
   immediately (`queue-lost`) — recording the reason and evidence in the
   ledger.
+- **Steer corrections.** `send --steer` delivers a correction or stop
+  instruction to a running session immediately, bypassing the queue via
+  PI WEB's steer lane, instead of arriving after the work it was meant to
+  stop has finished. It carries no report contract and occupies no
+  `max_active` slot (terminal `steered` state).
 - **Fail-closed guards.** Bodies containing secret-like patterns are
   rejected. A send whose outcome cannot be confirmed is recorded as
   `unknown` and never resent automatically; `collect` settles it by looking
