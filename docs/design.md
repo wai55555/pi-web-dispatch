@@ -270,7 +270,7 @@ Design points, each from an observed failure mode:
 
 | Situation | Handling |
 |---|---|
-| PI WEB unreachable | Queue the package; retry next cycle |
+| PI WEB unreachable | Queue the package; retry next cycle (for `--steer`, not sent, not queued, exit 7) |
 | Session busy / human using it | Queue; do not interrupt |
 | Session does not exist | Stop and report; never recreate automatically |
 | Model differs from `expected_model` | Stop; nothing sent |
@@ -292,16 +292,22 @@ Exit codes are part of the interface; see the README table.
 applies the message with `streamingBehavior: "steer"`, so a correction
 joins the running turn at the next injection point (on an idle session it
 is a normal prompt). Missing sessions and `expected_model` mismatches
-still stop it. The message carries no report contract — the correction
-is absorbed into the running turn's final report — and the ledger event
-is the terminal `steered` state, occupying no slot. `--goal`,
-`--save-first`, and `--wait` cannot be combined with `--steer`. An
-`unknown` steer settles to `steered` when its id is found in the session,
-or follows the normal undelivered path when absent. Steer messages are
-not counted as later user turns for abandonment. Idempotency distinguishes
-modes: duplicate steer content is blocked, steer content can still be
+still stop it; if `expected_model` is set but the session is absent from
+statuses, the model cannot be verified and a steer is not sent. If PI WEB
+is unreachable, a steer is not sent and not queued (exit 7). The message
+carries no report contract — the correction is absorbed into the running
+turn's final report — and the ledger event is the terminal `steered`
+state, occupying no slot. `--goal`, `--save-first`, and `--wait` cannot
+be combined with `--steer`. An `unknown` steer settles to `steered` when
+its id is found in the session, or follows the normal undelivered path
+when absent. Steer messages are not counted as later user turns (or as
+user messages after an aborted tail) for abandonment. Idempotency
+distinguishes modes: duplicate steer content is blocked (including when
+only the session contains the steer message), steer content can still be
 followed by a normal dispatch, and a steer is not blocked by an unfinished
-normal dispatch of the same body. Secret checks match a normal send.
+normal dispatch of the same body. Abandoned/cancelled goal dispatches may
+be resent when their mode matches, and session hash checks only consider
+user messages. Secret checks match a normal send.
 
 Report parsing normalizes `status` synonyms (`done`/`completed`/`complete`/
 `success`/`succeeded`/`ok` → `done`, `partial`/`in-progress`/`in_progress`

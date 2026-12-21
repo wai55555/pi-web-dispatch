@@ -53,7 +53,8 @@ with any of them. What it adds over sending a raw message:
   PI WEB's steer lane, instead of arriving after the work it was meant to
   stop has finished. It carries no report contract and occupies no
   `max_active` slot (terminal `steered` state). Missing-session and
-  `expected_model` checks still apply.
+  `expected_model` checks still apply (an `expected_model` that cannot be
+  verified because the session is absent from statuses stops a steer).
 - **Fail-closed guards.** Bodies containing secret-like patterns are
   rejected. A send whose outcome cannot be confirmed is recorded as
   `unknown` and never resent automatically; `collect` settles it by looking
@@ -230,6 +231,7 @@ and a goal ending in `goal_blocked` is collected as `blocked`.
 | 4 | queued (destination busy, `max_active` reached, or PI WEB unreachable) |
 | 5 | send outcome unknown; recorded as `unknown`, never resent automatically |
 | 6 | package validation error |
+| 7 | `--steer` not sent because PI WEB was unreachable (steer is never queued) |
 
 ## Design
 

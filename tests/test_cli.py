@@ -1397,3 +1397,71 @@ def test_collect_salvages_unknown_status_as_partial(env):
     assert st["state"] == "replied"
     assert st["report"]["status"] == "partial"
     assert st["report"]["status_raw"] == "mostly-ok"
+
+
+# ---------------------------------------------------------------- review fixes 3
+@pytest.mark.parametrize("terminal", ["abandoned", "cancelled"])
+def test_goal_resend_after_terminal_state(env, terminal):
+    assert pd.main(goal_args(env["body"])) == 0
+    did = _sent_dispatch_id(env)
+    pd.append_ledger(did, "demo-app", "sess-1", terminal, {})
+    assert env["fake"].apply_count == 1
+    assert pd.main(goal_args(env["body"])) == 0
+    assert env["fake"].apply_count == 2
+    states = pd.derive_states(pd.read_ledger())
+    assert states[did]["state"] == terminal
+    assert any(s["dispatch_id"] != did and s["state"] == "sent"
+               for s in states.values())
+
+
+def test_classify_aborted_ignores_steer_after_tail():
+    did = "d" * 16
+    msgs = [_msg("user", f"[pi-dispatch] id:{did} type:review-fix", ts=NOW - 7200),
+            _msg("assistant", "working", ts=NOW - 3600, stopReason="aborted",
+                 entryId="e-tail"),
+            _msg("user", f"[pi-dispatch-steer] id:{'s' * 16} project:demo-app "
+                         "hash:abc123456789\nbody", ts=NOW - 3500)]
+    d = pd.classify_dispatch(_state(), msgs, _idle_status(NOW - 600), NOW)
+    assert d["action"] == "abandoned"
+    assert d["reason_code"] == "aborted"
+    assert d["evidence"]["user_after_tail"] is False
+
+
+def test_steer_refuses_unverifiable_expected_model(env):
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["demo-app"]["expected_model"] = "provider-a/model-x"
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    env["fake"].statuses.pop("sess-1")
+    assert pd.main(send_args(env["body"]) + ["--steer"]) == 3
+    assert env["fake"].apply_count == 0
+
+
+def test_dry_run_hash_check_distinguishes_mode(env, capsys):
+    assert pd.main(send_args(env["body"]) + ["--steer"]) == 0
+    capsys.readouterr()
+    assert pd.main(send_args(env["body"]) + ["--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "session-message hash check: no duplicate" in out
+
+
+def test_steer_unreachable_returns_exit_7_without_queue(env, monkeypatch):
+    def boom(method, path, body=None):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(pd, "call", boom)
+    assert pd.main(send_args(env["body"]) + ["--steer"]) == 7
+    assert env["fake"].apply_count == 0
+    qdir = env["tmp"] / "queue"
+    assert not list(qdir.glob("*.json")) if qdir.exists() else True
+
+
+def test_normal_send_ignores_steer_hash_in_assistant_text(env):
+    body_text = env["body"].read_text(encoding="utf-8")
+    content_hash = pd.compute_content_hash("demo-app", "abc1234", body_text)
+    assert pd.main(send_args(env["body"]) + ["--steer"]) == 0
+    env["fake"].messages["sess-1"].append(
+        _msg("assistant", f"quoted [pi-dispatch-steer] hash:{content_hash[:12]}"))
+    assert pd.main(send_args(env["body"])) == 0
+    assert env["fake"].apply_count == 2
+    states = pd.derive_states(pd.read_ledger())
+    assert sorted(s["state"] for s in states.values()) == ["sent", "steered"]

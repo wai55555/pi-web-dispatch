@@ -38,6 +38,7 @@ Exit codes:
   4  queued (destination busy, or max_active reached, or pi-web unreachable)
   5  send outcome unknown (recorded as "unknown"; never resent automatically)
   6  package validation error
+  7  steer not sent (pi-web unreachable; --steer is never queued)
 """
 import argparse
 import contextlib
@@ -339,8 +340,10 @@ def find_duplicate(states, content_hash, mode=None):
     """Return a duplicate dispatch with the same content_hash, if any.
 
     When mode is given, only dispatches of that mode are considered. A steer
-    correction is one-shot: an existing steered/ambiguous steer counts as a
-    duplicate, while abandoned/cancelled steer content may be resent.
+    correction is one-shot: an existing steer in any state other than
+    abandoned/cancelled counts as a duplicate. Abandoned/cancelled steer
+    records are ignored here, but the session hash check still blocks a steer
+    if a steer message with that hash is already present in the session.
     """
     for s in states.values():
         if s.get("content_hash") != content_hash:
@@ -590,14 +593,20 @@ def preflight(project_key, proj, states, steer=False):
         except Exception:
             return "missing", "session does not exist"
     expected_model = proj.get("expected_model")
-    if expected_model and entry is not None:
-        model = entry.get("model") or {}
-        actual = f"{model.get('provider')}/{model.get('id')}"
-        if actual != expected_model:
-            return "model-mismatch", (
-                f"session model differs from expected_model "
-                f"(expected {expected_model}, actual {actual}); "
-                "switch the model back or fix expected_model in the registry")
+    if expected_model:
+        if entry is None:
+            if steer:
+                return "model-mismatch", (
+                    f"session is not in statuses; cannot verify expected_model "
+                    f"({expected_model}); steer not sent")
+        else:
+            model = entry.get("model") or {}
+            actual = f"{model.get('provider')}/{model.get('id')}"
+            if actual != expected_model:
+                return "model-mismatch", (
+                    f"session model differs from expected_model "
+                    f"(expected {expected_model}, actual {actual}); "
+                    "switch the model back or fix expected_model in the registry")
     if steer:
         return "ok", ""
     if session_busy(entry):
@@ -984,7 +993,8 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
         None)
     tail_assistant = msgs[tail_idx] if tail_idx is not None else None
     user_after_tail = tail_idx is not None and any(
-        m.get("role") == "user" for m in msgs[tail_idx + 1:])
+        m.get("role") == "user" and not _is_steer_message(m)
+        for m in msgs[tail_idx + 1:])
     evidence["later_user_turn"] = later_user
     evidence["user_after_tail"] = user_after_tail
     evidence["active_goal_id"] = active_goal_id(msgs)
@@ -1217,6 +1227,15 @@ def cmd_send(args):
     content_hash = compute_content_hash(args.project, args.base, hash_body)
     states = derive_states(read_ledger())
     send_mode = "steer" if steer else ("goal" if args.goal else "normal")
+    hash_marker = f"hash:{content_hash[:12]}"
+
+    def session_hash_match(m):
+        if m.get("role") != "user":
+            return False
+        txt = message_text(m)
+        if hash_marker not in txt:
+            return False
+        return _is_steer_message(m) if steer else not _is_steer_message(m)
 
     # Idempotency (ledger): do not resend identical unfinished content.
     # If the duplicate is sent/unknown but may already be finished,
@@ -1290,7 +1309,7 @@ def cmd_send(args):
             # Also show the existing-message idempotency check
             if proj.get("session"):
                 msgs = fetch_messages(proj["session"], proj["cwd"])
-                hit = any(f"hash:{content_hash[:12]}" in message_text(m) for m in msgs)
+                hit = any(session_hash_match(m) for m in msgs)
                 print(f"session-message hash check: {'duplicate found' if hit else 'no duplicate'}")
         except Exception as e:
             print(f"preflight: unreachable ({e})")
@@ -1308,24 +1327,20 @@ def cmd_send(args):
         msgs = fetch_messages(proj["session"], proj["cwd"])
     except Exception:
         msgs = []
-    hash_marker = f"hash:{content_hash[:12]}"
-    def session_hash_match(m):
-        txt = message_text(m)
-        if hash_marker not in txt:
-            return False
-        return _is_steer_message(m) if steer else not _is_steer_message(m)
     if any(session_hash_match(m) for m in msgs):
         if steer:
+            # A steer message already in the session is never injected again,
+            # even if the ledger has no matching record (ledger-loss barrier).
             print(f"DUPLICATE: a steer package with the same hash is already "
                   f"in the session (hash={content_hash[:12]})")
             return 0
-        # Same content in an abandoned/cancelled/steered dispatch may be resent.
-        # Keep the session check when the ledger has no record of the hash
-        # (e.g. ledger loss) or the matching dispatch is not terminal in a
+        # Same content in an abandoned/cancelled dispatch of this mode may be
+        # resent. Keep the session check when the ledger has no record of the
+        # hash (e.g. ledger loss) or the matching dispatch is not in a
         # resendable state.
         same_hash = [s for s in states.values()
                      if s.get("content_hash") == content_hash
-                     and _dispatch_mode(s) == "normal"]
+                     and _dispatch_mode(s) == send_mode]
         resendable = bool(same_hash) and all(
             s.get("state") in ("abandoned", "cancelled")
             for s in same_hash)
@@ -1349,8 +1364,9 @@ def cmd_send(args):
         try:
             outcome, reason = preflight(args.project, proj, states, steer=True)
         except Exception as e:
-            print(f"ERROR: pi-web unreachable: {e}; steer not sent", file=sys.stderr)
-            return 4
+            print(f"ERROR: pi-web unreachable: {e}; steer not sent (not queued)",
+                  file=sys.stderr)
+            return 7
         if outcome in ("missing", "model-mismatch"):
             suffix = "not recreated automatically" if outcome == "missing" else "nothing was sent"
             print(f"ERROR: {reason} (project {args.project}, "
