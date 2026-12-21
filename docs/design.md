@@ -116,7 +116,7 @@ A normal dispatch is a fixed structure: header, body, report-contract footer.
 ---
 Report contract: ...
   [pi-dispatch-report] id:<dispatch_id>
-  status: done | partial | blocked
+  status: <exactly one of done|partial|blocked>
   commits: <sha, ...> | none
   tests: <summary of tests run and their results> | not-run
   decisions: <finding-id>=adopted | <finding-id>=rejected:<reason>, separated by ; | none
@@ -129,7 +129,8 @@ Report contract: ...
   a proposal was adopted or rejected with a reason.
 - `collect` advances a dispatch to `replied` only when this block is present
   with a single status value. The contract template itself
-  (`status: done | partial | blocked`) is never mistaken for a reply.
+  (`status: <exactly one of done|partial|blocked>`, or the copied choice
+  notation) is never mistaken for a reply.
 - Bodies containing secret-like patterns (common token/key shapes) are
   rejected before sending. Credentials do not belong in packages.
 
@@ -164,7 +165,8 @@ event for a dispatch is its state). There is no overwrite-style state file.
 ```
 drafted → queued → sent → replied → verified → closed
 branches: blocked (needs a decision), unknown (outcome unconfirmed),
-          cancelled (manual/user), abandoned (automatic settling, below)
+          cancelled (manual/user), abandoned (automatic settling, below),
+          steered (terminal steer correction, no slot)
 ```
 
 - `replied`: `collect` found the structured report for the dispatch id.
@@ -268,7 +270,7 @@ Design points, each from an observed failure mode:
 
 | Situation | Handling |
 |---|---|
-| PI WEB unreachable | Queue the package; retry next cycle |
+| PI WEB unreachable | Queue the package; retry next cycle (for `--steer`, not sent, not queued, exit 7) |
 | Session busy / human using it | Queue; do not interrupt |
 | Session does not exist | Stop and report; never recreate automatically |
 | Model differs from `expected_model` | Stop; nothing sent |
@@ -283,6 +285,40 @@ Design points, each from an observed failure mode:
 | Queue file missing for a `queued` dispatch | `abandoned` (queue-lost); terminal queue files are never sent |
 
 Exit codes are part of the interface; see the README table.
+
+## Steer corrections and status normalization
+
+`send --steer` bypasses only the busy/`max_active` queue checks and
+applies the message with `streamingBehavior: "steer"`, so a correction
+joins the running turn at the next injection point (on an idle session it
+is a normal prompt). Missing sessions and `expected_model` mismatches
+still stop it; if `expected_model` is set but the session is absent from
+statuses, the model cannot be verified and a steer is not sent. If PI WEB
+is unreachable, a steer is not sent and not queued (exit 7). The message
+carries no report contract — the correction is absorbed into the running
+turn's final report — and the ledger event is the terminal `steered`
+state, occupying no slot. `--goal`, `--save-first`, and `--wait` cannot
+be combined with `--steer`. An `unknown` steer settles to `steered` when
+its id is found in the session, or follows the normal undelivered path
+when absent. Steer messages are not counted as later user turns (or as
+user messages after an aborted tail) for abandonment. Idempotency
+distinguishes modes: duplicate steer content is blocked (including when
+only the session contains the steer message), steer content can still be
+followed by a normal dispatch, and a steer is not blocked by an unfinished
+normal dispatch of the same body. Abandoned/cancelled goal dispatches may
+be resent when their mode matches, and session hash checks only consider
+user messages. Secret checks match a normal send.
+
+Report parsing normalizes `status` synonyms (`done`/`completed`/`complete`/
+`success`/`succeeded`/`ok` → `done`, `partial`/`in-progress`/`in_progress`
+→ `partial`, `blocked`/`failed`/`failure`/`error` → `blocked`); the
+contract template copied verbatim (choice notation or `<...>`) is still
+rejected. An unknown status with at least one non-placeholder, non-empty
+other report field present is collected as `partial` with the original in
+`status_raw`; placeholder values, empty values, or a missing/empty status
+line do not qualify, so finished work is never settled as report-less over
+a wording variant. `goal_complete` summaries use the same parser and fall
+back to `done` when no valid structured block is present.
 
 ## Security scope
 
