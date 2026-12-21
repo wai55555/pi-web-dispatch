@@ -52,7 +52,8 @@ with any of them. What it adds over sending a raw message:
   instruction to a running session immediately, bypassing the queue via
   PI WEB's steer lane, instead of arriving after the work it was meant to
   stop has finished. It carries no report contract and occupies no
-  `max_active` slot (terminal `steered` state).
+  `max_active` slot (terminal `steered` state). Missing-session and
+  `expected_model` checks still apply.
 - **Fail-closed guards.** Bodies containing secret-like patterns are
   rejected. A send whose outcome cannot be confirmed is recorded as
   `unknown` and never resent automatically; `collect` settles it by looking
