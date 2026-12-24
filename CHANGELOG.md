@@ -78,8 +78,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of blocking on a held flush lock and reports the skip; malformed
   registry/session/cwd/model/max_active values report explicit reasons.
 - Report parsing rejects other-id blocks claimed by inner id headers,
-  supports literal-newline id headers, tightens id boundary punctuation,
-  and avoids quadratic legacy marker scans.
+  supports literal-newline id headers (including `Report id:`/`ID:`),
+  recognizes invalid-suffix other-id marker lines as block boundaries,
+  allows trailing punctuation on inline/dedicated/preceding id forms,
+  tightens id boundary punctuation, and avoids quadratic legacy marker
+  scans.
+- `send` serializes duplicate checks through delivery with a reentrant send
+  lock; `flush` isolates deliver exceptions, tolerates post-apply package
+  write failures, requires matching package hash markers, sanitizes queue
+  extra to validated goal mode only, quarantines queue files when ledger
+  recording fails after apply, removes temp files on save failure, and
+  serializes `register-session`. Watch reports locked flushes via a status
+  code, throttles statuses-failure collection, and validates session ids.
+  Symlink/hardlink/TOCTOU threat-model limits are documented.
 
 ## [0.3.0] - 2026-12-22
 

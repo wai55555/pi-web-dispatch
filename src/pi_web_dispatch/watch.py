@@ -57,6 +57,7 @@ import os
 import signal
 import subprocess
 import time
+import uuid
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -137,9 +138,17 @@ def _save_watch_state(path, notified, last_collect, after):
             if after.get(d, {}).get("state") in ("sent", "unknown")},
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    tmp = path.with_name(
+        f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
 
 
 def _run_on_terminal(cmd, payload, timeout=None):
@@ -257,7 +266,7 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
             out = buf.getvalue().strip()
             if out:
                 result["flush_output"] = out[-500:]
-            if "another flush is running; skipped" in out:
+            if rc == pd.FLUSH_LOCKED_RC:
                 result["flushed"] = False
                 result["flush_skipped"] = "locked"
                 _add_error(result, "flush",
@@ -265,6 +274,9 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
             else:
                 result["flushed"] = True
                 result["flush_rc"] = rc
+                if rc not in (0, None):
+                    _add_error(result, "flush",
+                               error=f"flush exited with code {rc}")
         except Exception as e:
             _add_error(result, "flush", exc=e)
             if buf.getvalue().strip():
@@ -322,8 +334,8 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                            dispatch_id=did, project=st.get("project"))
                 continue
             session = st.get("session") or proj.get("session")
-            if session is not None and not isinstance(session, str):
-                _add_error(result, "session", error="session is not a string",
+            if session is not None and not pd._valid_session_id(session):
+                _add_error(result, "session", error="session is malformed",
                            dispatch_id=did)
                 continue
             if state == "queued":
@@ -341,14 +353,29 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
             if statuses is None:
                 # Still collect reports when statuses are unavailable, as
                 # cmd_collect does; abandonment needs statuses and stays off.
+                activity = "__statuses_unavailable__"
+                prev = last_collect.get(did)
+                if isinstance(prev, dict) and not prev.get("legacy") \
+                        and prev.get("activity") == activity:
+                    checked = prev.get("checked_at")
+                    if isinstance(checked, (int, float)) \
+                            and not isinstance(checked, bool) \
+                            and math.isfinite(checked):
+                        delta = now - checked
+                        if 0 <= delta < pd.GRACE_SECONDS:
+                            continue
                 try:
                     cur, note = _call_reconcile(
                         reconcile, st, proj, "watch", None,
                         allow_abandonment=False, refetch_statuses=False)
                 except Exception as e:
+                    last_collect.pop(did, None)
                     _add_error(result, "reconcile", exc=e, dispatch_id=did)
                     cur, note = state, (
                         f"warning: {type(e).__name__}: {e}")
+                else:
+                    last_collect[did] = {"activity": activity,
+                                         "checked_at": now}
                 result["collected"].append(
                     {"dispatch_id": did, "project": st.get("project"),
                      "state": cur, "note": note})

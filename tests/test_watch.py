@@ -376,10 +376,14 @@ def test_poison_statuses_list_isolated(tmp_path):
     assert [t["dispatch_id"] for t in r["transitions"]] == ["a"]
 
 
-def test_state_save_failure_does_not_stop_transitions(tmp_path):
+def test_state_save_failure_does_not_stop_transitions(tmp_path, monkeypatch):
     state = tmp_path / "s.json"
     state.write_text('{"notified": [], "last_collect": {}}')
-    (tmp_path / "s.tmp").mkdir()
+
+    def boom(*a, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pw, "_save_watch_state", boom)
     snap = {"a": dict(_st("a", "replied"), report={"status": "done"}),
             "b": _st("b", "blocked")}
     ran = []
@@ -626,3 +630,60 @@ def test_entry_error_path_is_throttled(tmp_path):
     assert len(seen) == 1
     assert any(e["stage"] == "status_entry" for e in r1["errors"])
     assert r2["collected"] == []
+
+
+def test_statuses_unavailable_path_is_throttled(tmp_path):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": [], "last_collect": {}}')
+    sent = {"a": _st("a", "sent")}
+    seen = []
+
+    def reconcile(st, proj, by, statuses=None, **kw):
+        seen.append(st["dispatch_id"])
+        return "sent", "grace"
+
+    def fail():
+        raise RuntimeError("down")
+
+    kw = dict(states_fn=_seq(sent), statuses_fn=fail,
+              registry_fn=lambda: REG, reconcile_fn=reconcile,
+              state_path=state, now_fn=lambda: 1000.0)
+    pw.cycle(**kw)
+    pw.cycle(**kw)
+    assert len(seen) == 1
+
+
+def test_watch_custom_flush_output_with_skip_text_is_not_misread(tmp_path):
+    before = {"a": _st("a", "queued")}
+    after = {"a": dict(_st("a", "replied"), report={"status": "done"})}
+    out = []
+
+    def flush_fn():
+        print("another flush is running; skipped from project name")
+        return 0
+
+    r = pw.cycle(states_fn=_seq(before, before, after), flush_fn=flush_fn,
+                 statuses_fn=lambda: {}, registry_fn=lambda: REG,
+                 reconcile_fn=lambda st, p, by, statuses=None:
+                 ("queued", "wait"),
+                 state_path=tmp_path / "s.json")
+    assert r["flushed"] is True
+    assert not any(e["stage"] == "flush" for e in r["errors"])
+
+
+def test_watch_invalid_session_not_reconciled(tmp_path):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": [], "last_collect": {}}')
+    bad = dict(_st("a", "sent"), session="../escape")
+    reg = {"projects": {"demo": {"session": "../escape"}}}
+    seen = []
+
+    def reconcile(st, proj, by, statuses=None):
+        seen.append(st["dispatch_id"])
+        return "sent", "grace"
+
+    r = pw.cycle(states_fn=_seq({"a": bad}), statuses_fn=lambda: {},
+                 registry_fn=lambda: reg, reconcile_fn=reconcile,
+                 state_path=state)
+    assert seen == []
+    assert any(e["stage"] == "session" for e in r["errors"])

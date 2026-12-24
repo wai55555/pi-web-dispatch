@@ -106,7 +106,8 @@ runs.
   model stops the dispatch. The tool never switches models. If the session
   is absent from statuses, a normal send cannot verify the model and
   proceeds after the existence check, while `--steer` refuses because it
-  cannot verify the model.
+  cannot verify the model. Session ids are validated before being used in
+  URLs or lock paths, and project cwd/max_active values are validated.
 
 ## Package format
 
@@ -139,11 +140,14 @@ Report contract: ...
 
 Parser boundaries: an id is accepted only from the block's marker line,
 dedicated `id:`/`Report id:` header line (case-insensitive, including
-inside the block before fields and in literal-newline form), or attached
-closing marker, not from field values, prose, lists, quotes, or field-like
-lines such as `STATUS: ...`. A block whose marker line or first id header
+inside the block and in literal-newline form; the first such header in the
+block is authoritative even if it appears after fields), or attached closing
+marker, not from field values, prose, lists, quotes, or field-like lines
+such as `STATUS: ...`. A block whose marker line or first id header
 explicitly names another dispatch id is not claimed by a later own-id
-header.
+header, and line-start markers with id-like tokens are recognized as block
+boundaries even when the id token has an invalid suffix (so following
+fields do not leak into a previous report).
 Trailing punctuation after an id is tolerated only when it is not followed
 by any non-space continuation (for example `.`, `,`, `;`, `)`, `:`, `!` at
 end of token or before whitespace); `.0`/`/0`/`:0`, `#note`, `!x`, `..x`,
@@ -194,8 +198,15 @@ or abandoned concurrently is not resurrected in the ledger. The already
 applied message cannot be recalled, and when a cancellation races with an
 in-flight apply the delivered message is not recorded as `sent` or collected
 as a report. Malformed queue files are isolated per entry (skipped with an
-error) and a missing package file holds that entry without blocking later
-ones.
+error), package contents must carry a matching `hash:<12>` marker, package
+paths must be non-symlink `packages/<dispatch_id>.txt`, and a missing package
+file holds that entry without blocking later ones. If a package copy write
+fails after `apply`, it is only a warning and the ledger record continues;
+if the ledger append itself fails after `apply`, the queue file is
+quarantined (`*.failed`) and not resent, with a non-zero flush exit. `send`
+holds a process-wide send lock from duplicate/idempotency checks through
+delivery (reentrant for `--save-first`); network/`--wait` waits hold the lock
+and can delay other sends.
 
 ## State machine and ledger
 
@@ -230,10 +241,10 @@ but only on conclusive evidence:
   has `stopReason: aborted`, and there is no structured report. Settles
   immediately. A session absent from the statuses list is not loaded in
   PI WEB and cannot be running; failing to fetch statuses at all settles
-  nothing. Malformed status entries (including missing `isStreaming`/`activity` or
-  invalid guard fields) or a missing `statuses` key make the whole statuses
-  fetch a failure (abandonment deferred, reports still collected) rather
-  than treating sessions as absent. Timestamps far in the future are
+  nothing. Malformed status entries (including missing `isStreaming`/`activity`/
+  `activity.phase` or invalid guard fields) or a missing `statuses` key make
+  the whole statuses fetch a failure (abandonment deferred, reports still
+  collected) rather than treating sessions as absent. Timestamps far in the future are
   ignored; if only future/invalid timestamps remain, classify warns instead
   of abandoning (and may remain in warn until a valid timestamp appears),
   and a tail-after user message with an unusable timestamp also warns.
@@ -376,5 +387,9 @@ back to `done` when no valid structured block is present.
   Anyone who can run this tool against a PI WEB instance can make its Pi
   sessions work, and `--save-first` writes a file on the target machine
   through the agent. See "Trust boundary" in the README.
+- Threat model: the data directory is trusted against other local users.
+  Best-effort checks reject symlinks and use unique atomic temp files, but
+  hardlinks, local TOCTOU races, and a compromised writable data directory
+  are out of scope.
 - Data files (registry, ledger, packages) stay on the orchestrator side;
   nothing is installed on the target machine by this tool itself.

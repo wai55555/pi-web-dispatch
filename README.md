@@ -210,7 +210,8 @@ notifications and reports `flushed: false` with a `flush` error.
 `watch --on-terminal
 CMD` runs CMD for each transition with the transition JSON on stdin, so a
 scheduler or agent hook only needs to wake up when something actually
-finished. Flush is serialized with manual `flush` by a lock. Terminal
+finished. Sends are serialized by a send lock across idempotency checks and
+delivery (network/`--wait` waits hold it too). Flush is serialized with manual `flush` by a lock. Terminal
 notifications are at-least-once: a non-zero hook exit or exception is
 recorded and retried next cycle, state is saved after each successful
 notification, and hook output is captured rather than mixed into the JSON.
@@ -237,8 +238,8 @@ abandonment transitions (with an invalid state file it previews all current
 terminals to help rebuild `notified`). An empty `--on-terminal` is rejected
 at CLI validation before the cycle runs.
 When statuses cannot be fetched (including malformed entries or a missing
-`statuses` key), reports are still collected without abandonment checks and
-the failure is recorded. Cycle errors (statuses fetch
+`statuses` key), reports are still collected without abandonment checks
+(throttled within the grace period) and the failure is recorded. Cycle errors (statuses fetch
 failure, bad queue/registry entries, failed hooks) appear in the JSON
 `errors` array (or a top-level `error`) and make `watch` exit 1.
 
