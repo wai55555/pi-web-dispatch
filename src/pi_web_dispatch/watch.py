@@ -38,11 +38,15 @@ frees and replies are collected without an agent polling.
   not simulate collect/abandonment transitions); hooks are not run. With an
   invalid state file, it reports the error and previews all current terminal
   entries to help rebuild the notified list.
-- Hook stdin/stdout/stderr use UTF-8 with replacement decoding and a
-  120-second timeout; on timeout the hook's process group is killed and
-  captured stderr is included in the error. Descendants that detach into a
-  new session (e.g. ``setsid``) can survive the process-group kill, and
-  draining pipes after the kill can wait up to 5 seconds.
+- Hooks inherit the full process environment (including
+  ``PI_WEB_ACCESS_TOKEN`` if set), capture stdout/stderr in memory without a
+  size limit, and use UTF-8 with replacement decoding plus a 120-second
+  timeout. On timeout the hook's process group is killed and captured stderr
+  is included in the error when available. Descendants that detach into a new
+  session (e.g. ``setsid``) can survive the process-group kill, draining
+  pipes after the kill can wait up to 5 seconds, and a hook whose descendants
+  keep stdout/stderr open can be reported as timed out and retried every
+  cycle even after the hook process itself exited successfully.
 """
 import fcntl
 import inspect
@@ -162,6 +166,15 @@ def _run_on_terminal(cmd, payload, timeout=None):
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
 
+def _transition_state(st):
+    state = st.get("state")
+    report = st.get("report")
+    if state == "replied" and isinstance(report, dict) \
+            and report.get("status") == "blocked":
+        return "blocked"
+    return state
+
+
 def _call_reconcile(reconcile, st, proj, detected_by, statuses,
                     allow_abandonment=True, refetch_statuses=True):
     kw = {"statuses": statuses}
@@ -192,9 +205,10 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
         if load_status == "invalid":
             _add_error(result, "watch_state", error=loaded)
             for did, st in before.items():
-                if st.get("state") in WATCH_TERMINAL:
+                wire_state = _transition_state(st)
+                if wire_state in WATCH_TERMINAL:
                     t = {"dispatch_id": did, "project": st.get("project"),
-                         "state": st.get("state")}
+                         "state": wire_state}
                     if st.get("report"):
                         t["report"] = st["report"]
                     result["transitions"].append(t)
@@ -205,9 +219,10 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
         else:
             notified = set(loaded.get("notified") or [])
         for did, st in before.items():
-            if st.get("state") in WATCH_TERMINAL and did not in notified:
+            wire_state = _transition_state(st)
+            if wire_state in WATCH_TERMINAL and did not in notified:
                 t = {"dispatch_id": did, "project": st.get("project"),
-                     "state": st.get("state")}
+                     "state": wire_state}
                 if st.get("report"):
                     t["report"] = st["report"]
                 result["transitions"].append(t)
@@ -417,9 +432,10 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
 
     if state_valid and after_ok:
         for did, st in after.items():
-            if st.get("state") in WATCH_TERMINAL and did not in notified:
+            wire_state = _transition_state(st)
+            if wire_state in WATCH_TERMINAL and did not in notified:
                 t = {"dispatch_id": did, "project": st.get("project"),
-                     "state": st.get("state")}
+                     "state": wire_state}
                 if st.get("report"):
                     t["report"] = st["report"]
                 result["transitions"].append(t)

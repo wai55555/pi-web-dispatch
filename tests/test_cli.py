@@ -2066,3 +2066,133 @@ def test_flush_isolates_poison_queue_entry(env, poison):
     states = pd.derive_states(pd.read_ledger())
     assert any(s["state"] == "sent" and s["dispatch_id"] != "0" * 16
                for s in states.values())
+
+
+# ---------------------------------------------------------------- review fixes 8
+@pytest.mark.parametrize("extra", ["oops", ["mode"], 123, True])
+def test_flush_isolates_non_dict_extra_queue_entry(env, extra):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    env["fake"].set_idle("sess-1")
+    qdir = env["tmp"] / "queue"
+    pfile = qdir / "0000000000000000.json"
+    pfile.write_text(json.dumps({
+        "dispatch_id": "0" * 16, "project": "demo-app",
+        "session": "sess-1", "type": "review-fix", "base": "b",
+        "content_hash": "h" * 64,
+        "package_file": str(env["tmp"] / "packages" / "x.txt"),
+        "extra": extra}), encoding="utf-8")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 1
+
+
+def test_deliver_rejects_non_dict_extra_before_apply(env, monkeypatch):
+    called = []
+
+    def fake_apply(*a, **kw):
+        called.append(1)
+        return "applied"
+
+    monkeypatch.setattr(pd, "apply_message", fake_apply)
+    proj = {"session": "sess-1", "cwd": "/home/user/projects/demo-app"}
+    with pytest.raises(ValueError):
+        pd.deliver("d" * 16, "demo-app", proj, "review-fix", "b",
+                   "h" * 64, "text", extra="oops")
+    assert called == []
+
+
+def test_fetch_statuses_filters_poison_entries(env):
+    idle = _idle_status()
+    statuses = ["oops", {"activity": {}}, {"sessionId": 5}, idle]
+    monkeypatch_call = env["fake"].__call__
+
+    def wrapped(method, path, body=None):
+        if path.endswith("/sessions/statuses"):
+            return {"statuses": statuses}
+        return monkeypatch_call(method, path, body)
+
+    orig_call = pd.call
+    pd.call = wrapped
+    try:
+        got = pd.fetch_statuses()
+    finally:
+        pd.call = orig_call
+    assert list(got) == ["sess-1"]
+
+
+def test_collect_reports_statuses_failure_in_output(env, monkeypatch, capsys):
+    _seed_sent(env)
+
+    def fail():
+        raise RuntimeError("statuses down")
+
+    monkeypatch.setattr(pd, "fetch_statuses", fail)
+    assert pd.main(["collect"]) == 0
+    out = capsys.readouterr().out
+    assert "statuses unavailable" in out
+
+
+@pytest.mark.parametrize("suffix", [
+    "done", "completed", "ok", "blocked", "partial", "failed", "error",
+    "success", "in-progress", "done.", "DONE"])
+def test_parse_report_status_suffix_opening_label(suffix):
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did} {suffix}\n"
+            "status: done\ncommits: abc\n")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done" and rep["commits"] == "abc"
+
+
+def test_parse_report_literal_opening_suffix_labels():
+    did = "0123456789abcdef"
+    for suffix in ["done", "end"]:
+        text = (f"[pi-dispatch-report] id:{did} {suffix}\\n"
+                "status: done\\ncommits: abc")
+        rep = pd.parse_report(text, did)
+        assert rep["status"] == "done" and rep["commits"] == "abc", suffix
+
+
+def test_parse_report_id_trailing_punctuation():
+    did = "0123456789abcdef"
+    for punct in [".", ",", ";", ")"]:
+        text = (f"[pi-dispatch-report] id:{did}{punct}\n"
+                "status: done\ncommits: abc\n")
+        rep = pd.parse_report(text, did)
+        assert rep["status"] == "done" and rep["commits"] == "abc", punct
+
+
+def test_classify_far_future_last_activity_does_not_block_abandon():
+    did = "d" * 16
+    status = _idle_status()
+    status["lastActivityAt"] = 1e308
+    d = pd.classify_dispatch(_state(), _dispatch_msgs(tail_stop="stop"),
+                             status, NOW)
+    assert d["action"] == "abandoned"
+    assert d["reason_code"] == "no-report"
+
+
+def test_collect_skips_poison_ledger_lines(env):
+    did = _seed_sent(env)
+    env["fake"].messages["sess-1"] = _dispatch_msgs(did=did)
+    env["fake"].statuses["sess-1"] = _idle_status()
+    path = env["tmp"] / "ledger.jsonl"
+    existing = path.read_text(encoding="utf-8")
+    path.write_text("not json\n\"oops\"\n"
+                    '{"dispatch_id": "x", "ts": "t"}\n' + existing,
+                    encoding="utf-8")
+    assert pd.main(["collect"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "abandoned"
+
+
+def test_flush_holds_malformed_model_without_unreachable(env, monkeypatch):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    env["fake"].set_idle("sess-1")
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["demo-app"]["expected_model"] = "provider-a/model-x"
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    env["fake"].statuses["sess-1"]["model"] = "oops"
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0

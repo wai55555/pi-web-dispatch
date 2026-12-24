@@ -200,7 +200,7 @@ one-shot process, and the ledger is the only memory between runs.
 
 For hands-off operation, run `watch` periodically (e.g. every minute from
 cron or a systemd timer): each cycle flushes queued dispatches (settling
-queued entries whose queue file is gone; malformed queue entries are skipped
+queued entries whose queue file is gone; malformed queue entries including non-object `extra` are skipped
 and missing package files are held without blocking later entries), collects
 replies from idle sessions, and prints terminal transitions as JSON. `watch --on-terminal
 CMD` runs CMD for each transition with the transition JSON on stdin, so a
@@ -224,8 +224,8 @@ stdout/stderr in memory without a size limit, use UTF-8 (replacement
 decoding for output) and a 120-second timeout that kills the hook's process
 group. Descendants that detach via `setsid` may survive, and descendants
 that keep stdout/stderr open can delay completion until timeout even after
-the hook exits; stderr is included in timeout errors when it can be
-captured. `--dry-run` reports the queued count
+the hook exits successfully; such a hook is treated as failed and retried
+every cycle. Stderr is included in timeout errors when it can be captured. `--dry-run` reports the queued count
 and a preview of currently terminal, unnotified transitions without side
 effects, state writes, or running hooks; it does not simulate collect or
 abandonment transitions (with an invalid state file it previews all current

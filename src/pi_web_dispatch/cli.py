@@ -257,10 +257,28 @@ def read_ledger():
     if not p.exists():
         return []
     out = []
-    for line in p.read_text(encoding="utf-8").splitlines():
+    errors = []
+    for lineno, line in enumerate(
+            p.read_text(encoding="utf-8").splitlines(), 1):
         line = line.strip()
-        if line:
-            out.append(json.loads(line))
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception as e:
+            errors.append(f"line {lineno}: {type(e).__name__}: {e}")
+            continue
+        if not isinstance(ev, dict) \
+                or not isinstance(ev.get("dispatch_id"), str) \
+                or not isinstance(ev.get("event"), str):
+            errors.append(f"line {lineno}: missing dispatch_id/event")
+            continue
+        out.append(ev)
+    if errors:
+        for err in errors:
+            print(f"ledger warning: {err}", file=sys.stderr)
+    if errors and not out:
+        raise ValueError(f"ledger has no valid events ({errors[0]})")
     return out
 
 
@@ -505,7 +523,20 @@ def fetch_messages(session, cwd):
 
 def fetch_statuses():
     res = call("GET", f"/api/machines/{MACHINE}/sessions/statuses")
-    return {s["sessionId"]: s for s in res.get("statuses", [])}
+    if not isinstance(res, dict):
+        raise ValueError("statuses response is not a JSON object")
+    items = res.get("statuses", [])
+    if not isinstance(items, list):
+        raise ValueError("statuses payload is not a list")
+    out = {}
+    for s in items:
+        if not isinstance(s, dict):
+            continue
+        sid = s.get("sessionId")
+        if not isinstance(sid, str) or not sid:
+            continue
+        out[sid] = s
+    return out
 
 
 def session_busy(status_entry):
@@ -627,7 +658,10 @@ def preflight(project_key, proj, states, steer=False):
                     f"session is not in statuses; cannot verify expected_model "
                     f"({expected_model}); steer not sent")
         else:
-            model = entry.get("model") or {}
+            model = entry.get("model")
+            if model is not None and not isinstance(model, dict):
+                return "model-mismatch", "session model is malformed"
+            model = model or {}
             actual = f"{model.get('provider')}/{model.get('id')}"
             if actual != expected_model:
                 return "model-mismatch", (
@@ -667,6 +701,8 @@ def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_t
             expected_states=None):
     """Actually send, assuming preflight passed. Returns event | "unknown" |
     "state-changed" (when expected_states no longer matches after apply)."""
+    if extra is not None and not isinstance(extra, dict):
+        raise ValueError("dispatch extra metadata is not an object")
     outcome = apply_message(proj["session"], proj["cwd"], package_text,
                             streaming_behavior=streaming_behavior)
     if outcome == "applied":
@@ -752,9 +788,9 @@ def _marker_line_has_id(line, dispatch_id):
         return False
     rest = line[pos + len(REPORT_MARKER):].strip()
     id_re = _report_id_re(dispatch_id)
-    if re.match(rf"^{id_re}(?=\s|$)", rest):
+    if re.match(rf"^{id_re}", rest):
         return True
-    return bool(re.match(rf"^status\s*:\s*\S+\s+{id_re}(?=\s|$)",
+    return bool(re.match(rf"^status\s*:\s*\S+\s+{id_re}",
                          rest, re.IGNORECASE))
 
 
@@ -773,10 +809,12 @@ def _is_report_marker_line(line):
         return True
     after = _strip_leading_id_tokens(rest)
     if after != rest.strip():
+        after = after.lstrip(".,;:) \t").strip()
         if not after or re.match(
                 r"^(?:status|commits|tests|decisions|unresolved)\s*:", after) \
                 or after.startswith("\\n") \
                 or _CLOSING_SUFFIX_RE.fullmatch(after) \
+                or _STATUS_SUFFIX_RE.fullmatch(after) \
                 or re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,15}[.!]?", after):
             return True
     if re.match(r"^(?:status|commits|tests|decisions|unresolved)\s*:", rest):
@@ -793,16 +831,30 @@ def _marker_is_closing(lines, marker_indices, pos):
     next_is_field = _next_nonblank_is_field(lines, idx, end)
     if not rest:
         return not next_is_field
-    stripped = _strip_leading_id_tokens(rest)
+    stripped = _strip_leading_id_tokens(rest).lstrip(".,;:) \t").strip()
     if re.match(r"^(?:status|commits|tests|decisions|unresolved)\s*:",
                 stripped):
         return False
-    if _STATUS_SUFFIX_RE.fullmatch(stripped):
-        return True
-    if not stripped or re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,15}[.!]?",
-                                    stripped):
+    if not stripped or _STATUS_SUFFIX_RE.fullmatch(stripped) \
+            or _CLOSING_SUFFIX_RE.fullmatch(stripped) \
+            or re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,15}[.!]?", stripped):
         return not next_is_field
     return False
+
+
+def _marker_ctx_suffix(line):
+    stripped = _strip_leading_id_tokens(
+        _marker_rest(line) or "").lstrip(".,;:) \t").strip()
+    return bool(_STATUS_SUFFIX_RE.fullmatch(stripped)
+                or _CLOSING_SUFFIX_RE.fullmatch(stripped))
+
+
+def _has_prior_valid_report(lines, marker_indices, pos, dispatch_id):
+    if pos <= 0:
+        return False
+    idx = marker_indices[pos]
+    return _parse_report_with_markers(
+        lines[:idx], marker_indices[:pos], dispatch_id) is not None
 
 
 def _parse_report_with_markers(lines, marker_indices, dispatch_id):
@@ -821,6 +873,10 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
         end_idx = (marker_indices[pos + 1]
                    if pos + 1 < len(marker_indices) else len(lines))
         block_lines = lines[idx:end_idx]
+        if _marker_ctx_suffix(block_lines[0]) \
+                and _has_prior_valid_report(
+                    lines, marker_indices, pos, dispatch_id):
+            continue
         id_found = _marker_line_has_id(block_lines[0], dispatch_id)
         if not id_found:
             for line in block_lines[1:]:
@@ -854,7 +910,7 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
         report = {}
         marker_at = block_lines[0].find(REPORT_MARKER)
         rest = block_lines[0][marker_at + len(REPORT_MARKER):]
-        rest = re.sub(id_re, "", rest).strip()
+        rest = re.sub(id_re, "", rest).strip().lstrip(".,;:) \t").strip()
         while rest:
             inline = re.match(
                 r"^(status|commits|tests|decisions|unresolved)\s*:\s*(.*)$",
@@ -937,12 +993,6 @@ def _normalize_literal_line(line):
             or re.match(r"^(status|commits|tests|decisions|unresolved)\s*:",
                         s)):
         return line
-    if REPORT_MARKER in line:
-        prefix = line.split("\\n", 1)[0]
-        rest = _strip_leading_id_tokens(_marker_rest(prefix) or "")
-        if _CLOSING_SUFFIX_RE.fullmatch(rest) \
-                or _STATUS_SUFFIX_RE.fullmatch(rest):
-            return line
     out = ""
     rest = line
     while True:
@@ -950,7 +1000,8 @@ def _normalize_literal_line(line):
             prefix = rest.split("\\n", 1)[0]
             rest_after_marker = _strip_leading_id_tokens(
                 _marker_rest(prefix) or "")
-            if _CLOSING_SUFFIX_RE.fullmatch(rest_after_marker):
+            if _CLOSING_SUFFIX_RE.fullmatch(rest_after_marker) \
+                    or _STATUS_SUFFIX_RE.fullmatch(rest_after_marker):
                 out += rest.replace("\\n", "\n")
                 break
         m = _LITERAL_SPLIT_RE.search(rest)
@@ -967,7 +1018,8 @@ def _normalize_literal_line(line):
         if REPORT_MARKER in segment:
             seg_rest = _strip_leading_id_tokens(
                 _marker_rest(segment) or "")
-            if _CLOSING_SUFFIX_RE.fullmatch(seg_rest):
+            if _CLOSING_SUFFIX_RE.fullmatch(seg_rest) \
+                    or _STATUS_SUFFIX_RE.fullmatch(seg_rest):
                 out += after.replace("\\n", "\n")
                 break
         rest = after
@@ -1225,6 +1277,10 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
         return {"action": "abandoned", "reason_code": reason_code,
                 "evidence": evidence, "note": note}
 
+    def usable_ts(value):
+        return value is not None and math.isfinite(value) \
+            and value <= now + GRACE_SECONDS
+
     # A queued dispatch without a queue file was invalidated or cleaned up
     if state == "queued":
         if queue_file_exists is False:
@@ -1249,7 +1305,7 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
         if not _idle_guards_ok(status_entry, status_absent):
             return keep("session not idle; undelivered check deferred")
         state_ts = st.get("state_ts")
-        if state_ts is None:
+        if not usable_ts(state_ts):
             return warn("unknown record time is unreadable; not abandoning")
         evidence["unknown_age_seconds"] = int(now - state_ts)
         if now - state_ts >= GRACE_SECONDS:
@@ -1269,7 +1325,7 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
         candidates = [parse_ts(status_entry.get("lastActivityAt"))
                       if isinstance(status_entry, dict) else None,
                       st.get("state_ts")]
-        times = [t for t in candidates if t is not None]
+        times = [t for t in candidates if usable_ts(t)]
         if not times:
             return warn("dispatch message not found; no time evidence; not abandoning")
         last_activity = max(times)
@@ -1337,7 +1393,7 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
                   st.get("state_ts")]
     candidates.extend(parse_ts(m.get("timestamp"))
                       for m in substantive_after_tail)
-    times = [t for t in candidates if t is not None]
+    times = [t for t in candidates if usable_ts(t)]
     if not times:
         return warn("last activity time unknown; not abandoning")
     last_activity = max(times)
@@ -1766,10 +1822,15 @@ def cmd_collect(args):
     if not targets:
         print("collect: no uncollected dispatches")
         return 0
+    statuses_error = None
     try:
         statuses = fetch_statuses()
-    except Exception:
+    except Exception as e:
         statuses = None  # still collect reports; abandonment is deferred
+        statuses_error = f"{type(e).__name__}: {e}"
+    if statuses_error:
+        print(f"collect: warning: statuses unavailable; abandonment deferred "
+              f"({statuses_error})")
     now = time.time()
     msg_cache = {}
     rows = []
@@ -1792,6 +1853,8 @@ def cmd_collect(args):
             # Isolate per-dispatch failures; one bad session must not
             # block collection for the rest.
             cur, note = st["state"], f"warning: fetch failed ({type(e).__name__}: {e})"
+        if statuses_error and st["state"] in ("sent", "unknown"):
+            note = f"statuses unavailable (abandonment deferred): {note}"
         rows.append((did, st["project"], cur, age, note))
     print(f"{'dispatch_id':<18} {'project':<16} {'state':<10} {'age':<7} note")
     for did, proj_key, state, age, note in rows:
@@ -1851,8 +1914,12 @@ def _cmd_flush_locked(args):
         required = ("dispatch_id", "project", "type", "base",
                     "content_hash", "package_file")
         missing = [k for k in required if k not in meta]
+        extra = meta.get("extra")
         if missing or not isinstance(meta.get("dispatch_id"), str) \
-                or not isinstance(meta.get("project"), str):
+                or not isinstance(meta.get("project"), str) \
+                or not isinstance(meta.get("type"), str) \
+                or not isinstance(meta.get("package_file"), str) \
+                or (extra is not None and not isinstance(extra, dict)):
             print(f"flush: skipped {qf.name} (invalid queue entry: "
                   f"missing or malformed keys)")
             continue

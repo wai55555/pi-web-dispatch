@@ -590,3 +590,13 @@ def test_statuses_failure_passes_no_refetch_no_abandon(tmp_path):
                  reconcile_fn=reconcile, state_path=tmp_path / "s.json")
     assert calls == [(None, False, False)]
     assert r["transitions"][0]["dispatch_id"] == "a"
+
+
+def test_replied_with_blocked_report_notifies_blocked(tmp_path):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": [], "last_collect": {}}')
+    snap = {"a": dict(_st("a", "replied"), report={"status": "blocked"})}
+    r = pw.cycle(states_fn=_seq(snap), statuses_fn=lambda: {},
+                 registry_fn=lambda: REG, state_path=state)
+    assert r["transitions"][0]["state"] == "blocked"
+    assert r["transitions"][0]["report"]["status"] == "blocked"

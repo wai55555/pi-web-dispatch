@@ -135,19 +135,27 @@ Report contract: ...
   rejected before sending. Credentials do not belong in packages.
 
 Parser boundaries: an id is accepted only from the block's marker line,
-dedicated `id:` header line, or attached closing marker (not from field
-values, prose, lists, quotes, or differently-cased field lines). Free-text
+dedicated `id:`/`Report id:` header line (case-insensitive), or attached
+closing marker, not from field values, prose, lists, quotes, or field-like
+lines such as `STATUS: ...`. A trailing punctuation character directly
+after an id (`.`, `,`, `;`, `)`) is allowed while `.0`/`/0`/`:0` suffixes
+and hyphen/alphanumeric continuations are rejected. Free-text
 `unresolved`/`decisions` values consume the rest of an inline line; placing
 them before `status` in inline or literal form is not supported because a
 literal `\nstatus:` inside a free-text value is intentionally not promoted
 to a field. Literal-newline normalization is line-scoped and skips
-free-text values, so quoted literal escapes inside `commits`/`tests` are not
-interpreted as fields. Closing-marker suffixes close the preceding block
-when the next non-blank line is not a report field; a suffix used as an
-opening label works when fields follow immediately, but a closing suffix
-followed directly by a prose line that looks like `status:` is ambiguous
-and treated as an opening block. When an earlier real-newline report exists,
-a later literal-newline update is not retroactively considered.
+free-text values, but a literal `\n` before a field name inside
+`commits`/`tests` is treated as a field separator and can affect later
+fields. Status-word/closing-suffix marker lines with following fields are
+treated as opening markers only when no earlier valid report exists; when an
+earlier valid report exists, they act as closing markers to avoid
+overwriting it (so a second report labeled `done` after the first is treated
+as closing). Marker boundaries are recognized for line-start markers and
+legacy prose-prefixed opening markers when no earlier valid report exists;
+prose-prefixed closing markers and closing labels longer than 16 characters
+are not recognized as boundaries and may be parsed as part of the
+surrounding block. When an earlier real-newline report exists, a later
+literal-newline update is not retroactively considered.
 
 ## Send flow
 

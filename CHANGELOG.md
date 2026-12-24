@@ -49,11 +49,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after the tail assistant are bounded by the same abandonment grace (or
   warn when their timestamp is unreadable), and malformed numeric
   timestamps no longer crash classification.
-- `flush` isolates malformed queue entries and missing package files per
-  entry so later queued dispatches continue, while malformed session
-  status activity is reported as malformed instead of crashing. The
+- `flush` isolates malformed queue entries (including non-object `extra`
+  and field type errors) and missing package files per entry so later
+  queued dispatches continue; `deliver` validates `extra` before apply.
+  Malformed session statuses entries are filtered in `fetch_statuses`
+  while malformed status activity/model is reported explicitly, and collect
+  output notes when abandonment is deferred by a statuses failure. The
   cancel-during-apply limitation (message delivered but ledger remains
   cancelled and report is not collected) is documented.
+- Ledger reads skip malformed lines with line-numbered stderr warnings
+  while processing valid lines (or fail clearly when no valid events
+  remain). Numeric timestamps reject overflow/non-finite values and far
+  future observations no longer suppress abandonment. Watch reports a
+  `replied` record whose report status is `blocked` as a `blocked`
+  transition. Report parsing handles status-word opening labels when no
+  prior report exists, allows trailing punctuation after ids, and documents
+  remaining marker/parser boundaries.
 
 ## [0.3.0] - 2026-12-22
 
