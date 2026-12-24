@@ -267,12 +267,15 @@ at CLI validation before the cycle runs.
 orphan queue files are reported there, by collect, and by watch, with lock
 contention/appearance/open failure surfaced as a deferred check (including
 queue counts) and an empty queue returning immediately. Orphan scanning
-retries once for a concurrent torn append. `send` rechecks ledger errors just
-before queueing/applying (including after `--save-first` waits) and checks the
-queue ledger append under the ledger lock, so a ledger corrupted during apply
-or append cannot be extended with a successful-looking record; if a
-previously populated ledger vanishes during the operation, the record is
-refused instead of creating a fresh ledger. When statuses cannot be fetched (including malformed entries or a missing
+retries once for a concurrent torn append, treats non-regular lock paths and
+lock-open/flock failures as dedicated deferred checks, and re-lists the queue
+on lock failure so an emptied queue returns cleanly. `send` rechecks ledger
+errors just before queueing/applying (including after `--save-first` waits),
+captures the history baseline at the initial ledger gate, and checks the queue
+ledger append under the ledger lock, so a ledger corrupted during apply or
+append cannot be extended with a successful-looking record; if a previously
+populated ledger vanishes during the operation, the record is refused
+(including flush's expected-state path) instead of creating a fresh ledger. When statuses cannot be fetched (including malformed entries or a missing
 `statuses` key), reports are still collected without abandonment checks
 (throttled within the grace period) and the failure is recorded. Cycle errors (statuses fetch
 failure, bad queue/registry entries, failed hooks) appear in the JSON

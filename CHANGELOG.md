@@ -180,7 +180,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recreate a vanished ledger during apply/queue (record-failed), scan
   reports lock appearance/open failure with queue counts, retries one torn
   read, and returns early on an empty queue; flush orphan wording is neutral
-  and invalid-JSON removals are announced. Parser ownership rules: any other-dispatch id token on the marker
+  and invalid-JSON removals are announced. Flush expected-state appends
+  require the pre-send ledger history, hold when the immediate pre-send
+  ledger record disappeared, and send captures its history baseline at the
+  ledger gate (uncertain capture = history). Orphan scan rejects non-regular/
+  FIFO lock paths, maps flock/open failures to dedicated counted deferrals,
+  re-lists on lock failure, includes counts on generic failures, and handles
+  general prose-prefixed same-line blocks and free-text-then-next-marker
+  literal forms; the linearity test now uses many id segments. Parser ownership rules: any other-dispatch id token on the marker
   line, in the bounded preceding region (up to 5 lines), on internal
   non-field lines, or on the closing marker blocks the block; field-line
   values remain ignored (documented asymmetry); literal prefixed dedicated

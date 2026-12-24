@@ -160,13 +160,15 @@ literal-newline normalization fallback applies the same other-id rejection
 to both the normalized and direct selected report block's raw segment range
 (from the selected marker segment to the next marker candidate or end),
 even when the initial non-normalized parse already succeeded. This covers
-prose-/wrapper-prefixed marker lines (including a prefixed second block on
-the same physical line) and multiple literal blocks without cross-block
+prose-/wrapper-prefixed marker lines of up to 200 characters (including a
+prefixed second block on the same physical line) and multiple literal blocks without cross-block
 contamination. Preceding literal id lines are also scanned when the selected
 block has no prior marker candidate, matching the real-newline preceding
 region. `unresolved`/`decisions`
 free text is exempt only when it is the block tail; if a later field line
-follows, the remaining segments are still scanned for other ids. Prose
+follows, the remaining segments are still scanned for other ids. A literal
+next marker after free-text starts a separate block (the guard stops there)
+and the leading free-text value is trimmed before that marker. Prose
 outside the selected block and other ids in a tail free-text value do not
 invalidate an otherwise valid literal report. A
 closing marker line with any other-id token blocks the block; otherwise its
@@ -238,16 +240,22 @@ package/meta files are removed on queue-append failure, and an applied
 dispatch that cannot be recorded returns `record-failed-applied` (non-zero)
 without appending to the broken ledger. If a ledger that had content before
 the apply/queue operation vanishes or empties by append time, the append is
-refused rather than silently starting a new ledger containing only the new
-`sent`/`queued` record. `--dry-run` reports ledger read
+refused (including the flush `expected_states` path) rather than silently
+starting a new ledger containing only the new `sent`/`queued`/`unknown`
+record; flush also holds a queue entry whose ledger record disappeared at
+the immediate pre-send re-read. The send history baseline is captured at the
+initial ledger gate (not only at the deliver/queue entry), and an uncertain
+capture failure is treated as history. `--dry-run` reports ledger read
 errors with a non-zero exit instead of printing a misleading preflight. `status` is read-only (it does not create data directories or lock files)
 and exits non-zero on ledger errors or queue files without ledger records;
 the orphan check re-reads ledger states under a read-only/nonblocking send
-lock, reports lock contention/appearance during scan/open failure as a
-deferred check with queue counts instead of silently skipping or
-misclassifying it as a queue-listing error, retries one concurrent torn read,
-and returns immediately when the queue is empty so a long-running send does
-not make status/watch fail. Queue listing errors are reported separately. `collect` continues
+lock. It reports lock contention/appearance, non-regular/FIFO lock paths,
+lock-open and other flock failures as dedicated deferred checks with queue
+counts, retries one concurrent torn read, and returns immediately when the
+queue is empty so a long-running send does not make status/watch fail. On
+lock busy/open failure it re-lists the queue and returns cleanly if it has
+become empty; generic scan failures also include the current queue count.
+Queue listing errors are reported separately. `collect` continues
 sent/unknown collection when queue listing fails and reports the queue error
 at the end. Orphan queue files are surfaced by collect/watch/status rather
 than silently idling; watch still attempts flush when queue files exist even
