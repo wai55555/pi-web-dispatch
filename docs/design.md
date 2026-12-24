@@ -141,9 +141,11 @@ Report contract: ...
 Parser boundaries: ownership is decided by the first id token in the
 block's marker/header region (the marker line including after field values,
 preceding header lines, a dedicated id-only header line, or an attached
-closing marker, case-insensitive and in literal-newline form). A preceding
-header first id token naming another dispatch overrides any later own id in
-the marker line, internal dedicated line, or closing marker. A block whose
+closing marker, case-insensitive and in literal-newline form). A preceding id token (either on an earlier line or before the marker on the
+same line) naming another dispatch overrides any later own id in the marker
+line, internal dedicated line, or closing marker; prose-prefixed marker
+lines without an id token still work. A `goal_complete` fallback to
+`done` is used only when all id tokens in the summary are the target id. A block whose
 marker line or preceding header first id token names another dispatch id is
 not claimed by a later own-id header. For own-id validation, marker-line and
 dedicated-header ids must be in structured header form (allowed wrappers
@@ -153,7 +155,7 @@ dedicated-header ids must be in structured header form (allowed wrappers
 another id token still blocks the block while an own id mention does not
 validate it (asymmetric by design). Literal-newline forms split dedicated
 prefixed lines (`#`, `**Report**`, `(Report)`, `(id:...)`) the same way as
-real-newline forms. Line-start markers with id-like tokens
+real-newline forms, and the `Report` prefix is singular. Line-start markers with id-like tokens
 are recognized as block boundaries even when the id token has an invalid
 suffix (so following fields do not leak into a previous report).
 Trailing punctuation after an id is tolerated only when it is not followed
@@ -208,12 +210,18 @@ scheduler loop can simply retry on its next cycle.
 only if the dispatch is still `queued` after `apply`; a dispatch cancelled
 or abandoned concurrently is not resurrected in the ledger. It refreshes
 ledger states after already-present records, holds a same-content queued
-entry while another same-hash/same-mode dispatch is `unknown`, cancels
+entry while another same-hash/same-mode dispatch is `unknown` (first running
+blocker reconciliation so expired unknowns cannot block forever), cancels
 duplicate queued entries only when the cancellation ledger append succeeds
-(otherwise keeps/errors), and blocks same-content follow-ups in the same
-cycle after a record-failed apply (trying cancel before quarantine).
-Hash-level session checks also cancel a queued send when the same hash is
-already present under another dispatch id. `flush` and
+(otherwise keeps/errors), and treats orphan queue entries without a ledger
+record as removable when cancelled. Hash-level session checks cancel a
+queued send when the same hash is already present under another dispatch
+id, unless every same-hash/same-mode ledger record is abandoned/cancelled
+(legitimate resend). Applied dispatches whose ledger record failed are never
+cancelled: flush retries recording `sent`/`unknown` immediately, otherwise
+quarantines with a `recover_event` marker, and collect/flush recover the
+marker to `sent`/`unknown` once ledger IO works again so reports can be
+collected. `flush` and
 `send` share the same reentrant send lock around preflight/delivery, so
 `max_active` is respected across them; `--wait` temporarily releases that
 lock while waiting (including nested `--save-first` waits), and a
@@ -225,9 +233,9 @@ another same-hash/same-mode dispatch is already sent/replied/etc. Before
 sending, flush checks whether the session already contains a matching user
 message (exact `[pi-dispatch] ` header with unique, token-bounded id/hash/
 type/project/base fields for normal packages; exact `/goal Read <goal_path>
-and complete the work exactly as instructed there.` first line plus
-token-bounded report id on the same line as `[pi-dispatch-report]` and a
-standalone `(hash:<12>)` line for goal packages) and records `sent` instead
+and complete the work exactly as instructed there.` first line plus a
+report line starting with `[pi-dispatch-report]` and carrying the
+token-bounded id and a standalone `(hash:<12>)` line for goal packages) and records `sent` instead
 of resending; if
 session messages cannot be fetched or the payload is not a list, the
 dispatch is held rather than sent. `fetch_messages` requires a dict response
@@ -260,8 +268,8 @@ header's id/type/project/base/hash. Project/base/type fields reject
 whitespace and `hash:`, `--wait`/`--save-wait` must be non-negative, and
 registry/project shapes plus existing session ids are validated. Watch uses
 a short 60-second throttle for no-activity and statuses/entry-error deferred
-collections, and records quarantined `.failed` markers even when rename
-falls back; if marker creation fails, the queue file is invalidated instead
+collections, catches lock-setup failures in `run_cycle` without raising,
+and records quarantined `.failed` markers even when rename falls back; if marker creation fails, the queue file is invalidated instead
 of unlinked so it cannot be settled as queue-lost.
 
 ## State machine and ledger

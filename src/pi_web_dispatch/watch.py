@@ -555,14 +555,18 @@ def run_cycle(dry_run=False, on_terminal=None):
         except Exception as e:
             return {"error": f"{type(e).__name__}: {e}", "dry_run": True,
                     "transitions": []}
-    pd._ensure_dirs()
-    lock_path = pd.locks_dir() / "watch.lock"
-    with open(lock_path, "a+") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return {"skipped": "locked", "transitions": []}
-        try:
-            return cycle(dry_run=dry_run, on_terminal=on_terminal)
-        except Exception as e:
-            return {"error": f"{type(e).__name__}: {e}", "transitions": []}
+    try:
+        pd._ensure_dirs()
+        lock_path = pd.locks_dir() / "watch.lock"
+        with open(lock_path, "a+") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return {"skipped": "locked", "transitions": []}
+            try:
+                return cycle(dry_run=dry_run, on_terminal=on_terminal)
+            except Exception as e:
+                return {"error": f"{type(e).__name__}: {e}",
+                        "transitions": []}
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}", "transitions": []}

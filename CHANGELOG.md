@@ -109,8 +109,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   detects same-hash packages under other dispatch ids, blocks record-failed
   same-content follow-ups (cancel attempted before quarantine), and holds on
   invalid/missing message payloads. Goal/report matching is same-line
-  marker/id and standalone hash-line based; duplicate normal header fields
-  are rejected. The first-id-token ownership rule applies across marker
+  marker/id and standalone hash-line based (quoted marker lines do not
+  match); duplicate normal header fields are rejected. `goal_complete`
+  fallback requires all id tokens to be the target id; preceding other ids
+  on the same marker line override later own ids; literal dedicated
+  prefixed lines match real-newline forms and `Report` is singular.
+  Applied dispatches with failed ledger records are retried/recovered as
+  sent/unknown instead of cancelled, abandoned same-hash resends are
+  allowed in flush, unknown blockers are reconciled before holding, orphan
+  duplicate queue entries are removable, and watch lock-setup failures are
+  reported as errors. The first-id-token ownership rule applies across marker
   fields, preceding headers and literal forms (preceding other ids override
   later own ids; literal prefixed dedicated lines parse like real newlines;
   dedicated-id scanning is linear); statuses/entry deferred collections use

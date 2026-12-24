@@ -1904,7 +1904,8 @@ def test_flush_skips_queue_file_removed_after_glob(env, monkeypatch):
     class FlakyQueueDir:
         def glob(self, pattern):
             files = sorted(real_qdir.glob(pattern))
-            files[0].unlink()
+            if pattern == "*.json" and files:
+                files[0].unlink()
             return files
 
         def exists(self):
@@ -3964,7 +3965,7 @@ def test_record_failed_duplicate_cancels_instead_of_quarantine(env, monkeypatch)
                              content_hash, "body"), "max_active")
     assert pd.main(["flush"]) == 1
     states = pd.derive_states(pd.read_ledger())
-    assert states["a" * 16]["state"] == "cancelled"
+    assert states["a" * 16]["state"] == "sent"
     assert states["b" * 16]["state"] == "cancelled"
     qdir = env["tmp"] / "queue"
     assert not list(qdir.glob("*.json"))
@@ -4033,3 +4034,231 @@ def test_dedicated_id_token_large_prefix_linear():
     elapsed = time.monotonic() - start
     assert rep["status"] == "done"
     assert elapsed < 1.0
+
+
+# ---------------------------------------------------------------- review fixes 17
+def test_parse_goal_report_rejects_other_id_fallback():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    t1 = (f"Goal complete: id:{other} [pi-dispatch-report] id:{did}\n"
+          "status: done\ncommits: x\n")
+    assert pd.parse_goal_report(t1, did) is None
+    t2 = (f"Goal complete: [pi-dispatch-report] id:{other}\n"
+          "status: blocked\n"
+          f"unresolved: id:{did} pending\n")
+    assert pd.parse_goal_report(t2, did) is None
+    own = (f"Goal complete: [pi-dispatch-report] id:{did}\n"
+           "status: blocked\nunresolved: none\n")
+    rep = pd.parse_goal_report(own, did)
+    assert rep["status"] == "blocked"
+
+
+def test_parse_report_marker_line_prefix_other_blocks_own_positions():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    cases = [
+        f"id:{other} [pi-dispatch-report] id:{did}\nstatus: done\n",
+        f"id:{other} [pi-dispatch-report]\nid:{did}\nstatus: done\n",
+        f"id:{other} [pi-dispatch-report]\nstatus: done\ncommits: x\n"
+        f"[pi-dispatch-report] Report id:{did}\n",
+    ]
+    for text in cases:
+        assert pd.parse_report(text, did) is None, text
+    prose = pd.parse_report(
+        f"Goal complete: [pi-dispatch-report] id:{did}\n"
+        "status: done\ncommits: abc\n", did)
+    assert prose["status"] == "done"
+
+
+def test_flush_allows_resend_after_abandoned_same_hash(env):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    content_hash = "a" * 64
+    old_did = "a" * 16
+    pd.append_ledger(old_did, "demo-app", "sess-1", "abandoned",
+                     {"content_hash": content_hash, "base": "b",
+                      "type": "review-fix"})
+    env["fake"].messages["sess-1"].append(
+        _msg("user", pd.build_package(old_did, "review-fix", "demo-app",
+                                      "b", content_hash, "body")))
+    new_did = "b" * 16
+    pd.queue_package(
+        new_did, "demo-app", {"session": "sess-1"}, "review-fix", "b",
+        content_hash,
+        pd.build_package(new_did, "review-fix", "demo-app", "b",
+                         content_hash, "body"), "max_active")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 1
+    states = pd.derive_states(pd.read_ledger())
+    assert states[old_did]["state"] == "abandoned"
+    assert states[new_did]["state"] == "sent"
+
+
+def test_record_failed_applied_recovers_sent_and_report(env, monkeypatch, capsys):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    did = _sent_dispatch_id(env)
+    env["fake"].set_idle("sess-1")
+    monkeypatch.setattr(pd, "apply_message", lambda *a, **kw: "applied")
+    real_append = pd.append_ledger_if_current
+    state = {"failed": False}
+
+    def flaky_append(*a, **kw):
+        if not state["failed"]:
+            state["failed"] = True
+            raise OSError("ledger full")
+        return real_append(*a, **kw)
+
+    monkeypatch.setattr(pd, "append_ledger_if_current", flaky_append)
+    assert pd.main(["flush"]) == 1
+    states = pd.derive_states(pd.read_ledger())
+    assert states[did]["state"] == "sent"
+    env["fake"].inject_assistant("sess-1", REPORT.format(did=did))
+    assert pd.main(["collect"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "replied"
+
+
+def test_already_present_ledger_failure_recovers_via_collect(env, monkeypatch):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    content_hash = "a" * 64
+    did = "a" * 16
+    pkg = pd.build_package(did, "review-fix", "demo-app", "b",
+                           content_hash, "body")
+    env["fake"].messages["sess-1"].append(_msg("user", pkg))
+    pd.queue_package(did, "demo-app", {"session": "sess-1"}, "review-fix",
+                     "b", content_hash, pkg, "max_active")
+    real_append = pd.append_ledger_if_current
+    fail = {"on": True}
+
+    def flaky_append(*a, **kw):
+        if fail["on"]:
+            raise OSError("ledger full")
+        return real_append(*a, **kw)
+
+    monkeypatch.setattr(pd, "append_ledger_if_current", flaky_append)
+    assert pd.main(["flush"]) == 1
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "queued"
+    qdir = env["tmp"] / "queue"
+    assert list(qdir.glob("*.failed"))
+    fail["on"] = False
+    env["fake"].inject_assistant("sess-1", REPORT.format(did=did))
+    assert pd.main(["collect"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "replied"
+    assert not list(qdir.glob("*.failed"))
+
+
+def test_orphan_duplicate_queue_is_removed(env, capsys):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    content_hash = "a" * 64
+    existing = "a" * 16
+    env["fake"].messages["sess-1"].append(
+        _msg("user", pd.build_package(existing, "review-fix", "demo-app",
+                                      "b", content_hash, "body")))
+    did = "b" * 16
+    pkg_path = pd.packages_dir() / f"{did}.txt"
+    pkg_path.parent.mkdir(parents=True, exist_ok=True)
+    pkg_text = pd.build_package(did, "review-fix", "demo-app", "b",
+                                content_hash, "body")
+    pkg_path.write_text(pkg_text, encoding="utf-8")
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    qpath = qdir / f"{did}.json"
+    qpath.write_text(json.dumps({
+        "dispatch_id": did, "project": "demo-app", "session": "sess-1",
+        "type": "review-fix", "base": "b", "content_hash": content_hash,
+        "package_file": str(pkg_path), "extra": {}}), encoding="utf-8")
+    assert pd.main(["flush"]) == 0
+    assert not qpath.exists()
+    assert env["fake"].apply_count == 0
+
+
+def test_flush_reconciles_unknown_blocker_before_same_unknown_hold(env):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["demo-app"]["max_active"] = 2
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    content_hash = "a" * 64
+    old_did = "a" * 16
+    _append_old_event(env, old_did, "unknown", 3600,
+                      {"content_hash": content_hash, "base": "b",
+                       "type": "review-fix"})
+    new_did = "b" * 16
+    pd.queue_package(
+        new_did, "demo-app", {"session": "sess-1"}, "review-fix", "b",
+        content_hash,
+        pd.build_package(new_did, "review-fix", "demo-app", "b",
+                         content_hash, "body"), "max_active")
+    assert pd.main(["flush"]) == 0
+    states = pd.derive_states(pd.read_ledger())
+    assert states[old_did]["state"] == "abandoned"
+    assert states[new_did]["state"] == "sent"
+    assert env["fake"].apply_count == 1
+
+
+def test_cancel_unlink_failure_cleans_on_next_flush(env, monkeypatch, capsys):
+    env["fake"]["statuses"] if False else None
+    env["fake"].statuses["sess-1"] = _idle_status()
+    content_hash = "a" * 64
+    pd.append_ledger("a" * 16, "demo-app", "sess-1", "sent",
+                     {"content_hash": content_hash, "base": "b",
+                      "type": "review-fix"})
+    did = "b" * 16
+    pd.queue_package(
+        did, "demo-app", {"session": "sess-1"}, "review-fix", "b",
+        content_hash,
+        pd.build_package(did, "review-fix", "demo-app", "b",
+                         content_hash, "body"), "max_active")
+    qfile = env["tmp"] / "queue" / f"{did}.json"
+    real_unlink = Path.unlink
+    fail = {"on": True}
+
+    def bad_unlink(self, *a, **kw):
+        if fail["on"] and self == qfile:
+            raise OSError("unlink failed")
+        return real_unlink(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "unlink", bad_unlink)
+    assert pd.main(["flush"]) == 1
+    assert qfile.exists()
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "cancelled"
+    fail["on"] = False
+    capsys.readouterr()
+    assert pd.main(["flush"]) == 0
+    assert not qfile.exists()
+    assert "invalid queue entry" not in capsys.readouterr().out
+
+
+def test_flush_ignores_quoted_goal_marker_for_already_present(env):
+    content_hash = "a" * 64
+    goal_path = "/tmp/real-goal.md"
+    did = "a" * 16
+    pkg = pd.build_goal_message(did, goal_path, content_hash, "body")
+    env["fake"].messages["sess-1"] = [_msg(
+        "user",
+        f"/goal Read {goal_path} and complete the work exactly as "
+        f"instructed there.\n> quoted [pi-dispatch-report] id:{did}\n"
+        f"(hash:{content_hash[:12]})\n")]
+    pkg_path = pd.packages_dir() / f"{did}.txt"
+    pkg_path.parent.mkdir(parents=True, exist_ok=True)
+    pkg_path.write_text(pkg, encoding="utf-8")
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    pd.append_ledger(did, "demo-app", "sess-1", "queued",
+                     {"content_hash": content_hash, "base": "b",
+                      "type": "spec-impl", "mode": "goal",
+                      "goal_path": goal_path})
+    (qdir / f"{did}.json").write_text(json.dumps({
+        "dispatch_id": did, "project": "demo-app", "session": "sess-1",
+        "type": "spec-impl", "base": "b", "content_hash": content_hash,
+        "package_file": str(pkg_path),
+        "extra": {"mode": "goal", "goal_path": goal_path}}), encoding="utf-8")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 1
+
+
+def test_parse_report_repeated_report_dedicated_line_rejected():
+    did = "0123456789abcdef"
+    real = (f"[pi-dispatch-report]\nReport Report id:{did}\n"
+            "status: done\ncommits: abc\n")
+    lit = (f"[pi-dispatch-report]\\nReport Report id:{did}\\n"
+           "status: done\\ncommits: abc")
+    assert pd.parse_report(real, did) is None
+    assert pd.parse_report(lit, did) is None

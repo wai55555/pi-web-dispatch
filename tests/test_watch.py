@@ -760,3 +760,13 @@ def test_entry_error_with_activity_uses_short_throttle(tmp_path):
     pw.cycle(**kw)
     pw.cycle(**kw)
     assert len(seen) == 2
+
+
+def test_run_cycle_lock_setup_failure_returns_error(monkeypatch):
+    def fail():
+        raise OSError("cannot create data dir")
+
+    monkeypatch.setattr(pw.pd, "_ensure_dirs", fail)
+    r = pw.run_cycle()
+    assert "error" in r
+    assert r["transitions"] == []
