@@ -248,9 +248,10 @@ the apply/queue operation vanishes, empties, or is recreated as a different
 file by append time, the append is refused (including the flush
 `expected_states` path and collect reconciliation, where a vanished dispatch
 record is always an error rather than "already settled") rather than silently
-starting a new ledger or losing another dispatch's records. Send captures the gate-time history flag and a ledger
-inode/content-prefix snapshot; if history existed but the snapshot is missing
-or unreadable, send refuses before apply. Concurrent appends on the same
+starting a new ledger or losing another dispatch's records. Send captures a ledger inode/content-prefix snapshot before the gate and then
+the gate-time history flag; if history existed but the snapshot is missing or
+unreadable, send refuses before apply. A replacement between snapshot and gate
+is detected by the append-time snapshot match. Concurrent appends on the same
 ledger are allowed while deletion/recreation/truncation is detected (the
 snapshot is taken atomically from one file descriptor). Flush also holds a queue entry whose ledger record disappeared at
 the immediate pre-send re-read. The send history baseline is captured at the
@@ -272,13 +273,14 @@ so FIFO, symlink, or replaced lock paths surface as one unified lock error
 (never a traceback or a false lock acquisition). A suspended send lock closes
 its old descriptor before reopening, nested suspension preserves the outer
 depth, a reacquire failure resets the depth/state, and nested commands during
-suspension acquire a real temporary lock. Writer/send locks verify the path
-inode again on exit; replacement during a long hold raises a lock error, and
-save-first aborts when collect returns non-zero. On
+suspension acquire a real temporary lock. Writer/send locks verify the path inode again on exit, but a replacement
+after completed work is reported as a warning and the committed side effects
+are kept (read-only scan locks fail the scan instead); save-first aborts only
+when collect reports ledger errors, not for unrelated queue/marker warnings. On
 lock busy/open failure it re-lists the queue and returns cleanly if it has
-become empty; generic scan failures include the current queue count and are not
-misattributed as lock busy; if a re-list shows the queue became empty the
-scan returns clean (accepted empty-queue suppression). Queue listing errors
+become empty; generic scan failures include the current queue count even when the re-list
+also fails, and are not misattributed as lock busy; if a re-list shows the
+queue became empty the scan returns clean (accepted empty-queue suppression). Queue listing errors
 are reported separately. `collect` continues
 sent/unknown collection when queue listing fails and reports the queue error
 at the end. Orphan queue files are surfaced by collect/watch/status rather
@@ -375,8 +377,9 @@ skip is a benign overlap with a running cycle). Hook processing enforces
 a per-cycle 300-second total budget: default subprocess hooks are capped to
 the remaining budget (spawn time and post-timeout kill/drain of up to about
 5 seconds can slightly exceed the nominal budget; any `killpg` OSError on
-timeout falls back to `proc.kill()`, and if both kill paths fail the timeout
-error explicitly notes that the hook may still be running), failed/deferred
+timeout falls back to `proc.kill()`, non-timeout communicate failures also
+attempt to kill the process group, and if kill or drain fails the timeout/
+original error explicitly notes that the hook may still be running), failed/deferred
 transitions are rotated to the front of the next cycle and persisted in
 `hook_deferred` so later transitions are not starved, When transitions are about to run,
 watch first probes persistability by rewriting/fsyncing state before any
@@ -422,9 +425,10 @@ and still has a record for the dispatch; a marker whose ledger record vanished
 is left for inspection with an error instead of being silently unlinked.
 Stale markers are checked before `recover_event` validation so an
 invalid-event stale marker does not wedge recovery. Recovery and duplicate
-cancellation appends use an operation-start snapshot; reconciliation still
-fails closed on a missing dispatch record but does not additionally verify
-the full history identity (accepted scope). A marker with no ledger record
+cancellation appends require an operation-start snapshot and defer/keep the
+queue when it cannot be captured; reconciliation still fails closed on a
+missing dispatch record but does not additionally verify the full history
+identity (accepted scope). A marker with no ledger record
 intentionally keeps flush fail-closed until manually inspected/removed, which
 can hold unrelated queued entries in the meantime. While
 the ledger is missing/empty/whitespace-only, flush holds all queue entries

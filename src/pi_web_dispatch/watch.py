@@ -268,6 +268,19 @@ def _run_on_terminal(cmd, payload, timeout=None):
                     "still be running")
             err = (err + "\n" + note) if err else note
         raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
+    except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        raise
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
 

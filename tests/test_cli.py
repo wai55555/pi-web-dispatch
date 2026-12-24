@@ -5977,7 +5977,9 @@ def test_save_first_wait_ledger_corruption_gate(env, capsys, monkeypatch):
     assert pd.main(goal_args(env["body"]) + ["--save-first"]) == 1
     assert env["fake"].apply_count == 1
     err = capsys.readouterr().err
-    assert "collect reported errors" in err or "refusing to send" in err
+    assert ("collect reported errors" in err
+            or "collect reported ledger errors" in err
+            or "refusing to send" in err)
 
 
 def test_watch_orphan_flush_recovers_next_cycle(env, capsys):
@@ -6459,16 +6461,16 @@ def test_scan_flock_nonblocking_oserror_is_dedicated(env, monkeypatch):
     assert "could not lock send lock" in error
 
 
-def test_scan_held_lock_replacement_detected(env):
+def test_scan_held_lock_replacement_detected(env, capsys):
     qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
     (qdir / f"{'a' * 16}.json").write_text("{}", encoding="utf-8")
-    with pytest.raises(pd.LockPathError):
-        with pd._send_lock():
-            lock_path = pd.locks_dir() / "send.lock"
-            lock_path.unlink()
-            lock_path.write_text("replacement", encoding="utf-8")
-            qfiles, orphans, error = pd.scan_queue_files({})
-            assert "replaced while locked" in error
+    with pd._send_lock():
+        lock_path = pd.locks_dir() / "send.lock"
+        lock_path.unlink()
+        lock_path.write_text("replacement", encoding="utf-8")
+        qfiles, orphans, error = pd.scan_queue_files({})
+        assert "replaced while locked" in error
+    assert "completed operation is kept" in capsys.readouterr().err
 
 
 def test_lock_symlink_rejected(env):
@@ -6534,7 +6536,6 @@ def test_on_terminal_kill_and_killpg_both_fail_surfaces_note(tmp_path,
 def test_send_gate_snapshot_loss_fails_closed(env, capsys, monkeypatch, mode):
     pd.append_ledger("z" * 16, "demo-app", "sess-1", "cancelled", {})
     def bad_snapshot():
-        (env["tmp"] / "ledger.jsonl").unlink(missing_ok=True)
         if mode == "error":
             raise pd.LedgerReadError("snapshot read failed")
         return None
@@ -6638,3 +6639,117 @@ def test_hook_drain_failure_adds_note(tmp_path, monkeypatch):
     with pytest.raises(subprocess.TimeoutExpired) as exc:
         pw._run_on_terminal("hook", "{}")
     assert "could not be killed or reaped" in (exc.value.stderr or "")
+
+
+def test_committed_append_survives_lock_replacement(env, capsys, monkeypatch):
+    real = pd._append_ledger_unlocked
+    def append_then_replace(*a, **kw):
+        rec = real(*a, **kw)
+        lock_path = pd.locks_dir() / "ledger.lock"
+        lock_path.unlink(missing_ok=True)
+        lock_path.write_text("replacement", encoding="utf-8")
+        return rec
+    monkeypatch.setattr(pd, "_append_ledger_unlocked", append_then_replace)
+    assert pd.main(send_args(env["body"])) == 0
+    assert "SENT" in capsys.readouterr().out
+    states = pd.derive_states(pd.read_ledger())
+    assert list(states.values())[0]["state"] == "sent"
+
+
+def test_gate_snapshot_recreated_ledger_fails_closed(env, monkeypatch, capsys):
+    pd.append_ledger("z" * 16, "demo-app", "sess-1", "cancelled", {})
+    real_content = pd.ledger_file_has_content
+    replaced = {"done": False}
+    def replace_after_snapshot():
+        if not replaced["done"]:
+            replaced["done"] = True
+            (env["tmp"] / "ledger.jsonl").unlink()
+            pd.append_ledger("y" * 16, "demo-app", "sess-1", "cancelled", {})
+        return real_content()
+    monkeypatch.setattr(pd, "ledger_file_has_content",
+                        replace_after_snapshot)
+    assert pd.main(send_args(env["body"])) == 5
+    states = pd.derive_states(pd.read_ledger())
+    assert list(states) == ["y" * 16]
+
+
+def test_scan_readonly_lock_replacement_is_error(env, monkeypatch):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{'a' * 16}.json").write_text("{}", encoding="utf-8")
+    lock_path = pd.locks_dir() / "send.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_text("", encoding="utf-8")
+    real_read = pd.read_ledger_with_errors
+    def read_then_replace():
+        lock_path.unlink(missing_ok=True)
+        lock_path.write_text("replacement", encoding="utf-8")
+        return real_read()
+    monkeypatch.setattr(pd, "read_ledger_with_errors", read_then_replace)
+    qfiles, orphans, error = pd.scan_queue_files({})
+    assert "replaced while locked" in error
+
+
+def test_parse_report_mention_line_between_free_text_and_fields():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    for field in ("decisions", "unresolved"):
+        for prefix in ("", "A" * 150 + " ", "**", "Done: "):
+            text = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                    f"{field}: x\\n{prefix}[pi-dispatch-report] id:{other}\n"
+                    "note [pi-dispatch-report] mention\n"
+                    "status: blocked\ncommits: evil")
+            assert pd.parse_report(text, did) is None
+            reverse = (f"[pi-dispatch-report] id:{other}\\nstatus: blocked\n"
+                       f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                       f"{field}: x\\n{prefix}[pi-dispatch-report] id:{other}\n"
+                       "note [pi-dispatch-report] mention\n"
+                       "status: blocked\ncommits: evil")
+            rep = pd.parse_report(reverse, did)
+            assert rep is None or (rep.get("status") == "done"
+                                   and rep.get("commits") != "evil")
+
+
+def test_parse_report_decisions_mention_then_unresolved_allowed():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\ndecisions: x\\n"
+            "see [pi-dispatch-report] format\nunresolved: none")
+    rep = pd.parse_report(text, did)
+    assert rep is not None and rep["status"] == "done"
+    assert "see [pi-dispatch-report] format" in rep["decisions"]
+
+
+def test_on_terminal_communicate_oserror_kills_and_reraises(tmp_path,
+                                                             monkeypatch):
+    from pi_web_dispatch import watch as pw
+    called = []
+    class FakeProc:
+        pid = 55
+        args = "hook"
+        def communicate(self, input=None, timeout=None):
+            raise OSError("pipe broken")
+        def kill(self):
+            called.append("kill")
+    monkeypatch.setattr(pw.subprocess, "Popen", lambda *a, **kw: FakeProc())
+    def killpg(*a, **kw):
+        called.append("killpg")
+    monkeypatch.setattr(pw.os, "killpg", killpg)
+    with pytest.raises(OSError):
+        pw._run_on_terminal("hook", "{}")
+    assert "killpg" in called
+
+
+def test_recovery_snapshot_failure_defers_marker(env, capsys, monkeypatch):
+    pd.append_ledger("a" * 16, "demo-app", "sess-1", "queued",
+                     {"content_hash": "a" * 64, "base": "b",
+                      "type": "review-fix"})
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    marker = qdir / f"{'a' * 16}.json.failed"
+    marker.write_text(json.dumps({"dispatch_id": "a" * 16,
+                                  "recover_event": "sent"}),
+                      encoding="utf-8")
+    monkeypatch.setattr(pd, "ledger_snapshot",
+                        lambda: (_ for _ in ()).throw(
+                            pd.LedgerReadError("snapshot broken")))
+    assert pd.main(["collect"]) == 1
+    assert marker.exists()
+    assert "snapshot unavailable" in capsys.readouterr().err

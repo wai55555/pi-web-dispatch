@@ -205,7 +205,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mixed literal-free-text + real-field forms are rejected while marker
   mentions in free text are preserved, writer flock errors are unified,
   nested suspension preserves depth, locks are re-verified on exit, save-first
-  aborts on collect errors, and hook drain failure is noted. Parser ownership rules: any other-dispatch id token on the marker
+  aborts on ledger collect errors only (unrelated queue/marker warnings are
+  kept), and hook drain/non-timeout communicate failures are noted. Exit lock
+  verification warns without turning committed appends into failures; scan
+  read locks fail on replacement; gate snapshot is taken before the history
+  check; snapshot matching is fd based; recovery/cancel defer without a
+  snapshot; mixed mention-line promotion is rejected while free-text marker
+  mentions are preserved. Parser ownership rules: any other-dispatch id token on the marker
   line, in the bounded preceding region (up to 5 lines), on internal
   non-field lines, or on the closing marker blocks the block; field-line
   values remain ignored (documented asymmetry); literal prefixed dedicated
