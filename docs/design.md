@@ -139,12 +139,15 @@ Report contract: ...
 
 Parser boundaries: an id is accepted only from the block's marker line,
 dedicated `id:`/`Report id:` header line (case-insensitive, including
-inside the block before fields), or attached closing marker, not from field
-values, prose, lists, quotes, or field-like lines such as `STATUS: ...`.
-Trailing punctuation after an id is tolerated when it is not followed by an
-alphanumeric/hyphen continuation (for example `.`, `,`, `;`, `)`, `:`, `!`
-at end of token), while `.0`/`/0`/`:0` suffixes and hyphen/alphanumeric
-continuations are rejected. Free-text
+inside the block before fields and in literal-newline form), or attached
+closing marker, not from field values, prose, lists, quotes, or field-like
+lines such as `STATUS: ...`. A block whose marker line or first id header
+explicitly names another dispatch id is not claimed by a later own-id
+header.
+Trailing punctuation after an id is tolerated only when it is not followed
+by any non-space continuation (for example `.`, `,`, `;`, `)`, `:`, `!` at
+end of token or before whitespace); `.0`/`/0`/`:0`, `#note`, `!x`, `..x`,
+and hyphen/alphanumeric continuations are rejected. Free-text
 `unresolved`/`decisions` values consume the rest of an inline line; placing
 them before `status` in inline or literal form is not supported because a
 literal `\nstatus:` inside a free-text value is intentionally not promoted
@@ -227,12 +230,13 @@ but only on conclusive evidence:
   has `stopReason: aborted`, and there is no structured report. Settles
   immediately. A session absent from the statuses list is not loaded in
   PI WEB and cannot be running; failing to fetch statuses at all settles
-  nothing. Malformed status entries or a missing `statuses` key make the
-  whole statuses fetch a failure (abandonment deferred, reports still
-  collected) rather than treating sessions as absent. Timestamps far in the
-  future are ignored; if only future/invalid timestamps remain, classify
-  warns instead of abandoning, and a tail-after user message with an
-  unusable timestamp also warns.
+  nothing. Malformed status entries (including missing `isStreaming`/`activity` or
+  invalid guard fields) or a missing `statuses` key make the whole statuses
+  fetch a failure (abandonment deferred, reports still collected) rather
+  than treating sessions as absent. Timestamps far in the future are
+  ignored; if only future/invalid timestamps remain, classify warns instead
+  of abandoning (and may remain in warn until a valid timestamp appears),
+  and a tail-after user message with an unusable timestamp also warns.
 - **no-report**: the turn ended without the structured block (including
   work abandoned after an abort followed by later turns), or the dispatch
   message disappeared from the session. Requires an idle session with

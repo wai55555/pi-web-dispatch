@@ -67,13 +67,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   status-word opening labels linearly with prior-report context, allows
   trailing punctuation after ids, recovers id header lines inside blocks,
   and documents remaining marker/parser boundaries.
-- Statuses responses with malformed entries, invalid fields, duplicate
-  session ids, or a missing `statuses` key are treated as a fetch failure
-  (abandonment deferred, reports still collected) instead of marking
-  sessions absent. Queue metadata validates dispatch ids, package paths,
-  base/content-hash types, and extra precedence; seq state is sanitized;
-  watch skips flush instead of blocking on a held flush lock; malformed
-  registry/model/max_active values report explicit reasons.
+- Statuses responses with malformed entries, missing required
+  `isStreaming`/`activity`, invalid guard fields, duplicate session ids, or
+  a missing `statuses` key are treated as a fetch failure (abandonment
+  deferred, reports still collected) instead of marking sessions absent.
+  Queue metadata validates dispatch ids, non-symlink package paths,
+  base/content-hash types, extra precedence/sanitization, and package hash
+  markers; seq state is sanitized and seq saves are serialized with unique
+  temp files so applied sends are not duplicated; watch skips flush instead
+  of blocking on a held flush lock and reports the skip; malformed
+  registry/session/cwd/model/max_active values report explicit reasons.
+- Report parsing rejects other-id blocks claimed by inner id headers,
+  supports literal-newline id headers, tightens id boundary punctuation,
+  and avoids quadratic legacy marker scans.
 
 ## [0.3.0] - 2026-12-22
 

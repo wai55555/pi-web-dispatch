@@ -180,9 +180,9 @@ pi-web-dispatch watch      # 監視サイクル1回: flush + collect + 終端通
 人手なしで運用するには、`watch` を定期実行します（例: cron や systemd
 timer から毎分）。各サイクルはキュー済みの dispatch を flush し（キュー・
 ファイルが失われた queued は abandoned 化、`extra` 非オブジェクト・
-不正な id・`packages/<dispatch_id>.txt` 外の package パス等の壊れた
-キュー項目はスキップし、package 欠落は後続を止めず hold）、idle な
-セッションから返信を collect し、
+不正な id・symlink の package・`packages/<dispatch_id>.txt` 外の package
+パス等の壊れたキュー項目はスキップし、package 欠落は後続を止めず hold）、
+idle なセッションから返信を collect し、
 終端遷移を JSON として出力します。`watch --on-terminal CMD`
 は遷移ごとに CMD を実行し、遷移 JSON を stdin に渡すので、スケジューラや
 エージェントフックは実際に何かが終わったときだけ起きれば済みます。
@@ -211,7 +211,7 @@ id を列挙する（`last_collect` はオブジェクト）か、バックア�
 statuses を取得できない間（不正エントリや `statuses` キー欠落を含む）も、
 abandoned 判定は行わずに報告回収は継続し、失敗は記録されます。別の flush が
 flush ロックを保持中なら、watch は終端通知を止めずにそのサイクルの flush を
-スキップします。statuses 取得失敗・壊れた queue/registry・
+スキップし、`flushed: false` と `flush` エラーを結果に記録します。statuses 取得失敗・壊れた queue/registry・
 フック失敗などのサイクルエラーは JSON の `errors`（またはトップレベル
 `error`）に残り、`watch` は終了コード 1 を返します。
 

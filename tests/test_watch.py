@@ -606,3 +606,23 @@ def test_replied_with_blocked_report_notifies_blocked(tmp_path):
                  registry_fn=lambda: REG, state_path=state)
     assert r["transitions"][0]["state"] == "blocked"
     assert r["transitions"][0]["report"]["status"] == "blocked"
+
+
+def test_entry_error_path_is_throttled(tmp_path):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": [], "last_collect": {}}')
+    sent = {"a": _st("a", "sent")}
+    seen = []
+
+    def reconcile(st, proj, by, statuses=None):
+        seen.append(st["dispatch_id"])
+        return "sent", "grace"
+
+    kw = dict(states_fn=_seq(sent), statuses_fn=lambda: {"sess-1": "oops"},
+              registry_fn=lambda: REG, reconcile_fn=reconcile,
+              state_path=state, now_fn=lambda: 1000.0)
+    r1 = pw.cycle(**kw)
+    r2 = pw.cycle(**kw)
+    assert len(seen) == 1
+    assert any(e["stage"] == "status_entry" for e in r1["errors"])
+    assert r2["collected"] == []

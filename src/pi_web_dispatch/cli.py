@@ -166,11 +166,21 @@ def device_id():
         if existing:
             return existing
     _ensure_dirs()
-    generated = f"pi-web-dispatch-{uuid.uuid4().hex[:16]}"
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(generated + "\n", encoding="utf-8")
-    os.replace(tmp, p)
-    return generated
+    with open(locks_dir() / "device-id.lock", "a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            if p.exists():
+                existing = p.read_text(encoding="utf-8").strip()
+                if existing:
+                    return existing
+            generated = f"pi-web-dispatch-{uuid.uuid4().hex[:16]}"
+            tmp = p.with_name(
+                f"device-id.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+            tmp.write_text(generated + "\n", encoding="utf-8")
+            os.replace(tmp, p)
+            return generated
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
 
 
 # ---------------------------------------------------------------- registry
@@ -279,6 +289,10 @@ def read_ledger():
         detail = ev.get("detail")
         if detail is not None and not isinstance(detail, dict):
             errors.append(f"line {lineno}: detail is not an object")
+            continue
+        if "project" in ev and ev["project"] is not None \
+                and not isinstance(ev["project"], str):
+            errors.append(f"line {lineno}: project is not a string")
             continue
         out.append(ev)
     if errors:
@@ -547,18 +561,34 @@ def fetch_statuses():
         if not isinstance(sid, str) or not sid:
             bad.append(f"item {pos}: missing or invalid sessionId")
             continue
-        if "isStreaming" in s and not isinstance(s["isStreaming"], bool):
-            bad.append(f"item {pos}: isStreaming is not a boolean")
+        if not isinstance(s.get("isStreaming"), bool):
+            bad.append(f"item {pos}: isStreaming is missing or not a boolean")
             continue
-        activity = s.get("activity")
-        if activity is not None and not isinstance(activity, dict):
-            bad.append(f"item {pos}: activity is not an object")
+        if "activity" not in s or not isinstance(s.get("activity"), dict):
+            bad.append(f"item {pos}: activity is missing or not an object")
             continue
-        if isinstance(activity, dict):
-            phase = activity.get("phase")
-            if phase is not None and not isinstance(phase, str):
-                bad.append(f"item {pos}: activity.phase is not a string")
+        activity = s["activity"]
+        phase = activity.get("phase")
+        if phase is not None and not isinstance(phase, str):
+            bad.append(f"item {pos}: activity.phase is not a string")
+            continue
+        for key in ("isCompacting", "isBashRunning"):
+            if key in s and not isinstance(s[key], bool):
+                bad.append(f"item {pos}: {key} is not a boolean")
+                break
+        else:
+            if "pendingMessageCount" in s and (
+                    not isinstance(s["pendingMessageCount"], int)
+                    or isinstance(s["pendingMessageCount"], bool)
+                    or s["pendingMessageCount"] < 0):
+                bad.append(f"item {pos}: pendingMessageCount is invalid")
                 continue
+            if "queuedMessages" in s \
+                    and not isinstance(s["queuedMessages"], list):
+                bad.append(f"item {pos}: queuedMessages is not a list")
+                continue
+        if bad and bad[-1].startswith(f"item {pos}:"):
+            continue
         if sid in out:
             bad.append(f"item {pos}: duplicate sessionId {sid}")
             continue
@@ -614,11 +644,23 @@ def load_seq():
 
 
 def save_seq(state):
-    """Write seq state atomically (tmp + os.replace). Caller holds the lock."""
+    """Write seq state atomically with a unique temp file."""
     _ensure_dirs()
-    tmp = seq_path().with_suffix(".json.tmp")
+    tmp = seq_path().with_name(
+        f"seq.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     tmp.write_text(json.dumps(state), encoding="utf-8")
     os.replace(tmp, seq_path())
+
+
+@contextlib.contextmanager
+def _seq_lock():
+    _ensure_dirs()
+    with open(locks_dir() / "seq.lock", "a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
 
 
 # ---------------------------------------------------------------- sending
@@ -629,6 +671,8 @@ def apply_message(session, cwd, text, streaming_behavior=None):
     errors or repeated non-applied results, return "unknown" without
     resending (see docs/design.md).
     """
+    if not _valid_session_id(session):
+        raise ValueError("invalid session id")
     _ensure_dirs()
     lock_path = locks_dir() / f"{session}.lock"
     with open(lock_path, "a+") as lf:
@@ -653,8 +697,15 @@ def apply_message(session, cwd, text, streaming_behavior=None):
                     return "unknown"
                 results = res.get("results") or [{}]
                 if results[0].get("status") == "applied":
-                    state[session] = seq + 1
-                    save_seq(state)
+                    try:
+                        with _seq_lock():
+                            current = load_seq()
+                            current[session] = max(
+                                int(current.get(session, 0) or 0), seq + 1)
+                            save_seq(current)
+                    except Exception as e:
+                        print(f"seq warning: could not save seq state: "
+                              f"{type(e).__name__}: {e}", file=sys.stderr)
                     return "applied"
                 standing = (res.get("standing") or {}).get("appliedThrough")
                 if standing is None or int(standing) == seq:
@@ -679,6 +730,9 @@ def preflight(project_key, proj, states, steer=False):
             f"project {project_key} has no registered session; "
             "create one with register-session (fixed-session policy: "
             "sessions are never created automatically)")
+    runtime_error = _project_runtime_error(proj)
+    if runtime_error:
+        return "queue", runtime_error
     statuses = fetch_statuses()  # raises if unreachable; caller handles it
     entry = statuses.get(session)
     if entry is None:
@@ -719,9 +773,9 @@ def preflight(project_key, proj, states, steer=False):
         return "ok", ""
     if session_busy(entry):
         return "queue", "destination session is busy"
-    try:
-        max_active = int(proj.get("max_active", 1))
-    except (TypeError, ValueError):
+    max_active = proj.get("max_active", 1)
+    if isinstance(max_active, bool) or not isinstance(max_active, int) \
+            or max_active < 1:
         return "queue", "max_active config is malformed"
     if active_count(states, project_key) >= max_active:
         return "queue", "max_active reached"
@@ -735,21 +789,52 @@ def _valid_dispatch_id(dispatch_id):
             and ".." not in dispatch_id and "\x00" not in dispatch_id)
 
 
+def _valid_session_id(session):
+    return (isinstance(session, str) and bool(session)
+            and re.fullmatch(r"[A-Za-z0-9_-]+", session) is not None)
+
+
+def _project_runtime_error(proj):
+    if not isinstance(proj, dict):
+        return "project config is malformed"
+    if not _valid_session_id(proj.get("session")):
+        return "project session is malformed"
+    cwd = proj.get("cwd")
+    if not isinstance(cwd, str) or not cwd:
+        return "project cwd is malformed"
+    return None
+
+
+def _sanitize_queue_extra(extra):
+    if extra is None:
+        return {}
+    if not isinstance(extra, dict):
+        raise ValueError("queue extra metadata is not an object")
+    out = dict(extra)
+    if out.get("mode") != "goal":
+        out.pop("mode", None)
+        out.pop("goal_path", None)
+    elif not isinstance(out.get("goal_path"), str):
+        out.pop("goal_path", None)
+    return out
+
+
 def queue_package(dispatch_id, project_key, proj, dtype, base, content_hash, package_text, reason, extra=None):
     """Store a package in the queue and record "queued" in the ledger."""
     _ensure_dirs()
     pkg_path = packages_dir() / f"{dispatch_id}.txt"
     pkg_path.write_text(package_text, encoding="utf-8")
+    safe_extra = _sanitize_queue_extra(extra)
     meta = {
         "dispatch_id": dispatch_id, "project": project_key,
         "session": proj.get("session"), "type": dtype, "base": base,
         "content_hash": content_hash, "package_file": str(pkg_path),
-        "extra": extra or {},
+        "extra": safe_extra,
     }
     (queue_dir() / f"{dispatch_id}.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     append_ledger(dispatch_id, project_key, proj.get("session"), "queued",
-                  {**(extra or {}), "content_hash": content_hash,
+                  {**safe_extra, "content_hash": content_hash,
                    "base": base, "type": dtype, "reason": reason})
     return meta
 
@@ -763,6 +848,9 @@ def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_t
         raise ValueError("invalid dispatch id")
     if extra is not None and not isinstance(extra, dict):
         raise ValueError("dispatch extra metadata is not an object")
+    pkg_target = packages_dir() / f"{dispatch_id}.txt"
+    if pkg_target.is_symlink():
+        raise ValueError("package path is a symlink")
     outcome = apply_message(proj["session"], proj["cwd"], package_text,
                             streaming_behavior=streaming_behavior)
     if outcome == "applied":
@@ -818,12 +906,12 @@ _STATUS_SUFFIX_RE = re.compile(
     r"success|succeeded|in-progress|in_progress)[.!]?$", re.IGNORECASE)
 _LITERAL_SPLIT_RE = re.compile(
     r"\\n(?=(?:status|commits|tests|decisions|unresolved)\s*:|"
-    r"\[pi-dispatch-report\])")
+    r"id[:=][A-Za-z0-9_-]+|\[pi-dispatch-report\])")
 
 
 def _report_id_re(dispatch_id):
     return (rf"(?<![A-Za-z0-9_-])id[:=]{re.escape(dispatch_id)}"
-            rf"(?![A-Za-z0-9_-]|[./:][A-Za-z0-9_-])")
+            rf"(?![A-Za-z0-9_-]|[^\s]\S)")
 
 
 def _marker_rest(line):
@@ -852,6 +940,34 @@ def _marker_line_has_id(line, dispatch_id):
         return True
     return bool(re.match(rf"^status\s*:\s*\S+\s+{id_re}",
                          rest, re.IGNORECASE))
+
+
+def _marker_line_id_tokens(line):
+    pos = line.find(REPORT_MARKER)
+    if pos < 0:
+        return []
+    rest = line[pos + len(REPORT_MARKER):].strip()
+    tokens = []
+    s = rest
+    while True:
+        m = re.match(
+            r"^id[:=]([A-Za-z0-9_-]+)(?![A-Za-z0-9_-]|[^\s]\S)", s)
+        if not m:
+            break
+        tokens.append(m.group(1))
+        s = s[m.end():].strip()
+    if tokens:
+        return tokens
+    m = re.match(
+        r"^status\s*:\s*\S+\s+id[:=]([A-Za-z0-9_-]+)"
+        r"(?![A-Za-z0-9_-]|[^\s]\S)", rest, re.IGNORECASE)
+    return [m.group(1)] if m else []
+
+
+def _dedicated_id_token(line):
+    m = re.fullmatch(r"\s*(?:report\s+)?id[:=]([A-Za-z0-9_-]+)\s*",
+                     line, re.IGNORECASE)
+    return m.group(1) if m else None
 
 
 def _next_nonblank_is_field(lines, idx, end):
@@ -931,16 +1047,27 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
         block_lines = lines[idx:end_idx]
         if _marker_ctx_suffix(block_lines[0]) and prior_valid:
             continue
-        id_found = _marker_line_has_id(block_lines[0], dispatch_id)
-        if not id_found:
+        marker_ids = _marker_line_id_tokens(block_lines[0])
+        id_found = False
+        block_other = False
+        if marker_ids:
+            if marker_ids[0] == dispatch_id:
+                id_found = True
+            else:
+                block_other = True
+        if not block_other and not id_found:
             for line in block_lines[1:]:
                 if _REPORT_FIELD_LINE_RE.match(line):
                     continue
-                if re.fullmatch(
-                        rf"\s*(?:report\s+)?{id_re}\s*", line,
-                        re.IGNORECASE):
-                    id_found = True
+                tok = _dedicated_id_token(line)
+                if tok is not None:
+                    if tok == dispatch_id:
+                        id_found = True
+                    else:
+                        block_other = True
                     break
+        if block_other:
+            continue
         if not id_found:
             if pos == 0:
                 start = max(0, idx - 5)
@@ -1018,8 +1145,9 @@ def _parse_report_text(text, dispatch_id):
     # Legacy shape: a marker may follow leading prose on the same line
     # (e.g. "Goal complete: [pi-dispatch-report] id:..."). Do not treat a
     # marker mentioned inside a report field value as a block start.
+    marker_set = set(marker_indices)
     extra = [i for i, line in enumerate(lines)
-             if i not in marker_indices and REPORT_MARKER in line
+             if i not in marker_set and REPORT_MARKER in line
              and not re.match(
                  r"\s*(status|commits|tests|decisions|unresolved)\s*:",
                  line)]
@@ -1747,6 +1875,9 @@ def cmd_send(args):
         raise ConfigError(
             f"project {args.project} has no registered session; "
             "create one with register-session")
+    runtime_error = _project_runtime_error(proj)
+    if runtime_error:
+        raise ConfigError(runtime_error)
 
     # Idempotency (existing session messages): hash marker already present
     try:
@@ -1907,7 +2038,7 @@ def cmd_collect(args):
             cur, note = st["state"], f"warning: fetch failed ({type(e).__name__}: {e})"
         if statuses_error and st["state"] in ("sent", "unknown"):
             note = f"statuses unavailable (abandonment deferred): {note}"
-        rows.append((did, st["project"], cur, age, note))
+        rows.append((did, str(st.get("project")), cur, age, note))
     print(f"{'dispatch_id':<18} {'project':<16} {'state':<10} {'age':<7} note")
     for did, proj_key, state, age, note in rows:
         print(f"{did:<18} {proj_key:<16} {state:<10} {age:<7} {note}")
@@ -1985,9 +2116,14 @@ def _cmd_flush_locked(args):
         if not bad_meta:
             try:
                 pkg_dir = packages_dir().resolve()
+                raw_pkg = Path(meta["package_file"])
                 expected_pkg = (pkg_dir / f"{did}.txt").resolve()
-                actual_pkg = Path(meta["package_file"]).resolve()
-                if actual_pkg != expected_pkg:
+                actual_pkg = raw_pkg.resolve()
+                if raw_pkg.is_symlink() \
+                        or raw_pkg.parent.resolve() != pkg_dir \
+                        or raw_pkg.name != f"{did}.txt" \
+                        or actual_pkg != expected_pkg \
+                        or (pkg_dir / f"{did}.txt").is_symlink():
                     bad_meta = True
             except Exception:
                 bad_meta = True
@@ -1995,6 +2131,7 @@ def _cmd_flush_locked(args):
             print(f"flush: skipped {qf.name} (invalid queue entry: "
                   f"missing or malformed keys)")
             continue
+        meta["extra"] = _sanitize_queue_extra(extra)
         try:
             proj = get_project(registry, meta["project"])
         except Exception as e:
@@ -2075,6 +2212,11 @@ def _cmd_flush_locked(args):
         except Exception as e:
             print(f"flush: {meta['dispatch_id']} held (package unreadable: "
                   f"{type(e).__name__}: {e})")
+            continue
+        marker = re.search(r"hash:([0-9a-f]{12})", package_text)
+        if marker and marker.group(1) != meta["content_hash"][:12]:
+            print(f"flush: skipped {qf.name} (invalid queue entry: "
+                  "content_hash does not match package)")
             continue
         result = deliver(meta["dispatch_id"], meta["project"], proj, meta["type"],
                          meta["base"], meta["content_hash"], package_text,

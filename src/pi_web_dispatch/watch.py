@@ -254,12 +254,21 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
             with redirect_stdout(buf):
                 rc = (flush_fn or (
                     lambda: pd.cmd_flush(None, nonblocking=True)))()
-            result["flushed"] = True
-            result["flush_rc"] = rc
+            out = buf.getvalue().strip()
+            if out:
+                result["flush_output"] = out[-500:]
+            if "another flush is running; skipped" in out:
+                result["flushed"] = False
+                result["flush_skipped"] = "locked"
+                _add_error(result, "flush",
+                           error="flush skipped: another flush is running")
+            else:
+                result["flushed"] = True
+                result["flush_rc"] = rc
         except Exception as e:
             _add_error(result, "flush", exc=e)
-        if buf.getvalue().strip():
-            result["flush_output"] = buf.getvalue().strip()[-500:]
+            if buf.getvalue().strip():
+                result["flush_output"] = buf.getvalue().strip()[-500:]
 
     try:
         statuses = (statuses_fn or pd.fetch_statuses)()
@@ -361,14 +370,32 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
             if entry_error:
                 _add_error(result, "status_entry", error=entry_error,
                            dispatch_id=did)
+                activity = (entry.get("lastActivityAt")
+                            if isinstance(entry, dict) else None)
+                if activity is None:
+                    activity = "__status_entry_invalid__"
+                prev = last_collect.get(did)
+                if isinstance(prev, dict) and not prev.get("legacy") \
+                        and prev.get("activity") == activity:
+                    checked = prev.get("checked_at")
+                    if isinstance(checked, (int, float)) \
+                            and not isinstance(checked, bool) \
+                            and math.isfinite(checked):
+                        delta = now - checked
+                        if 0 <= delta < pd.GRACE_SECONDS:
+                            continue
                 try:
                     cur, note = _call_reconcile(
                         reconcile, st, proj, "watch", None,
                         allow_abandonment=False, refetch_statuses=False)
                 except Exception as e:
+                    last_collect.pop(did, None)
                     _add_error(result, "reconcile", exc=e, dispatch_id=did)
                     cur, note = state, (
                         f"warning: {type(e).__name__}: {e}")
+                else:
+                    last_collect[did] = {"activity": activity,
+                                         "checked_at": now}
                 result["collected"].append(
                     {"dispatch_id": did, "project": st.get("project"),
                      "state": cur,

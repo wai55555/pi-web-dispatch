@@ -201,11 +201,12 @@ one-shot process, and the ledger is the only memory between runs.
 For hands-off operation, run `watch` periodically (e.g. every minute from
 cron or a systemd timer): each cycle flushes queued dispatches (settling
 queued entries whose queue file is gone; malformed queue entries including
-non-object `extra`, unsafe ids, or package paths outside
-`packages/<dispatch_id>.txt` are skipped and missing package files are held
-without blocking later entries), collects replies from idle sessions, and
-prints terminal transitions as JSON. If another flush holds the flush lock,
-watch skips that cycle's flush instead of blocking terminal notifications.
+non-object `extra`, unsafe ids, symlinked package files, or package paths
+outside `packages/<dispatch_id>.txt` are skipped and missing package files
+are held without blocking later entries), collects replies from idle
+sessions, and prints terminal transitions as JSON. If another flush holds
+the flush lock, watch skips that cycle's flush instead of blocking terminal
+notifications and reports `flushed: false` with a `flush` error.
 `watch --on-terminal
 CMD` runs CMD for each transition with the transition JSON on stdin, so a
 scheduler or agent hook only needs to wake up when something actually
