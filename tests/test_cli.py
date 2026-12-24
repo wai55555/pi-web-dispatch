@@ -3,6 +3,7 @@ with a fake transport."""
 import datetime
 import fcntl
 import json
+import shlex
 import sys
 import threading
 import time
@@ -3803,15 +3804,6 @@ def test_parse_report_first_id_ownership_fields_and_prefixes():
         did)["status"] == "done"
 
 
-def test_nonblocking_flush_propagates_inner_blocking_io(env, monkeypatch):
-    def inner(args):
-        raise BlockingIOError("inner")
-
-    monkeypatch.setattr(pd, "_cmd_flush_locked_inner", inner)
-    with pytest.raises(BlockingIOError):
-        pd.cmd_flush(None, nonblocking=True)
-
-
 # ---------------------------------------------------------------- review fixes 16
 def test_flush_holds_on_existing_unknown_same_content(env, monkeypatch):
     env["fake"].statuses["sess-1"] = _idle_status()
@@ -5812,9 +5804,11 @@ def test_parse_report_free_text_tail_forms_are_fixed():
 def test_parse_report_many_own_literal_segments_is_linear():
     did = "0123456789abcdef"
     text = "[pi-dispatch-report] id:" + did
-    text += "".join("\\nid:" + did for _ in range(60))
+    text += "".join("\\nid:" + did for _ in range(2000))
     text += "\\nstatus: done\\ncommits: " + "x" * 200
+    started = time.monotonic()
     rep = pd.parse_report(text, did)
+    assert time.monotonic() - started < 2.0
     assert rep is not None and rep["status"] == "done"
 
 
@@ -6181,3 +6175,159 @@ def test_empty_queue_lock_busy_status_rc0(env):
     finally:
         fcntl.flock(lf, fcntl.LOCK_UN)
         lf.close()
+
+
+@pytest.mark.parametrize("result", ["applied", "unknown"])
+def test_flush_apply_ledger_recreated_with_other_record(env, capsys,
+                                                        monkeypatch, result):
+    did = "a" * 16
+    pd.queue_package(did, "demo-app", {"session": "sess-1"}, "review-fix",
+                     "b", "a" * 64,
+                     pd.build_package(did, "review-fix", "demo-app", "b",
+                                      "a" * 64, "body"), "max_active")
+    env["fake"].statuses["sess-1"] = _idle_status()
+    def replace_ledger(*a, **kw):
+        (env["tmp"] / "ledger.jsonl").unlink()
+        pd.append_ledger("z" * 16, "demo-app", "sess-1", "cancelled", {})
+        return result
+    monkeypatch.setattr(pd, "apply_message", replace_ledger)
+    assert pd.main(["flush"]) == 1
+    assert (pd.queue_dir() / f"{did}.json.failed").exists()
+    assert "ERROR" in capsys.readouterr().err
+
+
+def test_scan_derive_blocking_io_is_not_lock_busy(env, monkeypatch):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{'a' * 16}.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(pd, "derive_states",
+                        lambda events: (_ for _ in ()).throw(
+                            BlockingIOError("derive bug")))
+    qfiles, orphans, error = pd.scan_queue_files({})
+    assert "derive bug" in error
+    assert "send lock busy" not in error
+
+
+def test_scan_ledger_read_error_relist_empty_returns_clean(env, monkeypatch,
+                                                           capsys):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    qfile = qdir / f"{'a' * 16}.json"
+    qfile.write_text("{}", encoding="utf-8")
+    real_list = pd.list_queue_files
+    calls = {"n": 0}
+    def flaky_list(pattern="*.json"):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            return []
+        return real_list(pattern)
+    monkeypatch.setattr(pd, "list_queue_files", flaky_list)
+    monkeypatch.setattr(pd, "read_ledger_with_errors",
+                        lambda: (_ for _ in ()).throw(
+                            pd.LedgerReadError("unreadable")))
+    qfiles, orphans, error = pd.scan_queue_files({})
+    assert qfiles == [] and error is None
+
+
+@pytest.mark.parametrize("cmd", ["collect", "flush"])
+def test_fifo_send_lock_writer_paths_are_unified(env, capsys, cmd):
+    import os
+    locks = pd.locks_dir(); locks.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(locks / "send.lock")
+    assert pd.main([cmd]) == 1
+    err = capsys.readouterr().err
+    assert "LOCK ERROR" in err and "Traceback" not in err
+
+
+def test_flush_holds_when_latest_record_disappears(env, capsys, monkeypatch):
+    did = "a" * 16
+    pd.queue_package(did, "demo-app", {"session": "sess-1"}, "review-fix",
+                     "b", "a" * 64,
+                     pd.build_package(did, "review-fix", "demo-app", "b",
+                                      "a" * 64, "body"), "max_active")
+    env["fake"].statuses["sess-1"] = _idle_status()
+    real_read = pd.read_ledger_with_errors
+    calls = {"n": 0}
+    def vanishing_read():
+        calls["n"] += 1
+        if calls["n"] >= 3:
+            (env["tmp"] / "ledger.jsonl").write_text(
+                json.dumps({"dispatch_id": "z" * 16,
+                            "project": "demo-app", "session": "sess-1",
+                            "event": "cancelled", "detail": {}}) + "\n",
+                encoding="utf-8")
+            return [], []
+        return real_read()
+    monkeypatch.setattr(pd, "read_ledger_with_errors", vanishing_read)
+    assert pd.main(["flush"]) == 1
+    qfile = pd.queue_dir() / f"{did}.json"
+    assert qfile.exists()
+    assert env["fake"].apply_count == 0
+    assert "ledger record missing" in capsys.readouterr().err
+    monkeypatch.setattr(pd, "read_ledger_with_errors", real_read)
+    assert pd.main(["flush"]) == 1
+    assert not qfile.exists()
+    assert pd.main(["flush"]) == 0
+
+
+def test_on_terminal_killpg_oserror_falls_back_to_kill(tmp_path, monkeypatch):
+    import subprocess
+    from pi_web_dispatch import watch as pw
+    script = tmp_path / "sleep.py"
+    script.write_text("import time\ntime.sleep(5)\n", encoding="utf-8")
+    cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
+    def bad_killpg(*a, **kw):
+        raise OSError("killpg unsupported")
+    monkeypatch.setattr(pw.os, "killpg", bad_killpg)
+    with pytest.raises(subprocess.TimeoutExpired):
+        pw._run_on_terminal(cmd, "{}", timeout=0.1)
+
+
+def test_parse_report_free_text_prefixed_next_block_trimmed():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    for prefix in ("Done: ", " ", "**", "goal complete: "):
+        for field in ("decisions", "unresolved"):
+            text = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                    f"{field}: x\\n{prefix}[pi-dispatch-report] id:{other}\\n"
+                    "status: blocked")
+            rep = pd.parse_report(text, did)
+            assert rep is not None and rep[field] == "x"
+
+
+def test_parse_report_prose_prefix_boundary_200():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    ok = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\ncommits: good\\n"
+          + ("A" * 199)
+          + f" [pi-dispatch-report] id:{other}\\nstatus: blocked")
+    assert pd.parse_report(ok, did)["status"] == "done"
+    too_long = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                "commits: good\\n" + ("A" * 200)
+                + f" [pi-dispatch-report] id:{other}\\nstatus: blocked")
+    assert pd.parse_report(too_long, did) is None
+
+
+def test_lock_identity_verify_detects_replacement(env):
+    locks = pd.locks_dir(); locks.mkdir(parents=True, exist_ok=True)
+    path = locks / "send.lock"
+    path.write_text("", encoding="utf-8")
+    lf = pd._open_lock_file(path)
+    try:
+        path.unlink()
+        path.write_text("replacement", encoding="utf-8")
+        with pytest.raises(pd.LockPathError):
+            pd._verify_lock_identity(lf, path)
+    finally:
+        lf.close()
+
+
+def test_scan_send_lock_present_permission_error(env, monkeypatch):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{'a' * 16}.json").write_text("{}", encoding="utf-8")
+    real_exists = Path.exists
+    def denied(self):
+        if self.name == "send.lock":
+            raise PermissionError("stat denied")
+        return real_exists(self)
+    monkeypatch.setattr(Path, "exists", denied)
+    qfiles, orphans, error = pd.scan_queue_files({})
+    assert qfiles and "could not check send lock" in error

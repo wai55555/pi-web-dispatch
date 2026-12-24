@@ -250,7 +250,7 @@ full process environment (including `PI_WEB_ACCESS_TOKEN` if set), capture
 stdout/stderr in memory without a size limit, use UTF-8 (replacement
 decoding for output) and a 120-second per-hook timeout capped to the
 remaining 300-second per-cycle hook budget, killing the hook's process
-group. Spawn time and post-timeout kill/drain (up to about 5 seconds) can
+group; a killpg OSError falls back to proc.kill and drain still runs. Spawn time and post-timeout kill/drain (up to about 5 seconds) can
 slightly exceed the nominal budget; failed/deferred transitions are rotated
 for the next cycle, and if a state save fails after an individual hook
 succeeds the remaining hooks still run for that cycle (at-least-once retry). Descendants that detach via `setsid` may survive, and descendants
@@ -268,10 +268,12 @@ orphan queue files are reported there, by collect, and by watch, with lock
 contention/appearance/open failure surfaced as a deferred check (including
 queue counts) and an empty queue returning immediately. Orphan scanning
 retries once for a concurrent torn append, treats non-regular lock paths and
-lock-open/flock failures as dedicated deferred checks, and re-lists the queue
+lock-open/flock failures as dedicated deferred checks (writer locks also
+verify the regular-file/inode identity), and re-lists the queue
 on lock failure so an emptied queue returns cleanly. `send` rechecks ledger
 errors just before queueing/applying (including after `--save-first` waits),
-captures the history baseline at the initial ledger gate, and checks the queue
+captures the history baseline at the initial ledger gate (history created and
+removed entirely while the gate baseline was empty is outside this guard), and checks the queue
 ledger append under the ledger lock, so a ledger corrupted during apply or
 append cannot be extended with a successful-looking record; if a previously
 populated ledger vanishes during the operation, the record is refused

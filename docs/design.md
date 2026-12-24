@@ -245,14 +245,22 @@ starting a new ledger containing only the new `sent`/`queued`/`unknown`
 record; flush also holds a queue entry whose ledger record disappeared at
 the immediate pre-send re-read. The send history baseline is captured at the
 initial ledger gate (not only at the deliver/queue entry), and an uncertain
-capture failure is treated as history. `--dry-run` reports ledger read
+capture failure is treated as history. If the ledger is absent/empty at the
+gate, history that another process creates and removes entirely before the
+append is outside this guard (documented accepted window); a pre-send flush
+record that disappears is held and cleaned as an orphan on a later pass. `--dry-run` reports ledger read
 errors with a non-zero exit instead of printing a misleading preflight. `status` is read-only (it does not create data directories or lock files)
 and exits non-zero on ledger errors or queue files without ledger records;
 the orphan check re-reads ledger states under a read-only/nonblocking send
 lock. It reports lock contention/appearance, non-regular/FIFO lock paths,
 lock-open and other flock failures as dedicated deferred checks with queue
 counts, retries one concurrent torn read, and returns immediately when the
-queue is empty so a long-running send does not make status/watch fail. On
+queue is empty so a long-running send does not make status/watch fail. All
+writer locks (send/flush/ledger/seq/session/device-id/registry) share the same
+nonblocking open + regular-file/inode verification helper, so FIFO or
+replaced lock paths surface as one unified lock error (never a traceback or
+a false lock acquisition); a suspended send lock closes its old descriptor
+before reopening. On
 lock busy/open failure it re-lists the queue and returns cleanly if it has
 become empty; generic scan failures also include the current queue count.
 Queue listing errors are reported separately. `collect` continues
@@ -350,7 +358,8 @@ and reports a locked-skip with a `warning` field (exit code stays 0: the
 skip is a benign overlap with a running cycle). Hook processing enforces
 a per-cycle 300-second total budget: default subprocess hooks are capped to
 the remaining budget (spawn time and post-timeout kill/drain of up to about
-5 seconds can slightly exceed the nominal budget), failed/deferred
+5 seconds can slightly exceed the nominal budget; any `killpg` OSError on
+timeout falls back to `proc.kill()` and still drains), failed/deferred
 transitions are rotated to the front of the next cycle and persisted in
 `hook_deferred` so later transitions are not starved, When transitions are about to run,
 watch first probes persistability by rewriting/fsyncing state before any

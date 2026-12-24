@@ -186,8 +186,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ledger gate (uncertain capture = history). Orphan scan rejects non-regular/
   FIFO lock paths, maps flock/open failures to dedicated counted deferrals,
   re-lists on lock failure, includes counts on generic failures, and handles
-  general prose-prefixed same-line blocks and free-text-then-next-marker
-  literal forms; the linearity test now uses many id segments. Parser ownership rules: any other-dispatch id token on the marker
+  general prose-prefixed same-line blocks of up to 200 characters and
+  free-text-then-next-marker literal forms (including prefixed next markers);
+  the linearity test now uses 2000 id segments with a time bound. All writer
+  locks share FIFO/non-regular rejection and post-flock inode verification,
+  pre-send flush records that disappear are held, flush expected-state appends
+  raise record-failed when the dispatch record is None, scan misclassification
+  and counts are tightened, the suspended send lock closes its old descriptor,
+  and timeout killpg OSError falls back to proc.kill. Parser ownership rules: any other-dispatch id token on the marker
   line, in the bounded preceding region (up to 5 lines), on internal
   non-field lines, or on the closing marker blocks the block; field-line
   values remain ignored (documented asymmetry); literal prefixed dedicated

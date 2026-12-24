@@ -138,6 +138,76 @@ def list_queue_files(pattern="*.json"):
     return sorted(qdir.glob(pattern))
 
 
+def _open_lock_file(path, create=True):
+    flags = ((os.O_RDWR | os.O_CREAT) if create else os.O_RDONLY)
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileNotFoundError:
+        raise
+    except OSError as e:
+        raise LockPathError(f"could not open lock file {path.name}: {e}") from e
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise LockPathError(
+                f"lock path {path.name} is not a regular file")
+        try:
+            pst = os.stat(path)
+        except OSError as e:
+            raise LockPathError(
+                f"lock file {path.name} disappeared during open: {e}") from e
+        if (st.st_dev, st.st_ino) != (pst.st_dev, pst.st_ino):
+            raise LockPathError(
+                f"lock file {path.name} was replaced during open")
+        return os.fdopen(fd, "r+")
+    except Exception:
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+        raise
+
+
+def _verify_lock_identity(lf, path):
+    st = os.fstat(lf.fileno())
+    try:
+        pst = os.stat(path)
+    except OSError as e:
+        raise LockPathError(
+            f"lock file {path.name} disappeared while locked: {e}") from e
+    if (st.st_dev, st.st_ino) != (pst.st_dev, pst.st_ino):
+        raise LockPathError(f"lock file {path.name} was replaced while locked")
+
+
+def _acquire_lock_file(path, nonblocking=False):
+    lf = _open_lock_file(path, create=True)
+    flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+    try:
+        fcntl.flock(lf, flags)
+        _verify_lock_identity(lf, path)
+        return lf
+    except Exception:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        lf.close()
+        raise
+
+
+@contextlib.contextmanager
+def _writer_lock(path, nonblocking=False):
+    lf = _acquire_lock_file(path, nonblocking=nonblocking)
+    try:
+        yield lf
+    finally:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+        finally:
+            lf.close()
+
+
 def send_lock_present():
     try:
         return (locks_dir() / "send.lock").exists()
@@ -150,41 +220,35 @@ def _readonly_send_lock():
     """Yield whether a send lock was acquired, without creating files."""
     lock_path = locks_dir() / "send.lock"
     try:
-        st = os.stat(lock_path)
+        lf = _open_lock_file(lock_path, create=False)
     except FileNotFoundError:
         yield False
         return
-    except OSError as e:
-        raise SendLockError(f"could not open send lock: {e}") from e
-    if not stat.S_ISREG(st.st_mode):
-        raise SendLockError("send lock path is not a regular file")
-    try:
-        fd = os.open(lock_path,
-                     os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-        lf = os.fdopen(fd, "r")
-    except OSError as e:
-        raise SendLockError(f"could not open send lock: {e}") from e
+    except LockPathError as e:
+        raise SendLockError(str(e)) from e
     try:
         try:
             fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _verify_lock_identity(lf, lock_path)
         except BlockingIOError:
             raise
+        except LockPathError as e:
+            raise SendLockError(str(e)) from e
         except OSError as e:
             raise SendLockError(f"could not lock send lock: {e}") from e
+        try:
+            yield True
+        finally:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+            finally:
+                lf.close()
     except BlockingIOError:
         lf.close()
         raise
     except SendLockError:
         lf.close()
         raise
-    try:
-        yield True
-    finally:
-        try:
-            fcntl.flock(lf, fcntl.LOCK_UN)
-        finally:
-            lf.close()
-
 
 def _safe_queue_files():
     try:
@@ -205,7 +269,12 @@ def scan_queue_files(states=None):
     """
     qfiles = []
     try:
-        qfiles = list_queue_files("*.json")
+        try:
+            qfiles = list_queue_files("*.json")
+        except Exception as e:
+            raise RuntimeError(
+                f"could not list queue directory: {type(e).__name__}: {e}"
+            ) from e
         if not qfiles:
             return [], [], None
         held = (getattr(_send_lock_state, "depth", 0) > 0
@@ -213,7 +282,12 @@ def scan_queue_files(states=None):
         lock_ctx = (contextlib.nullcontext(True) if held
                     else _readonly_send_lock())
         with lock_ctx as locked:
-            qfiles = list_queue_files("*.json")
+            try:
+                qfiles = list_queue_files("*.json")
+            except Exception as e:
+                raise RuntimeError(
+                    f"could not list queue directory: {type(e).__name__}: {e}"
+                ) from e
             if not qfiles:
                 return [], [], None
             if not held and not locked and send_lock_present():
@@ -236,7 +310,12 @@ def scan_queue_files(states=None):
                 return qfiles, [], (
                     f"{len(qfiles)} queue file(s) present but send lock "
                     "appeared during scan; orphan queue check deferred")
-            fresh = derive_states(events)
+            try:
+                fresh = derive_states(events)
+            except Exception as e:
+                raise RuntimeError(
+                    f"could not derive ledger states: "
+                    f"{type(e).__name__}: {e}") from e
             orphans = [qf for qf in qfiles
                        if qf.name[:-5] not in fresh]
         return qfiles, orphans, None
@@ -259,6 +338,11 @@ def scan_queue_files(states=None):
             f"{len(qfiles)} queue file(s) present but {e}; orphan queue "
             "check deferred")
     except LedgerReadError as e:
+        latest = _safe_queue_files()
+        if latest is not None:
+            qfiles = latest
+            if not qfiles:
+                return [], [], None
         return qfiles, [], (f"{len(qfiles)} queue file(s) present but ledger "
                             f"unreadable; orphan queue check deferred: {e}")
     except Exception as e:
@@ -326,8 +410,7 @@ def device_id():
         if existing:
             return existing
     _ensure_dirs()
-    with open(locks_dir() / "device-id.lock", "a+") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
+    with _writer_lock(locks_dir() / "device-id.lock"):
         try:
             if p.exists():
                 existing = p.read_text(encoding="utf-8").strip()
@@ -340,7 +423,7 @@ def device_id():
             os.replace(tmp, p)
             return generated
         finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
+            pass
 
 
 # ---------------------------------------------------------------- registry
@@ -384,12 +467,8 @@ def _ledger_lock():
     """Serialize ledger appends so concurrent collect runs cannot
     double-settle the same dispatch."""
     _ensure_dirs()
-    with open(locks_dir() / "ledger.lock", "a+") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
+    with _writer_lock(locks_dir() / "ledger.lock"):
+        yield
 
 
 def _append_ledger_unlocked(dispatch_id, project, session, event, detail=None):
@@ -448,6 +527,10 @@ def append_ledger_if_current(dispatch_id, project, session, event, detail,
             raise LedgerReadError(
                 "ledger has read errors; refusing state transition")
         cur = derive_states(events).get(dispatch_id, {}).get("state")
+        if require_history and cur is None:
+            raise LedgerReadError(
+                "ledger record disappeared or was replaced during the "
+                "operation")
         if cur not in expected_states:
             return False
         _append_ledger_unlocked(dispatch_id, project, session, event, detail)
@@ -655,6 +738,10 @@ class LedgerReadError(ValueError):
 
 
 class SendLockError(OSError):
+    pass
+
+
+class LockPathError(OSError):
     pass
 
 
@@ -893,12 +980,8 @@ def save_seq(state):
 @contextlib.contextmanager
 def _seq_lock():
     _ensure_dirs()
-    with open(locks_dir() / "seq.lock", "a+") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
+    with _writer_lock(locks_dir() / "seq.lock"):
+        yield
 
 
 # ---------------------------------------------------------------- sending
@@ -913,8 +996,7 @@ def apply_message(session, cwd, text, streaming_behavior=None):
         raise ValueError("invalid session id")
     _ensure_dirs()
     lock_path = locks_dir() / f"{session}.lock"
-    with open(lock_path, "a+") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
+    with _writer_lock(lock_path):
         try:
             state = load_seq()
             seq = int(state.get(session, 0))
@@ -966,7 +1048,7 @@ def apply_message(session, cwd, text, streaming_behavior=None):
                 seq = standing_seq
             return "unknown"
         finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
+            pass
 
 
 def preflight(project_key, proj, states, steer=False):
@@ -1798,9 +1880,10 @@ def parse_report(text, dispatch_id):
     for key in ("unresolved", "decisions"):
         value = report.get(key)
         if isinstance(value, str):
-            cut = value.find("\\n" + REPORT_MARKER)
-            if cut >= 0:
-                report[key] = value[:cut]
+            m = re.search(
+                r"\\n[^\n]{0,200}?\[pi-dispatch-report\]", value)
+            if m:
+                report[key] = value[:m.start()]
     guard_lines = []
     _, direct_line = _parse_report_text(text, dispatch_id,
                                         return_line=True)
@@ -2388,13 +2471,8 @@ def _send_lock(nonblocking=False):
             _send_lock_state.depth = depth
         return
     _ensure_dirs()
-    lf = open(locks_dir() / "send.lock", "a+")
-    flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
-    try:
-        fcntl.flock(lf, flags)
-    except Exception:
-        lf.close()
-        raise
+    lf = _acquire_lock_file(locks_dir() / "send.lock",
+                            nonblocking=nonblocking)
     _send_lock_state.depth = 1
     _send_lock_state.lf = lf
     try:
@@ -2417,13 +2495,13 @@ def _send_lock_suspended():
         yield
         return
     fcntl.flock(lf, fcntl.LOCK_UN)
+    lf.close()
     _send_lock_state.lf = None
     try:
         yield
     finally:
         _ensure_dirs()
-        newlf = open(locks_dir() / "send.lock", "a+")
-        fcntl.flock(newlf, fcntl.LOCK_EX)
+        newlf = _acquire_lock_file(locks_dir() / "send.lock")
         _send_lock_state.lf = newlf
 
 
@@ -3232,17 +3310,16 @@ def cmd_flush(args, nonblocking=False):
     """Serialize queue sends across watch and manual flush runs."""
     _ensure_dirs()
     lock_path = locks_dir() / "flush.lock"
-    with open(lock_path, "a+") as lf:
-        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
-        try:
-            fcntl.flock(lf, flags)
-        except BlockingIOError:
-            print("flush: another flush is running; skipped")
-            return FLUSH_LOCKED_RC
-        try:
-            return _cmd_flush_locked(args, nonblocking=nonblocking)
-        finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
+    try:
+        ctx = _writer_lock(lock_path, nonblocking=nonblocking)
+        ctx.__enter__()
+    except BlockingIOError:
+        print("flush: another flush is running; skipped")
+        return FLUSH_LOCKED_RC
+    try:
+        return _cmd_flush_locked(args, nonblocking=nonblocking)
+    finally:
+        ctx.__exit__(None, None, None)
 
 
 def _cmd_flush_locked(args, nonblocking=False):
@@ -3819,8 +3896,7 @@ def _cmd_flush_locked_inner(args):
 
 def cmd_register_session(args):
     _ensure_dirs()
-    with open(locks_dir() / "registry.lock", "a+") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
+    with _writer_lock(locks_dir() / "registry.lock"):
         try:
             registry = load_registry()
             if not isinstance(registry, dict):
@@ -3852,7 +3928,7 @@ def cmd_register_session(args):
             print(f"REGISTERED: project={args.project} session={sid}")
             return 0
         finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
+            pass
 
 
 # ---------------------------------------------------------------- doctor
@@ -3981,6 +4057,9 @@ def main(argv=None):
         return 6
     except LedgerReadError as e:
         print(f"LEDGER ERROR: {e}", file=sys.stderr)
+        return 1
+    except LockPathError as e:
+        print(f"LOCK ERROR: {e}", file=sys.stderr)
         return 1
 
 

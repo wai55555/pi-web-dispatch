@@ -252,7 +252,7 @@ def _run_on_terminal(cmd, payload, timeout=None):
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
+        except OSError:
             try:
                 proc.kill()
             except Exception:
