@@ -210,8 +210,9 @@ notifications and reports `flushed: false` with a `flush` error.
 `watch --on-terminal
 CMD` runs CMD for each transition with the transition JSON on stdin, so a
 scheduler or agent hook only needs to wake up when something actually
-finished. Sends are serialized by a send lock across idempotency checks and
-delivery (network/`--wait` waits hold it too). Flush is serialized with manual `flush` by a lock. Terminal
+finished. Sends and flushes are serialized by a shared send lock across idempotency
+checks, preflight, and delivery (network/`--wait` waits hold it too;
+`--dry-run` skips it). Flush is serialized with manual `flush` by a lock. Terminal
 notifications are at-least-once: a non-zero hook exit or exception is
 recorded and retried next cycle, state is saved after each successful
 notification, and hook output is captured rather than mixed into the JSON.

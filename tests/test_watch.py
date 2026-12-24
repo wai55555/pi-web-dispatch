@@ -687,3 +687,12 @@ def test_watch_invalid_session_not_reconciled(tmp_path):
                  state_path=state)
     assert seen == []
     assert any(e["stage"] == "session" for e in r["errors"])
+
+
+def test_verified_terminal_notified(tmp_path):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": [], "last_collect": {}}')
+    snap = {"a": _st("a", "verified")}
+    r = pw.cycle(states_fn=_seq(snap), statuses_fn=lambda: {},
+                 registry_fn=lambda: REG, state_path=state)
+    assert r["transitions"][0]["state"] == "verified"

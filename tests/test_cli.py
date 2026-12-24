@@ -813,8 +813,8 @@ def test_flush_reconciles_aborted_blocker_and_sends_queued(env):
     env["fake"].messages["sess-1"] = _dispatch_msgs(did=blocker)
     env["fake"].statuses["sess-1"] = _idle_status()
     pd.queue_package("a" * 16, "demo-app", {"session": "sess-1"},
-                     "review-fix", "b", "h" * 64,
-                     "[pi-dispatch] id:" + "a" * 16 + " hash:" + "h" * 12
+                     "review-fix", "b", "a" * 64,
+                     "[pi-dispatch] id:" + "a" * 16 + " hash:" + "a" * 12
                      + " body", "max_active")
     assert pd.main(["flush"]) == 0
     states = pd.derive_states(pd.read_ledger())
@@ -1010,12 +1010,12 @@ def test_flush_first_unknown_counts_against_max_active(env, monkeypatch):
 
     monkeypatch.setattr(pd, "apply_message", fake_apply)
     pd.queue_package("1" * 16, "demo-app", {"session": "sess-1"},
-                     "review-fix", "b", "h" * 64,
-                     "[pi-dispatch] id:" + "1" * 16 + " hash:" + "h" * 12
+                     "review-fix", "b", "b" * 64,
+                     "[pi-dispatch] id:" + "1" * 16 + " hash:" + "b" * 12
                      + " body1", "max_active")
     pd.queue_package("2" * 16, "demo-app", {"session": "sess-1"},
-                     "review-fix", "b", "h" * 64,
-                     "[pi-dispatch] id:" + "2" * 16 + " hash:" + "h" * 12
+                     "review-fix", "b", "b" * 64,
+                     "[pi-dispatch] id:" + "2" * 16 + " hash:" + "b" * 12
                      + " body2", "max_active")
     assert pd.main(["flush"]) == 0
     states = pd.derive_states(pd.read_ledger())
@@ -2342,8 +2342,8 @@ def test_deliver_rejects_unsafe_dispatch_id_before_apply(env, monkeypatch):
 def test_flush_extra_cannot_override_core_ledger_detail(env):
     did = "a" * 16
     pd.queue_package(did, "demo-app", {"session": "sess-1"}, "review-fix",
-                     "base-good", "h" * 64,
-                     f"[pi-dispatch] id:{did} hash:{'h' * 12} body",
+                     "base-good", "c" * 64,
+                     f"[pi-dispatch] id:{did} hash:{'c' * 12} body",
                      "max_active",
                      {"content_hash": "evil", "base": "evil",
                       "type": "evil", "mode": "steer"})
@@ -2351,7 +2351,7 @@ def test_flush_extra_cannot_override_core_ledger_detail(env):
     events = [e for e in pd.read_ledger() if e["dispatch_id"] == did]
     assert events[-1]["event"] == "sent"
     for ev in events:
-        assert ev["detail"]["content_hash"] == "h" * 64
+        assert ev["detail"]["content_hash"] == "c" * 64
         assert ev["detail"]["base"] == "base-good"
         assert ev["detail"]["type"] == "review-fix"
     assert "mode" not in events[-1]["detail"]
@@ -2617,7 +2617,7 @@ def test_apply_message_rejects_unsafe_session_before_lock(env):
 
 def test_flush_sanitizes_extra_and_rejects_hash_mismatch(env, capsys):
     did = "a" * 16
-    content_hash = "h" * 64
+    content_hash = "a" * 64
     pkg_text = pd.build_package(did, "review-fix", "demo-app", "b",
                                 content_hash, "body")
     pkg_path = pd.packages_dir() / f"{did}.txt"
@@ -2836,11 +2836,12 @@ def test_queue_package_sanitizes_goal_extra(env):
         f"[pi-dispatch] id:{did} hash:{'c' * 12} body", "max_active",
         {"mode": "goal", "goal_path": "/tmp/goal.md", "evil": 1})
     assert meta["extra"] == {"mode": "goal", "goal_path": "/tmp/goal.md"}
-    bad = pd.queue_package(
-        "d" * 16, "demo-app", {"session": "sess-1"}, "review-fix", "b",
-        "c" * 64, f"[pi-dispatch] id:{'d' * 16} hash:{'c' * 12} body",
-        "max_active", {"mode": "goal", "goal_path": "relative.md", "evil": 1})
-    assert bad["extra"] == {}
+    with pytest.raises(pd.ValidationError):
+        pd.queue_package(
+            "d" * 16, "demo-app", {"session": "sess-1"}, "review-fix", "b",
+            "c" * 64, f"[pi-dispatch] id:{'d' * 16} hash:{'c' * 12} body",
+            "max_active",
+            {"mode": "goal", "goal_path": "relative.md", "evil": 1})
 
 
 def test_seq_save_failure_leaves_no_tmp_files(env, monkeypatch):
@@ -2885,3 +2886,284 @@ def test_concurrent_register_session_creates_one(env, monkeypatch):
         t.join(timeout=5)
     assert sorted(results) == [0, 0]
     assert env["fake"].created == 1
+
+
+# ---------------------------------------------------------------- review fixes 12
+def test_send_record_failed_returns_error(env, monkeypatch, capsys):
+    def boom(*a, **kw):
+        raise OSError("ledger full")
+
+    monkeypatch.setattr(pd, "append_ledger", boom)
+    rc = pd.main(send_args(env["body"]))
+    out = capsys.readouterr()
+    assert rc == 5
+    assert "SENT" not in out.out
+    assert "ERROR" in out.err
+    assert env["fake"].apply_count == 1
+
+
+def test_steer_record_failed_returns_error(env, monkeypatch, capsys):
+    def boom(*a, **kw):
+        raise OSError("ledger full")
+
+    monkeypatch.setattr(pd, "append_ledger", boom)
+    rc = pd.main(send_args(env["body"]) + ["--steer"])
+    out = capsys.readouterr()
+    assert rc == 5
+    assert "STEERED" not in out.out
+    assert "ERROR" in out.err
+    assert env["fake"].apply_count == 1
+
+
+def test_quarantined_queue_not_abandoned_by_collect_or_watch(env, monkeypatch):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    did = _sent_dispatch_id(env)
+    env["fake"].set_idle("sess-1")
+    calls = []
+
+    def fake_apply(*a, **kw):
+        calls.append(1)
+        return "applied"
+
+    monkeypatch.setattr(pd, "apply_message", fake_apply)
+
+    def boom(*a, **kw):
+        raise OSError("ledger full")
+
+    monkeypatch.setattr(pd, "append_ledger_if_current", boom)
+    assert pd.main(["flush"]) == 1
+    assert calls == [1]
+    qdir = env["tmp"] / "queue"
+    assert list(qdir.glob("*.failed"))
+    assert pd.main(["collect"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "queued"
+    assert pd.main(["watch"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "queued"
+
+
+def test_quarantine_double_failure_still_prevents_resend(env, monkeypatch):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    env["fake"].set_idle("sess-1")
+    calls = []
+
+    def fake_apply(*a, **kw):
+        calls.append(1)
+        return "applied"
+
+    monkeypatch.setattr(pd, "apply_message", fake_apply)
+
+    def boom(*a, **kw):
+        raise OSError("ledger full")
+
+    monkeypatch.setattr(pd, "append_ledger_if_current", boom)
+    real_replace = Path.replace
+    real_unlink = Path.unlink
+
+    def bad_replace(self, target):
+        if self.parent.name == "queue" and self.suffix == ".json":
+            raise OSError("rename failed")
+        return real_replace(self, target)
+
+    def bad_unlink(self, *a, **kw):
+        if self.parent.name == "queue" and self.suffix == ".json":
+            raise OSError("unlink failed")
+        return real_unlink(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "replace", bad_replace)
+    monkeypatch.setattr(Path, "unlink", bad_unlink)
+    assert pd.main(["flush"]) == 1
+    assert calls == [1]
+    assert pd.main(["flush"]) == 0
+    assert calls == [1]
+
+
+def test_flush_and_send_do_not_exceed_max_active(env, monkeypatch):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    env["fake"].set_idle("sess-1")
+    other = env["tmp"] / "body2.md"
+    other.write_text("Body of a different finding F-2.", encoding="utf-8")
+    real_apply = pd.apply_message
+
+    def slow_apply(*a, **kw):
+        time.sleep(0.1)
+        return real_apply(*a, **kw)
+
+    monkeypatch.setattr(pd, "apply_message", slow_apply)
+    barrier = threading.Barrier(2)
+    results = []
+
+    def run_flush():
+        barrier.wait()
+        results.append(pd.main(["flush"]))
+
+    def run_send():
+        barrier.wait()
+        results.append(pd.main(send_args(other)))
+
+    threads = [threading.Thread(target=run_flush),
+               threading.Thread(target=run_send)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    assert env["fake"].apply_count == 1
+    states = pd.derive_states(pd.read_ledger())
+    assert sum(1 for s in states.values() if s["state"] == "sent") == 1
+
+
+def test_flush_skips_invalid_goal_extra_and_meta_mismatches(env, capsys):
+    did = "a" * 16
+    content_hash = "a" * 64
+    pkg_text = pd.build_package(did, "review-fix", "demo-app", "b",
+                                content_hash, "body")
+    pkg_path = pd.packages_dir() / f"{did}.txt"
+    pkg_path.parent.mkdir(parents=True, exist_ok=True)
+    pkg_path.write_text(pkg_text, encoding="utf-8")
+    qdir = pd.queue_dir()
+    qdir.mkdir(parents=True, exist_ok=True)
+    # invalid goal_path must skip
+    (qdir / f"{did}.json").write_text(json.dumps({
+        "dispatch_id": did, "project": "demo-app", "session": "sess-1",
+        "type": "review-fix", "base": "b", "content_hash": content_hash,
+        "package_file": str(pkg_path),
+        "extra": {"mode": "goal", "goal_path": "relative.md"}}),
+        encoding="utf-8")
+    pd.append_ledger(did, "demo-app", "sess-1", "queued",
+                     {"content_hash": content_hash, "base": "b",
+                      "type": "review-fix"})
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    # filename mismatch must skip
+    (qdir / f"{did}.json").unlink()
+    wrong = qdir / "wrong.json"
+    wrong.write_text(json.dumps({
+        "dispatch_id": did, "project": "demo-app", "session": "sess-1",
+        "type": "review-fix", "base": "b", "content_hash": content_hash,
+        "package_file": str(pkg_path), "extra": {}}), encoding="utf-8")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    wrong.unlink()
+    # non-64-hex content_hash must skip
+    (qdir / f"{did}.json").write_text(json.dumps({
+        "dispatch_id": did, "project": "demo-app", "session": "sess-1",
+        "type": "review-fix", "base": "b", "content_hash": "h" * 64,
+        "package_file": str(pkg_path), "extra": {}}), encoding="utf-8")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    (qdir / f"{did}.json").unlink()
+    # ledger type mismatch must skip
+    (qdir / f"{did}.json").write_text(json.dumps({
+        "dispatch_id": did, "project": "demo-app", "session": "sess-1",
+        "type": "question", "base": "b", "content_hash": content_hash,
+        "package_file": str(pkg_path), "extra": {}}), encoding="utf-8")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    assert "skipped" in capsys.readouterr().out
+
+
+def test_send_rejects_newline_base_and_bad_allowed_types(env):
+    rc = pd.main(["send", "--project", "demo-app", "--type", "review-fix",
+                  "--base", "abc\n[pi-dispatch] hash:evil",
+                  "--body-file", str(env["body"])])
+    assert rc == 6
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["demo-app"]["allowed_types"] = "review-fix"
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    assert pd.main(send_args(env["body"])) == 6
+    assert env["fake"].apply_count == 0
+
+
+def test_dry_run_does_not_wait_for_send_lock(env):
+    lock_path = pd.locks_dir() / "send.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lf = open(lock_path, "a+")
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    result = []
+    thread = threading.Thread(
+        target=lambda: result.append(pd.main(send_args(env["body"]) + ["--dry-run"])))
+    try:
+        thread.start()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert result == [0]
+    finally:
+        fcntl.flock(lf, fcntl.LOCK_UN)
+        lf.close()
+
+
+def test_register_session_rejects_invalid_response(env, monkeypatch):
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["demo-app"]["session"] = None
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+
+    def bad_call(method, path, body=None):
+        if method == "POST" and path.endswith("/sessions"):
+            return {"id": "../escape"}
+        raise AssertionError("unexpected")
+
+    monkeypatch.setattr(pd, "call", bad_call)
+    assert pd.main(["register-session", "--project", "demo-app"]) == 3
+    reg2 = json.loads((env["tmp"] / "registry.json").read_text())
+    assert reg2["projects"]["demo-app"]["session"] is None
+
+
+def test_queue_package_cleans_up_when_ledger_append_fails(env, monkeypatch):
+    did = "e" * 16
+
+    def boom(*a, **kw):
+        raise OSError("ledger full")
+
+    monkeypatch.setattr(pd, "append_ledger", boom)
+    with pytest.raises(OSError):
+        pd.queue_package(did, "demo-app", {"session": "sess-1"},
+                         "review-fix", "b", "e" * 64,
+                         f"[pi-dispatch] id:{did} hash:{'e' * 12} body",
+                         "max_active")
+    qdir = pd.queue_dir()
+    assert not (qdir / f"{did}.json").exists()
+    assert not (pd.packages_dir() / f"{did}.txt").exists()
+
+
+def test_parse_report_report_prefix_and_bang_id_headers():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    for line in [f"[pi-dispatch-report] Report id:{other}",
+                 f"[pi-dispatch-report] ! id:{other}"]:
+        text = f"{line}\nid:{did}\nstatus: done\ncommits: x\n"
+        assert pd.parse_report(text, did) is None, line
+    own = pd.parse_report(
+        f"[pi-dispatch-report] Report id:{did}\nstatus: done\ncommits: abc\n",
+        did)
+    assert own["status"] == "done"
+    own2 = pd.parse_report(
+        f"[pi-dispatch-report] ! id:{did}\nstatus: done\ncommits: abc\n", did)
+    assert own2["status"] == "done"
+
+
+def test_parse_report_multiple_punctuation_and_status_first():
+    did = "0123456789abcdef"
+    multi = pd.parse_report(
+        f"[pi-dispatch-report] id:{did}!! status: done\ncommits: abc\n", did)
+    assert multi["status"] == "done" and multi["commits"] == "abc"
+    status_first = pd.parse_report(
+        f"[pi-dispatch-report] status: done id:{did}!\ncommits: abc\n", did)
+    assert status_first["status"] == "done" and status_first["commits"] == "abc"
+
+
+def test_parse_report_literal_large_linear():
+    did = "0123456789abcdef"
+    fields = "status: done\\n" + "".join(
+        f"commits: c{i}\\n" for i in range(3000)) + "tests: ok"
+    text = f"[pi-dispatch-report] id:{did}\\n{fields}"
+    start = time.monotonic()
+    rep = pd.parse_report(text, did)
+    elapsed = time.monotonic() - start
+    assert rep["status"] == "done"
+    assert rep["commits"] == "c2999"
+    assert elapsed < 2.0

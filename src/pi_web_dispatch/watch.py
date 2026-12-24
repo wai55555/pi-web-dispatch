@@ -65,7 +65,8 @@ from . import cli as pd
 
 # Terminal for monitoring purposes. replied/blocked are not in
 # TERMINAL_STATES (resend semantics) but are terminal here.
-WATCH_TERMINAL = tuple(pd.TERMINAL_STATES) + ("replied", "blocked")
+WATCH_TERMINAL = tuple(pd.TERMINAL_STATES) + ("replied", "blocked",
+                                              "verified")
 ON_TERMINAL_TIMEOUT = 120
 
 
@@ -443,6 +444,8 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
             # once the grace window could have elapsed, and retry after
             # failures. Invalid/future checked_at values never suppress.
             activity = entry.get("lastActivityAt") if entry else None
+            if activity is None:
+                activity = "__no_activity__"
             prev = last_collect.get(did)
             if activity is not None and isinstance(prev, dict) \
                     and not prev.get("legacy") \
@@ -465,11 +468,8 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                      "state": state,
                      "note": f"warning: {type(e).__name__}: {e}"})
                 continue
-            if activity is not None:
-                last_collect[did] = {"activity": activity,
-                                     "checked_at": now}
-            else:
-                last_collect.pop(did, None)
+            last_collect[did] = {"activity": activity,
+                                 "checked_at": now}
             result["collected"].append(
                 {"dispatch_id": did, "project": st.get("project"),
                  "state": cur, "note": note})
@@ -546,7 +546,7 @@ def run_cycle(dry_run=False, on_terminal=None):
                     "transitions": []}
     pd._ensure_dirs()
     lock_path = pd.locks_dir() / "watch.lock"
-    with open(lock_path, "w") as lock:
+    with open(lock_path, "a+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

@@ -149,9 +149,11 @@ header, and line-start markers with id-like tokens are recognized as block
 boundaries even when the id token has an invalid suffix (so following
 fields do not leak into a previous report).
 Trailing punctuation after an id is tolerated only when it is not followed
-by any non-space continuation (for example `.`, `,`, `;`, `)`, `:`, `!` at
-end of token or before whitespace); `.0`/`/0`/`:0`, `#note`, `!x`, `..x`,
-and hyphen/alphanumeric continuations are rejected. Free-text
+by any non-space continuation, including repeated punctuation such as
+`!!` before whitespace/end; `.0`/`/0`/`:0`, `#note`, `!x`, `..x`, and
+hyphen/alphanumeric continuations are rejected. Marker header ids may be
+prefixed by `Report` or `!`, and status-first inline ids with trailing
+punctuation are accepted. Free-text
 `unresolved`/`decisions` values consume the rest of an inline line; placing
 them before `status` in inline or literal form is not supported because a
 literal `\nstatus:` inside a free-text value is intentionally not promoted
@@ -194,7 +196,9 @@ scheduler loop can simply retry on its next cycle.
 
 `flush` rechecks the ledger immediately before sending and appends `sent`
 only if the dispatch is still `queued` after `apply`; a dispatch cancelled
-or abandoned concurrently is not resurrected in the ledger. The already
+or abandoned concurrently is not resurrected in the ledger. `flush` and
+`send` share the same reentrant send lock around preflight/delivery, so
+`max_active` is respected across them. The already
 applied message cannot be recalled, and when a cancellation races with an
 in-flight apply the delivered message is not recorded as `sent` or collected
 as a report. Malformed queue files are isolated per entry (skipped with an
@@ -203,10 +207,14 @@ paths must be non-symlink `packages/<dispatch_id>.txt`, and a missing package
 file holds that entry without blocking later ones. If a package copy write
 fails after `apply`, it is only a warning and the ledger record continues;
 if the ledger append itself fails after `apply`, the queue file is
-quarantined (`*.failed`) and not resent, with a non-zero flush exit. `send`
-holds a process-wide send lock from duplicate/idempotency checks through
-delivery (reentrant for `--save-first`); network/`--wait` waits hold the lock
-and can delay other sends.
+quarantined (`*.failed`, or removed/invalidated if rename fails) and not
+resent, with a non-zero flush exit; collect/watch do not settle a
+quarantined `.failed` dispatch as queue-lost. `send` holds the process-wide
+send lock from duplicate/idempotency checks through delivery (reentrant for
+`--save-first`); network/`--wait` waits hold the lock and can delay other
+sends, but `--dry-run` skips the send lock. Queue metadata is validated
+against its filename, ledger type/base/session/hash, 64-hex content hash,
+all package hash markers, and strict goal-only extra metadata.
 
 ## State machine and ledger
 
@@ -223,7 +231,8 @@ branches: blocked (needs a decision), unknown (outcome unconfirmed),
 - `replied`: `collect` found the structured report for the dispatch id.
 - `verified` / `closed` are for the orchestrator's own bookkeeping after it
   has checked the actual artifacts (pushed head, test results). Pi's
-  self-report alone never advances a dispatch that far.
+  self-report alone never advances a dispatch that far. Watch treats
+  `verified` as a terminal state for notification.
 - `blocked` dispatches are never resent automatically; they go back to a
   human or to the orchestrator's judgement.
 
@@ -388,6 +397,10 @@ back to `done` when no valid structured block is present.
   sessions work, and `--save-first` writes a file on the target machine
   through the agent. See "Trust boundary" in the README.
 - Threat model: the data directory is trusted against other local users.
+  Registry/queue/package writes use unique atomic temp files where
+  applicable; symlinks are rejected on package paths. Session ids, dispatch
+  ids, project/type/base header fields, and allowed_types shapes are
+  validated.
   Best-effort checks reject symlinks and use unique atomic temp files, but
   hardlinks, local TOCTOU races, and a compromised writable data directory
   are out of scope.

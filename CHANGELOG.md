@@ -84,12 +84,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tightens id boundary punctuation, and avoids quadratic legacy marker
   scans.
 - `send` serializes duplicate checks through delivery with a reentrant send
-  lock; `flush` isolates deliver exceptions, tolerates post-apply package
-  write failures, requires matching package hash markers, sanitizes queue
-  extra to validated goal mode only, quarantines queue files when ledger
-  recording fails after apply, removes temp files on save failure, and
-  serializes `register-session`. Watch reports locked flushes via a status
-  code, throttles statuses-failure collection, and validates session ids.
+  lock (skipped for `--dry-run`); `flush` shares that lock, isolates deliver
+  exceptions, tolerates post-apply package write failures, requires matching
+  package hash markers, validates queue filenames/ledger metadata/64-hex
+  content hashes, sanitizes queue extra to validated goal-only metadata,
+  quarantines or invalidates queue files when ledger recording fails after
+  apply, cleans up queue/package on ledger failure, and validates
+  `register-session` responses. `send`/`steer` treat record-failed as a
+  non-zero error, quarantined `.failed` dispatches are not queue-lost
+  abandoned, post-send cleanup errors are isolated, and `verified` is a
+  watch terminal. Watch reports locked flushes via a status code, throttles
+  statuses-failure/entry-error collection, and validates session ids.
+  Report parsing handles prefixed/bang id headers and repeated trailing
+  punctuation and avoids quadratic literal-newline/id stripping scans.
   Symlink/hardlink/TOCTOU threat-model limits are documented.
 
 ## [0.3.0] - 2026-12-22
