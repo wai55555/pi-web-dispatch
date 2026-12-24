@@ -174,7 +174,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   report removal/non-zero only after successful unlink. Literal report
   scanning uses the selected block's raw segment range, handles multiple
   blocks on one physical line and initial-parse successes, and exempts
-  free-text only at block tails. Parser ownership rules: any other-dispatch id token on the marker
+  free-text only at block tails. Literal guards now also cover the direct
+  selected block, prefixed second blocks on the same physical line, and
+  preceding literal id lines, with linear suffix scans. Send refuses to
+  recreate a vanished ledger during apply/queue (record-failed), scan
+  reports lock appearance/open failure with queue counts, retries one torn
+  read, and returns early on an empty queue; flush orphan wording is neutral
+  and invalid-JSON removals are announced. Parser ownership rules: any other-dispatch id token on the marker
   line, in the bounded preceding region (up to 5 lines), on internal
   non-field lines, or on the closing marker blocks the block; field-line
   values remain ignored (documented asymmetry); literal prefixed dedicated

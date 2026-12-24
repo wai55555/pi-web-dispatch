@@ -157,11 +157,14 @@ when the segment also parses as a field line) and, if it matches a field
 line, updates that field; non-field literal continuation segments are
 scanned and then discarded rather than appended to the value. The
 literal-newline normalization fallback applies the same other-id rejection
-to the selected normalized report block's raw segment range (from the
-selected marker segment to the next marker segment or end), even when the
-initial non-normalized parse already succeeded. This covers
-prose-/wrapper-prefixed marker lines and multiple literal blocks on one
-physical line without cross-block contamination. `unresolved`/`decisions`
+to both the normalized and direct selected report block's raw segment range
+(from the selected marker segment to the next marker candidate or end),
+even when the initial non-normalized parse already succeeded. This covers
+prose-/wrapper-prefixed marker lines (including a prefixed second block on
+the same physical line) and multiple literal blocks without cross-block
+contamination. Preceding literal id lines are also scanned when the selected
+block has no prior marker candidate, matching the real-newline preceding
+region. `unresolved`/`decisions`
 free text is exempt only when it is the block tail; if a later field line
 follows, the remaining segments are still scanned for other ids. Prose
 outside the selected block and other ids in a tail free-text value do not
@@ -233,19 +236,27 @@ read errors immediately before queueing or applying, including after a
 lock; a ledger torn while waiting or applying refuses delivery, queue
 package/meta files are removed on queue-append failure, and an applied
 dispatch that cannot be recorded returns `record-failed-applied` (non-zero)
-without appending to the broken ledger. `--dry-run` reports ledger read
+without appending to the broken ledger. If a ledger that had content before
+the apply/queue operation vanishes or empties by append time, the append is
+refused rather than silently starting a new ledger containing only the new
+`sent`/`queued` record. `--dry-run` reports ledger read
 errors with a non-zero exit instead of printing a misleading preflight. `status` is read-only (it does not create data directories or lock files)
 and exits non-zero on ledger errors or queue files without ledger records;
 the orphan check re-reads ledger states under a read-only/nonblocking send
-lock, reports lock contention as a deferred check instead of silently
-skipping, and reports queue listing errors separately. `collect` continues
+lock, reports lock contention/appearance during scan/open failure as a
+deferred check with queue counts instead of silently skipping or
+misclassifying it as a queue-listing error, retries one concurrent torn read,
+and returns immediately when the queue is empty so a long-running send does
+not make status/watch fail. Queue listing errors are reported separately. `collect` continues
 sent/unknown collection when queue listing fails and reports the queue error
 at the end. Orphan queue files are surfaced by collect/watch/status rather
 than silently idling; watch still attempts flush when queue files exist even
 without a queued ledger state, so terminal leftovers can be cleaned, and
-`flush` announces orphan removal (all invalid-metadata/project and valid
-orphan variants) and returns non-zero instead of deleting silently with a
-success exit; the removal message is printed only after unlink succeeds. It refreshes
+`flush` announces orphan removal (including invalid-JSON/non-object,
+invalid-metadata, unknown/invalid-project, and valid orphan variants) and
+returns non-zero instead of deleting silently with a success exit; the
+removal message is printed only after unlink succeeds, and bad-meta/project
+messages are neutral rather than claiming there was no ledger record. It refreshes
 ledger states after already-present records, holds a same-content queued
 entry while another same-hash/same-mode dispatch is `unknown` (first running
 blocker reconciliation so expired unknowns cannot block forever), cancels

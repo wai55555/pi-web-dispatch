@@ -265,10 +265,14 @@ preview and report `preview_deferred`). An empty `--on-terminal` is rejected
 at CLI validation before the cycle runs.
 `status` is read-only and does not create data directories or lock files;
 orphan queue files are reported there, by collect, and by watch, with lock
-contention surfaced as a deferred check. `send` rechecks ledger errors just
+contention/appearance/open failure surfaced as a deferred check (including
+queue counts) and an empty queue returning immediately. Orphan scanning
+retries once for a concurrent torn append. `send` rechecks ledger errors just
 before queueing/applying (including after `--save-first` waits) and checks the
 queue ledger append under the ledger lock, so a ledger corrupted during apply
-or append cannot be extended with a successful-looking record. When statuses cannot be fetched (including malformed entries or a missing
+or append cannot be extended with a successful-looking record; if a
+previously populated ledger vanishes during the operation, the record is
+refused instead of creating a fresh ledger. When statuses cannot be fetched (including malformed entries or a missing
 `statuses` key), reports are still collected without abandonment checks
 (throttled within the grace period) and the failure is recorded. Cycle errors (statuses fetch
 failure, bad queue/registry entries, failed hooks) appear in the JSON

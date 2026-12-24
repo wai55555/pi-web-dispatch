@@ -4944,7 +4944,7 @@ def test_watch_recovery_skips_send_lock_without_markers(env):
         thread.start()
         thread.join(timeout=2)
         assert not thread.is_alive()
-        assert result == [1]
+        assert result == [0]
     finally:
         fcntl.flock(lf, fcntl.LOCK_UN)
         lf.close()
@@ -5684,6 +5684,8 @@ def test_scan_queue_files_rechecks_ledger_under_lock(env):
 
 
 def test_status_reports_send_lock_deferral(env, capsys):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{'a' * 16}.json").write_text("{}", encoding="utf-8")
     lock_path = pd.locks_dir() / "send.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lf = open(lock_path, "a+")
@@ -5726,8 +5728,8 @@ def test_parse_report_free_text_exemption_only_at_block_tail():
     did = "0123456789abcdef"
     other = "fedcba9876543210"
     for field in ("decisions", "unresolved"):
-        tail = (f"[pi-dispatch-report] id:{did}\\n{field}: x\\n"
-                f"id:{other}")
+        tail = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                f"{field}: x\\nid:{other}\nstatus: blocked")
         assert pd.parse_report(tail, did) is None
         allowed = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
                    f"{field}: waiting id:{other}")
@@ -5736,6 +5738,8 @@ def test_parse_report_free_text_exemption_only_at_block_tail():
 
 
 def test_watch_dry_run_reports_send_lock_deferral(env, capsys):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{'a' * 16}.json").write_text("{}", encoding="utf-8")
     lock_path = pd.locks_dir() / "send.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lf = open(lock_path, "a+")
@@ -5750,3 +5754,242 @@ def test_watch_dry_run_reports_send_lock_deferral(env, capsys):
     finally:
         fcntl.flock(lf, fcntl.LOCK_UN)
         lf.close()
+
+
+# ---------------------------------------------------------------- review fixes 24
+def test_parse_report_guard_returned_direct_block(monkeypatch):
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    text = (f"[pi-dispatch-report] id:{did}\nstatus: blocked\n"
+            "commits: clean\n"
+            f"[pi-dispatch-report] id:{did} status: done\\nid:{other}\n"
+            "tests: 5")
+    assert pd.parse_report(text, did) is None
+
+
+def test_parse_report_same_line_prefixed_literal_blocks():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    own_first = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                 "commits: good\\n"
+                 f"Goal complete: [pi-dispatch-report] id:{other}\\n"
+                 "status: blocked")
+    assert pd.parse_report(own_first, did)["commits"] == "good"
+    pref_first = (f"Goal complete: [pi-dispatch-report] id:{other}\\n"
+                  "status: blocked\n"
+                  f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                  "commits: good")
+    assert pd.parse_report(pref_first, did)["commits"] == "good"
+
+
+def test_parse_report_preceding_literal_other_id_rejected():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    text = (f"note\\nid:{other}\n[pi-dispatch-report] id:{did}\n"
+            "status: done\ncommits: abc")
+    assert pd.parse_report(text, did) is None
+
+
+def test_parse_report_free_text_tail_forms_are_fixed():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    for field in ("decisions", "unresolved"):
+        later_field = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                       f"{field}: x\\nid:{other}\ntests: 5")
+        assert pd.parse_report(later_field, did) is None
+        overwrite = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                     f"id:{other}\nstatus: blocked")
+        assert pd.parse_report(overwrite, did) is None
+        literal_later = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                         f"{field}: x id:{other}\\nstatus: blocked")
+        assert pd.parse_report(literal_later, did) is None
+        tail = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                f"{field}: waiting id:{other}")
+        rep = pd.parse_report(tail, did)
+        assert rep is not None and other in rep[field]
+
+
+def test_parse_report_many_own_literal_segments_is_linear():
+    did = "0123456789abcdef"
+    text = "[pi-dispatch-report] id:" + did
+    text += "\\nid:" + did + "\\nstatus: done"
+    text += "\\ncommits: " + "x" * 200
+    rep = pd.parse_report(text, did)
+    assert rep is not None and rep["status"] == "done"
+
+
+def test_send_ledger_vanished_during_apply_is_record_failed(env, capsys,
+                                                             monkeypatch):
+    pd.append_ledger("z" * 16, "demo-app", "sess-1", "cancelled", {})
+    def vanishing_apply(*a, **kw):
+        (env["tmp"] / "ledger.jsonl").unlink()
+        return "applied"
+    monkeypatch.setattr(pd, "apply_message", vanishing_apply)
+    assert pd.main(send_args(env["body"])) == 5
+    assert not (env["tmp"] / "ledger.jsonl").exists()
+    assert "could not be recorded" in capsys.readouterr().err
+
+
+def test_queue_ledger_vanished_during_append_is_refused(env, capsys,
+                                                         monkeypatch):
+    pd.append_ledger("z" * 16, "demo-app", "sess-1", "cancelled", {})
+    env["fake"].statuses["sess-1"] = _idle_status(isStreaming=True,
+                                                  pendingMessageCount=1)
+    real = pd.append_ledger_if_clean
+    def vanish_then_append(*a, **kw):
+        (env["tmp"] / "ledger.jsonl").unlink()
+        return real(*a, **kw)
+    monkeypatch.setattr(pd, "append_ledger_if_clean", vanish_then_append)
+    assert pd.main(send_args(env["body"])) == 1
+    assert pd.list_queue_files("*.json") == []
+    assert not (env["tmp"] / "ledger.jsonl").exists()
+
+
+def test_send_unknown_apply_time_corruption_is_record_failed(env, capsys,
+                                                             monkeypatch):
+    def corrupting_unknown(*a, **kw):
+        with open(env["tmp"] / "ledger.jsonl", "a", encoding="utf-8") as f:
+            f.write("not json\n")
+        return "unknown"
+    monkeypatch.setattr(pd, "apply_message", corrupting_unknown)
+    assert pd.main(send_args(env["body"])) == 5
+    text = (env["tmp"] / "ledger.jsonl").read_text()
+    assert text.strip() == "not json"
+    assert "UNKNOWN" not in capsys.readouterr().out
+
+
+def test_goal_send_apply_time_corruption_is_record_failed(env, capsys,
+                                                          monkeypatch):
+    def corrupting_apply(*a, **kw):
+        with open(env["tmp"] / "ledger.jsonl", "a", encoding="utf-8") as f:
+            f.write("not json\n")
+        return "applied"
+    monkeypatch.setattr(pd, "apply_message", corrupting_apply)
+    rc = pd.main(send_args(env["body"]) + [
+        "--goal", "--goal-path", "/tmp/goal.md"])
+    assert rc == 5
+    assert "ERROR" in capsys.readouterr().err
+
+
+def test_orchard_orphan_invalid_json_removal_is_announced(env, capsys):
+    pd.append_ledger("z" * 16, "demo-app", "sess-1", "cancelled", {})
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    qfile = qdir / f"{'a' * 16}.json"
+    qfile.write_text("{not json", encoding="utf-8")
+    assert pd.main(["flush"]) == 1
+    assert not qfile.exists()
+    assert "removed invalid queue file" in capsys.readouterr().err
+
+
+def test_orphan_removal_failure_has_no_removed_message(env, capsys,
+                                                       monkeypatch):
+    did = "a" * 16
+    pd.append_ledger("z" * 16, "demo-app", "sess-1", "cancelled", {})
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    qfile = qdir / f"{did}.json"
+    pkg = pd.packages_dir() / f"{did}.txt"
+    pkg.parent.mkdir(parents=True, exist_ok=True)
+    pkg.write_text(pd.build_package(did, "review-fix", "demo-app", "b",
+                                    "a" * 64, "body"), encoding="utf-8")
+    qfile.write_text(json.dumps({
+        "dispatch_id": did, "project": "demo-app", "session": "sess-1",
+        "type": "review-fix", "base": "b", "content_hash": "a" * 64,
+        "package_file": str(pkg), "extra": {}}), encoding="utf-8")
+    real_unlink = Path.unlink
+
+    def failing_unlink(self, *a, **kw):
+        if self == qfile:
+            raise OSError("unlink denied")
+        return real_unlink(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    assert pd.main(["flush"]) == 1
+    err = capsys.readouterr().err
+    assert "could not remove orphan queue file" in err
+    assert "removed orphan queue file" not in err
+
+
+def test_scan_lock_appearing_after_listing_is_deferred(env, monkeypatch):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{'a' * 16}.json").write_text("{}", encoding="utf-8")
+    lock_path = pd.locks_dir() / "send.lock"
+    import contextlib
+    @contextlib.contextmanager
+    def appearing_lock():
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.write_text("", encoding="utf-8")
+        yield False
+    monkeypatch.setattr(pd, "_readonly_send_lock", appearing_lock)
+    qfiles, orphans, error = pd.scan_queue_files({})
+    assert qfiles and orphans == [] and "appeared during scan" in error
+
+
+def test_scan_lock_includes_queue_count_in_deferred_message(env, capsys):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    for did in ("a" * 16, "b" * 16):
+        (qdir / f"{did}.json").write_text("{}", encoding="utf-8")
+    lock_path = pd.locks_dir() / "send.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lf = open(lock_path, "a+")
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    try:
+        qfiles, orphans, error = pd.scan_queue_files({})
+        assert qfiles and "2 queue file(s)" in error
+    finally:
+        fcntl.flock(lf, fcntl.LOCK_UN)
+        lf.close()
+
+
+def test_scan_lock_open_failure_is_distinct(env, monkeypatch):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{'a' * 16}.json").write_text("{}", encoding="utf-8")
+    lock_path = pd.locks_dir() / "send.lock"
+    lock_path.mkdir(parents=True)
+    qfiles, orphans, error = pd.scan_queue_files({})
+    assert qfiles and orphans == []
+    assert "could not open send lock" in error
+    assert "could not list queue directory" not in error
+
+
+def test_scan_retries_concurrent_torn_read(env, monkeypatch):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{'a' * 16}.json").write_text("{}", encoding="utf-8")
+    calls = {"n": 0}
+    real = pd.read_ledger_with_errors
+
+    def flaky_read():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return [], ["torn concurrent append"]
+        return real()
+
+    monkeypatch.setattr(pd, "read_ledger_with_errors", flaky_read)
+    qfiles, orphans, error = pd.scan_queue_files({})
+    assert qfiles and error is None and orphans == [q for q in qfiles]
+
+
+def test_save_first_wait_ledger_corruption_gate(env, capsys, monkeypatch):
+    def fake_wait(session, cwd, did, wait):
+        states = pd.derive_states(pd.read_ledger())
+        save_did = next(k for k, v in states.items()
+                        if v["state"] == "sent")
+        pd.append_ledger(save_did, "demo-app", session, "replied",
+                         {"report": {"status": "done"}})
+        with open(env["tmp"] / "ledger.jsonl", "a", encoding="utf-8") as f:
+            f.write("not json\n")
+        return "reply"
+    monkeypatch.setattr(pd, "wait_for_reply", fake_wait)
+    assert pd.main(goal_args(env["body"]) + ["--save-first"]) == 1
+    assert env["fake"].apply_count == 1
+    assert "refusing to send" in capsys.readouterr().err
+
+
+def test_watch_orphan_flush_recovers_next_cycle(env, capsys):
+    pd.append_ledger("z" * 16, "demo-app", "sess-1", "cancelled", {})
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    qfile = qdir / f"{'a' * 16}.json"
+    qfile.write_text("{}", encoding="utf-8")
+    assert pd.main(["watch"]) == 1
+    capsys.readouterr()
+    assert not qfile.exists()
+    assert pd.main(["watch"]) == 0
