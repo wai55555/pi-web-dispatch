@@ -4172,9 +4172,10 @@ def test_orphan_duplicate_queue_is_removed(env, capsys):
         "dispatch_id": did, "project": "demo-app", "session": "sess-1",
         "type": "review-fix", "base": "b", "content_hash": content_hash,
         "package_file": str(pkg_path), "extra": {}}), encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert not qpath.exists()
     assert env["fake"].apply_count == 0
+    assert "removed orphan queue file" in capsys.readouterr().err
 
 
 def test_flush_reconciles_unknown_blocker_before_same_unknown_hold(env):
@@ -4300,9 +4301,10 @@ def test_flush_holds_orphan_when_ledger_missing_or_empty(env, capsys):
     env["fake"].messages["sess-1"].append(
         _msg("user", pd.build_package(did, "review-fix", "demo-app", "b",
                                       content_hash, "body")))
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 0
     assert not qfile.exists()
+    assert "removed orphan queue file" in capsys.readouterr().err
 
 
 def test_recovery_requires_explicit_recover_event(env, monkeypatch, capsys):
@@ -5354,13 +5356,30 @@ def test_send_refuses_when_ledger_partially_corrupt(env, capsys):
 def test_collect_and_watch_surface_queue_files_without_ledger(env, capsys):
     qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
     (qdir / f"{'a' * 16}.json").write_text("{}", encoding="utf-8")
+    qfile = qdir / f"{'a' * 16}.json"
     assert pd.main(["collect"]) == 1
     assert "queue file(s) present but ledger file" in capsys.readouterr().err
+    assert qfile.exists()
     assert pd.main(["watch"]) == 1
     out = capsys.readouterr().out
     data = json.loads(
         [l for l in out.splitlines() if l.startswith("{")][-1])
     assert any(e["stage"] == "queue" for e in data["errors"])
+    assert qfile.exists()
+
+
+def test_watch_queue_error_wording_matches_unreadable_ledger(env, capsys):
+    (env["tmp"] / "ledger.jsonl").write_bytes(b"\xff\xfe\n")
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{'a' * 16}.json").write_text("{}", encoding="utf-8")
+    assert pd.main(["watch"]) == 1
+    data = json.loads(
+        [l for l in capsys.readouterr().out.splitlines()
+         if l.startswith("{")][-1])
+    msgs = [e.get("error", "") for e in data["errors"]
+            if e["stage"] == "queue"]
+    assert any("unreadable" in m for m in msgs)
+    assert not any("missing or empty" in m for m in msgs)
 
 
 def test_watch_huge_seed_cutoff_is_invalid_state(env, capsys):
@@ -5420,3 +5439,146 @@ def test_parse_report_literal_block_outside_prose_other_id_allowed():
             f"[pi-dispatch-report] id:{did}\nnote id:{other}")
     rep = pd.parse_report(text, did)
     assert rep is not None and rep["status"] == "done"
+
+
+# ---------------------------------------------------------------- review fixes 22
+def test_send_refusal_leaves_ledger_queue_untouched(env, capsys):
+    pd.append_ledger("z" * 16, "demo-app", "sess-1", "queued",
+                     {"content_hash": "z" * 64, "base": "b",
+                      "type": "review-fix"})
+    ledger_before = (env["tmp"] / "ledger.jsonl").read_text()
+    with open(env["tmp"] / "ledger.jsonl", "a", encoding="utf-8") as f:
+        f.write("not json\n")
+    ledger_before = (env["tmp"] / "ledger.jsonl").read_text()
+    assert pd.main(send_args(env["body"])) == 1
+    assert (env["tmp"] / "ledger.jsonl").read_text() == ledger_before
+    assert pd.list_queue_files("*.json") == []
+    assert env["fake"].apply_count == 0
+    assert "ledger has read errors" in capsys.readouterr().err
+
+
+def test_send_goal_and_ledger_fatal_paths_are_refused(env, capsys):
+    pd.append_ledger("z" * 16, "demo-app", "sess-1", "queued",
+                     {"content_hash": "z" * 64, "base": "b",
+                      "type": "review-fix"})
+    with open(env["tmp"] / "ledger.jsonl", "a", encoding="utf-8") as f:
+        f.write("not json\n")
+    goal_args = send_args(env["body"]) + [
+        "--goal", "--goal-path", "/tmp/goal-package.md"]
+    assert pd.main(goal_args) == 1
+    assert env["fake"].apply_count == 0
+    (env["tmp"] / "ledger.jsonl").write_text("{bad\n", encoding="utf-8")
+    assert pd.main(send_args(env["body"])) == 1
+    assert env["fake"].apply_count == 0
+    assert "SEND ERROR" in capsys.readouterr().err
+
+
+def test_send_dry_run_reports_ledger_errors(env, capsys):
+    pd.append_ledger("z" * 16, "demo-app", "sess-1", "queued",
+                     {"content_hash": "z" * 64, "base": "b",
+                      "type": "review-fix"})
+    with open(env["tmp"] / "ledger.jsonl", "a", encoding="utf-8") as f:
+        f.write("not json\n")
+    assert pd.main(send_args(env["body"]) + ["--dry-run"]) == 1
+    assert "DRY-RUN ERROR" in capsys.readouterr().err
+    assert env["fake"].apply_count == 0
+    assert pd.list_queue_files("*.json") == []
+
+
+def test_collect_queue_glob_error_keeps_processing_reports(env, capsys,
+                                                           monkeypatch):
+    did = _seed_sent(env)
+    env["fake"].messages["sess-1"] = [_msg(
+        "user", f"[pi-dispatch] id:{did} type:review-fix"),
+        _msg("assistant", REPORT.format(did=did))]
+    env["fake"].statuses["sess-1"] = _idle_status()
+    real_glob = Path.glob
+
+    def failing_glob(self, pattern):
+        if self.name == "queue" and pattern == "*.json":
+            raise OSError("queue listing denied")
+        return real_glob(self, pattern)
+
+    monkeypatch.setattr(Path, "glob", failing_glob)
+    assert pd.main(["collect"]) == 1
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "replied"
+    err = capsys.readouterr().err
+    assert "could not list queue directory" in err
+
+
+def test_collect_quarantine_glob_error_branch(env, capsys, monkeypatch):
+    did = _seed_sent(env)
+    env["fake"].statuses["sess-1"] = _idle_status()
+    real_glob = Path.glob
+
+    def failing_glob(self, pattern):
+        if self.name == "queue" and pattern == "*.json.failed":
+            raise OSError("marker listing denied")
+        return real_glob(self, pattern)
+
+    monkeypatch.setattr(Path, "glob", failing_glob)
+    assert pd.main(["collect"]) == 1
+    err = capsys.readouterr().err
+    assert "could not list quarantine markers" in err
+    assert "could not list queue directory" not in err
+
+
+def test_status_does_not_crash_on_mixed_timestamp_types(env, capsys):
+    ledger = env["tmp"] / "ledger.jsonl"
+    lines = [
+        {"ts": 1000, "dispatch_id": "a" * 16, "project": "demo-app",
+         "session": "sess-1", "event": "sent", "detail": {}},
+        {"ts": "2026-01-01T00:00:00+0000", "dispatch_id": "b" * 16,
+         "project": "demo-app", "session": "sess-1", "event": "sent",
+         "detail": {}},
+        {"dispatch_id": "c" * 16, "project": "demo-app",
+         "session": "sess-1", "event": "sent", "detail": {}},
+    ]
+    ledger.write_text("\n".join(json.dumps(x) for x in lines) + "\n",
+                      encoding="utf-8")
+    assert pd.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert "aaaaaaaaaaaaaaaa" in out and "cccccccccccccccc" in out
+
+
+def test_status_open_state_returns_nonzero_on_ledger_errors(env, capsys):
+    ledger = env["tmp"] / "ledger.jsonl"
+    ledger.write_text(
+        json.dumps({"ts": 1000, "dispatch_id": "a" * 16,
+                    "project": "demo-app", "session": "sess-1",
+                    "event": "sent", "detail": {}}) + "\nnot json\n",
+        encoding="utf-8")
+    assert pd.main(["status"]) == 1
+    assert "aaaaaaaaaaaaaaaa" in capsys.readouterr().out
+
+
+def test_parse_report_prefixed_literal_other_id_rejected():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    for prefix in ("Goal complete: ", "> ", "**"):
+        text = (f"{prefix}[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                f"commits: abc\\nid:{other}")
+        assert pd.parse_report(text, did) is None, prefix
+        good = (f"{prefix}[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                "commits: abc")
+        rep = pd.parse_report(good, did)
+        assert rep is not None and rep["status"] == "done", prefix
+
+
+def test_parse_report_multiple_literal_blocks_selects_own_report():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    text = (f"[pi-dispatch-report] id:{other}\\nstatus: done\\n"
+            "commits: evil\n"
+            f"[pi-dispatch-report] id:{did}\\nstatus: done\\ncommits: good")
+    rep = pd.parse_report(text, did)
+    assert rep is not None and rep["commits"] == "good"
+
+
+def test_parse_report_literal_decisions_other_id_allowed():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    text = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\ncommits: abc\\n"
+            f"decisions: keep id:{other}")
+    rep = pd.parse_report(text, did)
+    assert rep is not None and other in rep["decisions"]

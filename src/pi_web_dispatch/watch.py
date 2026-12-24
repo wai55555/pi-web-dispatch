@@ -326,17 +326,43 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
     queued = sum(1 for s in before.values() if s.get("state") == "queued")
     result = {"queued": queued, "flushed": False, "collected": [],
               "transitions": [], "dry_run": dry_run, "errors": []}
-    if using_default_states and (ledger_fatal or not snapshot_ready):
-        try:
-            qdir = pd.queue_dir()
-            queue_files = sorted(qdir.glob("*.json")) if qdir.exists() else []
-        except Exception as e:
-            queue_files = []
-            _add_error(result, "queue", exc=e)
-        if queue_files:
+    if using_default_states:
+        if dry_run:
+            try:
+                qdir = pd.queue_dir()
+                queue_files = (sorted(qdir.glob("*.json"))
+                               if qdir.exists() else [])
+                orphan_files = [qf for qf in queue_files
+                                if qf.name[:-5] not in before]
+                queue_error = None
+            except Exception as e:
+                queue_files, orphan_files = [], []
+                queue_error = f"{type(e).__name__}: {e}"
+        else:
+            queue_files, orphan_files, queue_error = pd.scan_queue_files(
+                before)
+        if queue_error:
+            _add_error(result, "queue", error=queue_error)
+        elif queue_files and not snapshot_ready:
+            if ledger_fatal:
+                reason = "ledger file unreadable"
+            else:
+                try:
+                    exists = pd.ledger_path().exists()
+                except Exception:
+                    exists = None
+                if exists is False:
+                    reason = "ledger file missing"
+                else:
+                    reason = "ledger file empty or whitespace-only"
             _add_error(result, "queue",
                        error=f"{len(queue_files)} queue file(s) present but "
-                       "ledger file is missing or empty; queue held")
+                       f"{reason}; queue held")
+        elif orphan_files:
+            _add_error(result, "queue",
+                       error=f"{len(orphan_files)} orphan queue file(s) "
+                       "without ledger record: "
+                       + ", ".join(qf.name for qf in orphan_files))
     state_path = Path(state_path or _state_path())
     if ledger_fatal:
         result["error"] = ledger_fatal

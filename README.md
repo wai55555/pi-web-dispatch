@@ -203,9 +203,10 @@ cron or a systemd timer): each cycle flushes queued dispatches (settling
 queued entries whose queue file is gone; malformed queue entries including
 non-object `extra`, unsafe ids, symlinked package files, or package paths
 outside `packages/<dispatch_id>.txt` are held with an error when their
-ledger state is still queued and cleaned up as orphans when no ledger
-record exists; missing package files are held without blocking later
-entries), collects replies from idle sessions, and prints terminal
+ledger state is still queued and cleaned up as announced orphans (with a
+non-zero exit) when no ledger record exists; missing package files are held
+without blocking later entries), collects replies from idle sessions, and
+prints terminal
 transitions as JSON. If another flush holds
 the flush lock, watch skips that cycle's flush instead of blocking terminal
 notifications and reports `flushed: false` with a `flush` error. If another
@@ -297,7 +298,7 @@ and a goal ending in `goal_blocked` is collected as `blocked`.
 | Code | Meaning |
 |---|---|
 | 0 | ok (accepted, duplicate detected, dry-run, collect/status/flush/watch/doctor ok) |
-| 1 | errors recorded (`watch`/`status` cycle errors in JSON/stderr, including ledger read errors; `send` refuses non-dry-run applies when the ledger has read errors; `collect`/`flush` ledger read errors, queue-listing/quarantine errors, held queue files while the ledger is missing/empty, and invalid/malformed queue entries held or skipped with an error, including held bad-meta entries whose dispatch is still queued) |
+| 1 | errors recorded (`watch`/`status` cycle errors in JSON/stderr, including ledger read errors, orphan queue files, and queue-listing errors; `send` refuses non-dry-run applies when the ledger has read errors and reports dry-run ledger errors; `collect`/`flush` ledger read errors, queue-listing/quarantine errors, held queue files while the ledger is missing/empty, announced orphan removal, and invalid/malformed queue entries held or skipped with an error, including held bad-meta entries whose dispatch is still queued) |
 | 2 | `--wait` timed out; the dispatch was accepted and stays `sent` |
 | 3 | configuration error (unknown project, unregistered/missing session, model mismatch, active `/goal`, doctor unreachable) |
 | 4 | queued (destination busy, `max_active` reached, or PI WEB unreachable) |

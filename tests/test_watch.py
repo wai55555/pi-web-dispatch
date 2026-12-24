@@ -1012,3 +1012,21 @@ def test_save_watch_state_handles_lone_surrogate_in_activity(tmp_path):
     assert "\\ud800" in raw
     data = json.loads(state.read_text(encoding="utf-8"))
     assert data["last_collect"]["a"]["activity"] == "\ud800"
+
+
+def test_watch_queue_glob_error_surfaces_without_aborting(tmp_path, monkeypatch):
+    monkeypatch.setattr(pw.pd, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(pw.pd, "read_ledger_with_errors", lambda: ([], []))
+    class BadQueue:
+        def exists(self):
+            return True
+        def mkdir(self, *a, **kw):
+            return None
+        def glob(self, pattern):
+            raise OSError("permission denied")
+    monkeypatch.setattr(pw.pd, "queue_dir", lambda: BadQueue())
+    monkeypatch.setattr(pw.pd, "fetch_statuses", lambda: {})
+    monkeypatch.setattr(pw.pd, "load_registry", lambda: REG)
+    r = pw.cycle(state_path=tmp_path / "watch_state.json")
+    assert any(e["stage"] == "queue" for e in r["errors"])
+    assert r["transitions"] == []

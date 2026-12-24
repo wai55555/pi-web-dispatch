@@ -157,10 +157,11 @@ when the segment also parses as a field line) and, if it matches a field
 line, updates that field; non-field literal continuation segments are
 scanned and then discarded rather than appended to the value. The
 literal-newline normalization fallback applies the same other-id rejection
-only to segments of report-marker lines and stops at an
-`unresolved`/`decisions` segment (free-text consumes the rest), so prose
-outside the block and other ids in free-text values do not invalidate an
-otherwise valid literal report. A
+only to the raw marker line that produced the selected normalized report
+block, including prose-/wrapper-prefixed marker lines, and stops at an
+`unresolved`/`decisions` segment (free-text consumes the rest). Prose
+outside the selected block, other blocks listed alongside it, and other ids
+in free-text values do not invalidate an otherwise valid literal report. A
 closing marker line with any other-id token blocks the block; otherwise its
 own id may validate the preceding block. Only physically consecutive pure
 closing markers (blank lines allowed; any nonblank line such as prose ends
@@ -221,7 +222,18 @@ scheduler loop can simply retry on its next cycle.
 
 `flush` rechecks the ledger immediately before sending and appends `sent`
 only if the dispatch is still `queued` after `apply`; a dispatch cancelled
-or abandoned concurrently is not resurrected in the ledger. It refreshes
+or abandoned concurrently is not resurrected in the ledger. Non-dry-run
+`send` (including `--steer`, goal, and queue paths) also rechecks ledger
+read errors immediately before queueing or applying, including after a
+`--save-first` wait, so a ledger torn while waiting refuses delivery;
+`--dry-run` reports ledger read errors with a non-zero exit instead of
+printing a misleading preflight. `status` exits non-zero on ledger read
+errors and reports queue files without ledger records (checked under a
+nonblocking send lock to avoid transient send windows); `collect` continues
+sent/unknown collection when queue listing fails and reports the queue error
+at the end, and orphan queue files are surfaced by collect/watch/status
+rather than silently idling. `flush` announces orphan queue removal and
+returns non-zero instead of deleting silently with a success exit. It refreshes
 ledger states after already-present records, holds a same-content queued
 entry while another same-hash/same-mode dispatch is `unknown` (first running
 blocker reconciliation so expired unknowns cannot block forever), cancels
@@ -241,9 +253,10 @@ values (`sent`, `unknown`, `steered`, `cancelled`), validates that the marker
 filename matches its dispatch id, and surfaces corrupt/mismatched markers as
 errors; un-applied duplicate quarantines carry `cancelled` intent. Orphan
 queue files with no ledger record are removed without applying, including
-already-present orphans, but only when the ledger was read without errors;
-if any ledger line was corrupt/torn, all flush processing (sending, queue
-deletion, recovery) is held and reported with a non-zero flush exit.
+already-present orphans, but only when the ledger was read without errors
+and the removal is announced with a non-zero flush exit; if any ledger line
+was corrupt/torn, all flush processing (sending, queue deletion, recovery)
+is held and reported with a non-zero flush exit.
 Recovery marker errors surface as non-zero collect/flush exits even when
 there are no collect targets (watch also surfaces recovery errors in its
 JSON errors), stale valid markers for settled/absent dispatch records are

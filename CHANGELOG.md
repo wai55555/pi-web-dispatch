@@ -155,8 +155,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exits non-zero on ledger errors; collect/watch surface held queue files when
   the ledger is missing/empty; collect/flush wrap queue glob/listing errors as
   unified non-zero errors; huge seed_cutoff integers are invalid state; and
-  literal other-id fallback scanning is limited to report-marker segments and
-  exempts unresolved/decisions and prose outside the block. Parser ownership rules: any other-dispatch id token on the marker
+  literal other-id fallback scanning is limited to the selected report's raw
+  marker line, handling prose/wrapper prefixes and multiple literal blocks,
+  and exempts unresolved/decisions and prose/other blocks outside the selected
+  block. Send rechecks ledger errors immediately before queueing/applying
+  (including after save-first waits), dry-run reports ledger errors instead of
+  a misleading preflight, status exits non-zero on ledger errors/orphans/queue
+  listing failures and sorts by numeric state_ts, collect continues report
+  collection when queue listing fails, and flush announces orphan removal with
+  a non-zero exit. Parser ownership rules: any other-dispatch id token on the marker
   line, in the bounded preceding region (up to 5 lines), on internal
   non-field lines, or on the closing marker blocks the block; field-line
   values remain ignored (documented asymmetry); literal prefixed dedicated

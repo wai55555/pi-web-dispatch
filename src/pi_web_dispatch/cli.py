@@ -137,6 +137,26 @@ def list_queue_files(pattern="*.json"):
     return sorted(qdir.glob(pattern))
 
 
+def scan_queue_files(states):
+    """Return (queue_files, orphan_files, error) under a nonblocking lock.
+
+    The send lock avoids treating a queue file that send is about to record
+    in the ledger as an orphan. If another send holds the lock, the check is
+    skipped rather than risking a false positive.
+    """
+    try:
+        with _send_lock(nonblocking=True):
+            qfiles = list_queue_files("*.json")
+            orphans = [qf for qf in qfiles
+                       if qf.name[:-5] not in states]
+        return qfiles, orphans, None
+    except BlockingIOError:
+        return [], [], None
+    except Exception as e:
+        return [], [], (f"could not list queue directory: "
+                        f"{type(e).__name__}: {e}")
+
+
 def packages_dir():
     return _p("packages")
 
@@ -1265,8 +1285,10 @@ def _marker_ctx_suffix(line):
                 or _CLOSING_SUFFIX_RE.fullmatch(stripped))
 
 
-def _parse_report_with_markers(lines, marker_indices, dispatch_id):
+def _parse_report_with_markers(lines, marker_indices, dispatch_id,
+                               return_line=False):
     id_re = _report_id_re(dispatch_id)
+    selected_line = None
     closing_flags = [_marker_is_closing(lines, marker_indices, pos)
                      for pos in range(len(marker_indices))]
     # Process markers once from left to right, keeping the last valid block.
@@ -1407,6 +1429,7 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
         if norm:
             report["status"] = norm
             result_report = report
+            selected_line = idx
             prior_valid = True
             continue
         def filled(key):
@@ -1417,17 +1440,22 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
             report["status_raw"] = raw
             report["status"] = "partial"
             result_report = report
+            selected_line = idx
             prior_valid = True
             continue
+    if return_line:
+        return result_report, selected_line
     return result_report
 
-def _parse_report_text(text, dispatch_id):
+def _parse_report_text(text, dispatch_id, return_line=False):
     lines = text.splitlines()
     marker_indices = [i for i, line in enumerate(lines)
                       if _is_report_marker_line(line)]
-    report = _parse_report_with_markers(lines, marker_indices, dispatch_id)
-    if report is not None or not marker_indices and REPORT_MARKER not in text:
-        return report
+    report, selected_line = _parse_report_with_markers(
+        lines, marker_indices, dispatch_id, return_line=True)
+    if report is not None or (not marker_indices
+                              and REPORT_MARKER not in text):
+        return (report, selected_line) if return_line else report
     # Legacy shape: a marker may follow leading prose on the same line
     # (e.g. "Goal complete: [pi-dispatch-report] id:..."). Do not treat a
     # marker mentioned inside a report field value as a block start.
@@ -1438,10 +1466,11 @@ def _parse_report_text(text, dispatch_id):
                  r"\s*(status|commits|tests|decisions|unresolved)\s*:",
                  line)]
     if not extra:
-        return report
-    return _parse_report_with_markers(
-        lines, sorted(marker_indices + extra), dispatch_id)
-
+        return (report, selected_line) if return_line else report
+    report, selected_line = _parse_report_with_markers(
+        lines, sorted(marker_indices + extra), dispatch_id,
+        return_line=True)
+    return (report, selected_line) if return_line else report
 
 def _line_first_field(line):
     s = line[:300].strip()
@@ -1489,25 +1518,32 @@ def _normalize_literal_line(line):
     return "".join(out)
 
 
+def _normalize_literal_report_with_map(text):
+    out_lines = []
+    line_map = []
+    for raw_idx, line in enumerate(text.splitlines()):
+        normalized = _normalize_literal_line(line)
+        for part in normalized.split("\n"):
+            out_lines.append(part)
+            line_map.append(raw_idx)
+    return "\n".join(out_lines), line_map
+
+
 def _normalize_literal_report(text):
-    return "\n".join(_normalize_literal_line(line)
-                      for line in text.splitlines())
+    return _normalize_literal_report_with_map(text)[0]
 
 
-def _literal_text_has_other_id(text, dispatch_id):
-    for line in text.splitlines():
-        if not line.lstrip().startswith(REPORT_MARKER):
-            continue
-        if "\\n" not in line:
-            continue
-        for seg in line.split("\\n"):
-            if _line_first_field(seg) in ("unresolved", "decisions"):
-                break
-            tokens = re.findall(
-                r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
-                seg, re.IGNORECASE)
-            if any(tok != dispatch_id for tok in tokens):
-                return True
+def _literal_line_has_other_id(line, dispatch_id):
+    if REPORT_MARKER not in line or "\\n" not in line:
+        return False
+    for seg in line.split("\\n"):
+        if _line_first_field(seg) in ("unresolved", "decisions"):
+            break
+        tokens = re.findall(
+            r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
+            seg, re.IGNORECASE)
+        if any(tok != dispatch_id for tok in tokens):
+            return True
     return False
 
 
@@ -1515,11 +1551,18 @@ def parse_report(text, dispatch_id):
     """Parse the structured report block; None if absent."""
     report = _parse_report_text(text, dispatch_id)
     if report is None and "\\n" in text:
-        normalized = _normalize_literal_report(text)
+        normalized, line_map = _normalize_literal_report_with_map(text)
         if normalized != text:
-            if _literal_text_has_other_id(text, dispatch_id):
-                return None
-            report = _parse_report_text(normalized, dispatch_id)
+            report, selected_line = _parse_report_text(
+                normalized, dispatch_id, return_line=True)
+            if report is not None and selected_line is not None:
+                raw_lines = text.splitlines()
+                if 0 <= selected_line < len(line_map):
+                    raw_idx = line_map[selected_line]
+                    if 0 <= raw_idx < len(raw_lines) and \
+                            _literal_line_has_other_id(
+                                raw_lines[raw_idx], dispatch_id):
+                        return None
     return report
 
 def parse_goal_report(text, dispatch_id):
@@ -2171,17 +2214,25 @@ def _cmd_send_locked(args):
 
     hash_body = body + "\n--goal--\n" + args.goal_path if args.goal else body
     content_hash = compute_content_hash(args.project, args.base, hash_body)
-    if not args.dry_run:
+    def ledger_gate():
         try:
-            _, ledger_errors = read_ledger_with_errors()
+            _, errors = read_ledger_with_errors()
         except LedgerReadError as e:
             print(f"SEND ERROR: ledger has read errors; refusing to send: {e}",
                   file=sys.stderr)
-            return 1
-        if ledger_errors:
-            print("SEND ERROR: ledger has read errors; refusing to send until "
-                  "the ledger is repaired", file=sys.stderr)
-            return 1
+            return False
+        if errors:
+            if args.dry_run:
+                print("DRY-RUN ERROR: ledger has read errors; preflight "
+                      "result would be unreliable", file=sys.stderr)
+            else:
+                print("SEND ERROR: ledger has read errors; refusing to send "
+                      "until the ledger is repaired", file=sys.stderr)
+            return False
+        return True
+
+    if not ledger_gate():
+        return 1
     states = derive_states(read_ledger())
     send_mode = "steer" if steer else ("goal" if args.goal else "normal")
     hash_marker = f"hash:{content_hash[:12]}"
@@ -2323,6 +2374,8 @@ def _cmd_send_locked(args):
             print(f"ERROR: {reason} (project {args.project}, "
                   f"session={proj['session']}); {suffix}", file=sys.stderr)
             return 3
+        if not ledger_gate():
+            return 1
         queue_package(dispatch_id, args.project, proj, args.type, args.base,
                       content_hash, package_text,
                       f"could not verify session messages: {e}", extra)
@@ -2374,6 +2427,8 @@ def _cmd_send_locked(args):
             print(f"ERROR: {reason} (project {args.project}, "
                   f"session={proj['session']}); {suffix}", file=sys.stderr)
             return 3
+        if not ledger_gate():
+            return 1
         result = deliver(dispatch_id, args.project, proj, args.type, args.base,
                          content_hash, package_text, extra,
                          streaming_behavior="steer", event="steered")
@@ -2395,6 +2450,8 @@ def _cmd_send_locked(args):
         outcome, reason = preflight(args.project, proj, states)
     except Exception as e:
         # Unreachable: do not send; leave it in the queue
+        if not ledger_gate():
+            return 1
         queue_package(dispatch_id, args.project, proj, args.type, args.base,
                       content_hash, package_text, f"pi-web unreachable: {e}", extra)
         print(f"QUEUED: dispatch {dispatch_id} queued (pi-web unreachable)")
@@ -2413,6 +2470,8 @@ def _cmd_send_locked(args):
         try:
             outcome, reason = preflight(args.project, proj, states)
         except Exception as e:
+            if not ledger_gate():
+                return 1
             queue_package(dispatch_id, args.project, proj, args.type, args.base,
                           content_hash, package_text,
                           f"pi-web unreachable: {e}", extra)
@@ -2424,11 +2483,15 @@ def _cmd_send_locked(args):
                   file=sys.stderr)
             return 3
     if outcome == "queue":
+        if not ledger_gate():
+            return 1
         queue_package(dispatch_id, args.project, proj, args.type, args.base,
                       content_hash, package_text, reason, extra)
         print(f"QUEUED: dispatch {dispatch_id} queued ({reason})")
         return 4
 
+    if not ledger_gate():
+        return 1
     result = deliver(dispatch_id, args.project, proj, args.type, args.base,
                      content_hash, package_text, extra)
     if result in ("record-failed", "record-failed-applied",
@@ -2464,22 +2527,26 @@ def cmd_collect(args):
     registry = load_registry()
     ledger_events, ledger_errors = read_ledger_with_errors()
     ledger_had_errors = bool(ledger_errors)
-    try:
-        queue_files = list_queue_files("*.json")
-    except Exception as e:
-        print(f"collect: ERROR: could not list queue directory: "
-              f"{type(e).__name__}: {e}", file=sys.stderr)
-        return 1
-    if queue_files and not ledger_events:
+    states = derive_states(ledger_events)
+    queue_files, orphan_files, queue_error = scan_queue_files(states)
+    queue_problem = False
+    if queue_error:
+        print(f"collect: ERROR: {queue_error}", file=sys.stderr)
+        queue_problem = True
+    elif queue_files and not ledger_events:
         print(f"collect: ERROR: {len(queue_files)} queue file(s) present but "
               "ledger file is missing or empty; cannot settle", file=sys.stderr)
-        return 1
-    states = derive_states(ledger_events)
+        queue_problem = True
+    elif orphan_files:
+        print("collect: ERROR: orphan queue file(s) without ledger record: "
+              + ", ".join(qf.name for qf in orphan_files), file=sys.stderr)
+        queue_problem = True
     targets = [s for s in states.values()
                if s.get("state") in ("sent", "unknown", "queued")]
     if not targets:
         print("collect: no uncollected dispatches")
-        return 1 if (recovery_errors or ledger_had_errors) else 0
+        return 1 if (recovery_errors or ledger_had_errors
+                     or queue_problem) else 0
     statuses_error = None
     try:
         statuses = fetch_statuses()
@@ -2522,7 +2589,7 @@ def cmd_collect(args):
     for did, proj_key, state, age, note in rows:
         print(f"{did:<18} {proj_key:<16} {state:<10} {age:<7} {note}")
     return 1 if (recovery_errors or had_ledger_error
-                 or ledger_had_errors) else 0
+                 or ledger_had_errors or queue_problem) else 0
 
 
 def cmd_status(args):
@@ -2530,18 +2597,37 @@ def cmd_status(args):
     states = derive_states(ledger_events)
     open_states = {k: v for k, v in states.items()
                    if v.get("state") not in TERMINAL_STATES}
+    queue_files, orphan_files, queue_error = scan_queue_files(states)
+    queue_problem = False
+    if queue_error:
+        print(f"status: ERROR: {queue_error}", file=sys.stderr)
+        queue_problem = True
+    elif orphan_files:
+        print("status: ERROR: orphan queue file(s) without ledger record: "
+              + ", ".join(qf.name for qf in orphan_files), file=sys.stderr)
+        queue_problem = True
     if not open_states:
         print("status: no unfinished dispatches")
-        return 1 if ledger_errors else 0
+        return 1 if (ledger_errors or queue_problem) else 0
     now = time.time()
     print(f"{'dispatch_id':<18} {'project':<16} {'state':<10} {'mode':<6} "
           f"{'age':<7} {'base':<10} updated")
-    for st in sorted(open_states.values(), key=lambda s: s.get("updated") or ""):
+
+    def status_sort_key(st):
+        ts = st.get("state_ts")
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+            try:
+                return float(ts)
+            except (OverflowError, ValueError):
+                return 0.0
+        return 0.0
+
+    for st in sorted(open_states.values(), key=status_sort_key):
         age = fmt_age(now - st["state_ts"]) if st.get("state_ts") else "-"
         print(f"{st['dispatch_id']:<18} {str(st.get('project')):<16} "
               f"{str(st.get('state')):<10} {str(st.get('mode') or '-'):<6} "
               f"{age:<7} {str(st.get('base')):<10} {st.get('updated')}")
-    return 1 if ledger_errors else 0
+    return 1 if (ledger_errors or queue_problem) else 0
 
 
 def _hash_token_search(text, hash12):
@@ -3110,14 +3196,14 @@ def _cmd_flush_locked_inner(args):
                       "cannot verify orphan)", file=sys.stderr)
                 flush_had_error = True
                 continue
-            print(f"flush: skipped {qf.name} (orphan queue entry has no "
-                  "ledger record)")
+            print(f"flush: removed orphan queue file {qf.name} "
+                  "(no ledger record)", file=sys.stderr)
+            flush_had_error = True
             try:
                 qf.unlink(missing_ok=True)
             except Exception as e:
                 print(f"flush: ERROR: could not remove orphan queue file "
                       f"{qf.name}: {type(e).__name__}: {e}", file=sys.stderr)
-                flush_had_error = True
             continue
         mode = (meta.get("extra") or {}).get("mode") or "normal"
         content_key = (meta["content_hash"], mode)
