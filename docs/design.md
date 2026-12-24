@@ -103,7 +103,11 @@ runs.
   stops the dispatch rather than being recreated — the fixed-session
   assumption breaking should be loud, not papered over.
 - `expected_model` is optional. When set, a session running a different
-  model stops the dispatch. The tool never switches models.
+  model stops the dispatch. The tool never switches models. If the session
+  is absent from statuses, a normal send cannot verify the model and
+  proceeds after the existence check, while `--steer` refuses because it
+  cannot verify the model. Session ids are validated before being used in
+  URLs or lock paths, and project cwd/max_active values are validated.
 
 ## Package format
 
@@ -134,6 +138,79 @@ Report contract: ...
 - Bodies containing secret-like patterns (common token/key shapes) are
   rejected before sending. Credentials do not belong in packages.
 
+Parser boundaries (precise ownership rules): an id token naming another
+dispatch anywhere on the marker line (before or after the marker) blocks the
+block regardless of any own id elsewhere. A preceding-id lookup scans only
+the up to 5 lines immediately before the marker line; any other-id token on
+those lines blocks, a dedicated own-id line validates the block, and an own
+id mention in prose does not validate it. Internal non-field lines (prose,
+continuation lines, dedicated header lines) are all scanned: any other-id
+token blocks the block, a dedicated own-id line validates it, and an own-id
+mention in prose does not validate it. Field-line values are intentionally not
+scanned for ownership token-by-token (so an other id inside a
+commits/status value is ignored, while the same mention on a non-field
+line blocks; asymmetric by design). Exception: a literal `\n` inside a
+non-free-text field value (`status`/`commits`/`tests`, not `unresolved` or
+`decisions`) is treated as a dedicated-line separator: each subsequent
+literal segment is token-scanned for other ids (blocking the block, even
+when the segment also parses as a field line) and, if it matches a field
+line, updates that field; non-field literal continuation segments are
+scanned and then discarded rather than appended to the value. The
+literal-newline normalization fallback applies the same other-id rejection
+to both the normalized and direct selected report block's raw segment range
+(from the selected marker segment to the next marker candidate or end),
+even when the initial non-normalized parse already succeeded. This covers
+prose-/wrapper-prefixed marker lines of up to 200 characters (including a
+prefixed second block on the same physical line) and multiple literal blocks without cross-block
+contamination. Preceding literal id lines are also scanned when the selected
+block has no prior marker candidate, matching the real-newline preceding
+region. `unresolved`/`decisions`
+free text is exempt only when it is the block tail; if a later field line
+follows, the remaining segments are still scanned for other ids. A literal
+next marker after free-text starts a separate block (the guard stops there)
+and the leading free-text value is trimmed before that marker, preserving
+intermediate literal continuation segments. The supported prefix is at most
+200 characters; a longer prefixed next block is rejected rather than
+promoting its fields into the current report. A mixed literal next marker
+followed by real field lines is rejected, while a marker mention inside
+free-text that is not a next-block boundary is preserved. Prose
+outside the selected block and other ids in a tail free-text value do not
+invalidate an otherwise valid literal report. A
+closing marker line with any other-id token blocks the block; otherwise its
+own id may validate the preceding block. Only physically consecutive pure
+closing markers (blank lines allowed; any nonblank line such as prose ends
+the chain) after a valid report are all checked, and any other-id token on
+those blocks the block. Own-id validation accepts
+allowed wrappers (`*`, `_`, `#`, `!`, parentheses, singular `Report`,
+status-first `status: <value> id:<id>`, and closing/status suffix forms
+`end id:<id>` / `done id:<id>`) and literal-newline equivalents; a
+marker line with no id token (including prose prefixes such as
+`Goal complete:`) still uses inline/dedicated ids in the block. A
+`goal_complete` fallback to `done` is used only when all id tokens in the
+summary are the target id. Line-start markers with id-like tokens are
+recognized as block boundaries even when the id token has an invalid suffix.
+Trailing punctuation after an id is tolerated only when it is not followed
+by any non-space continuation, including repeated punctuation such as `!!`
+before whitespace/end; `.0`/`/0`/`:0`, `#note`, `!x`, `..x`, and
+hyphen/alphanumeric continuations are rejected. Free-text
+`unresolved`/`decisions` values consume the rest of an inline line; placing
+them before `status` in inline or literal form is not supported because a
+literal `\nstatus:` inside a free-text value is intentionally not promoted
+to a field. Literal-newline normalization is line-scoped and skips
+free-text values, but a literal `\n` before a field name inside
+`commits`/`tests` is treated as a field separator and can affect later
+fields; literal dedicated lines with wrappers split the same way as real
+newlines. Status-word/closing-suffix marker lines with following fields are
+treated as opening markers only when no earlier valid report exists; when an
+earlier valid report exists, they act as closing markers (so a second report
+labeled `done` after the first is treated as closing). Marker boundaries are
+recognized for line-start markers and legacy prose-prefixed opening markers
+when no earlier valid report exists; prose-prefixed closing markers and
+closing labels longer than 16 characters are not recognized as boundaries
+and may be parsed as part of the surrounding block. When an earlier
+real-newline report exists, a later literal-newline update is not
+retroactively considered.
+
 ## Send flow
 
 1. Validate the package (type allowed for the project, non-empty body, no
@@ -157,6 +234,222 @@ Report contract: ...
 PI WEB unreachable at send time queues the package instead of failing, so a
 scheduler loop can simply retry on its next cycle.
 
+`flush` rechecks the ledger immediately before sending and appends `sent`
+only if the dispatch is still `queued` after `apply`; a dispatch cancelled
+or abandoned concurrently is not resurrected in the ledger. Non-dry-run
+`send` (including `--steer`, goal, and queue paths) also rechecks ledger
+read errors immediately before queueing or applying, including after a
+`--save-first` wait, and the queue append itself is checked under the ledger
+lock; a ledger torn while waiting or applying refuses delivery, queue
+package/meta files are removed on queue-append failure, and an applied
+dispatch that cannot be recorded returns `record-failed-applied` (non-zero)
+without appending to the broken ledger. If a ledger that had content before
+the apply/queue operation vanishes, empties, or is recreated as a different
+file by append time, the append is refused (including the flush
+`expected_states` path and collect reconciliation, where a vanished dispatch
+record is always an error rather than "already settled") rather than silently
+starting a new ledger or losing another dispatch's records. Send captures a ledger inode/content-prefix snapshot before the gate and then
+the gate-time history flag; if history existed but the snapshot is missing or
+unreadable, send refuses before apply. A replacement between snapshot and gate
+is detected by the append-time snapshot match. Concurrent appends on the same
+ledger are allowed while deletion/recreation/truncation is detected (the
+snapshot is taken atomically from one file descriptor). Flush also holds a queue entry whose ledger record disappeared at
+the immediate pre-send re-read. The send history baseline is captured at the
+initial ledger gate (not only at the deliver/queue entry), and an uncertain
+capture failure is treated as history. If the ledger is absent/empty at the
+gate, history that another process creates and removes entirely before the
+append is outside this guard (documented accepted window); a pre-send flush
+record that disappears is held and cleaned as an orphan on a later pass. `--dry-run` reports ledger read
+errors with a non-zero exit instead of printing a misleading preflight. `status` is read-only (it does not create data directories or lock files)
+and exits non-zero on ledger errors or queue files without ledger records;
+the orphan check re-reads ledger states under a read-only/nonblocking send
+lock. It reports lock contention/appearance, non-regular/FIFO lock paths,
+lock-open and other flock failures as dedicated deferred checks with queue
+counts, retries one concurrent torn read, and returns immediately when the
+queue is empty so a long-running send does not make status/watch fail. All
+writer locks (send/flush/watch/ledger/seq/session/device-id/registry) share
+the same nonblocking no-follow open + regular-file/inode verification helper,
+so FIFO, symlink, or replaced lock paths surface as one unified lock error
+(never a traceback or a false lock acquisition). A suspended send lock closes
+its old descriptor before reopening, nested suspension preserves the outer
+depth, a reacquire failure resets the depth/state, and nested commands during
+suspension acquire a real temporary lock. Writer/send locks verify the path inode again on exit, but a replacement
+after completed work is reported as a warning and the committed side effects
+are kept (read-only scan locks fail the scan instead); save-first aborts only
+when collect reports ledger errors, not for unrelated queue/marker warnings. On
+lock busy/open failure it re-lists the queue and returns cleanly if it has
+become empty; generic scan failures include the current queue count even when the re-list
+also fails, and are not misattributed as lock busy; if a re-list shows the
+queue became empty the scan returns clean (accepted empty-queue suppression). Queue listing errors
+are reported separately. `collect` continues
+sent/unknown collection when queue listing fails and reports the queue error
+at the end. Orphan queue files are surfaced by collect/watch/status rather
+than silently idling; watch still attempts flush when queue files exist even
+without a queued ledger state, so terminal leftovers can be cleaned, and
+`flush` announces orphan removal (including invalid-JSON/non-object,
+invalid-metadata, unknown/invalid-project, and valid orphan variants) and
+returns non-zero instead of deleting silently with a success exit; the
+removal message is printed only after unlink succeeds, and bad-meta/project
+messages are neutral rather than claiming there was no ledger record. It refreshes
+ledger states after already-present records, holds a same-content queued
+entry while another same-hash/same-mode dispatch is `unknown` (first running
+blocker reconciliation so expired unknowns cannot block forever), cancels
+duplicate queued entries only when the cancellation ledger append succeeds
+(otherwise keeps/errors), and treats orphan queue entries without a ledger
+record as removable when cancelled. Hash-level session checks cancel a
+queued send when the same hash is already present under another dispatch
+id, unless every matching session package id has a same-hash/same-mode
+ledger record that is abandoned/cancelled (legitimate resend); orphan or
+unknown package owners (missing/duplicate ids in the session package) still
+cancel. Applied dispatches whose ledger record failed are never
+cancelled: flush retries recording `sent`/`unknown` immediately, otherwise
+quarantines with an explicit `recover_event` marker, and collect/flush
+(collect recovery under the send lock) recover it once ledger IO works again
+so reports can be collected. Recovery only accepts explicit `recover_event`
+values (`sent`, `unknown`, `steered`, `cancelled`), validates that the marker
+filename matches its dispatch id, and surfaces corrupt/mismatched markers as
+errors; un-applied duplicate quarantines carry `cancelled` intent. Orphan
+queue files with no ledger record are removed without applying, including
+already-present orphans, but only when the ledger was read without errors
+and the removal is announced with a non-zero flush exit; if any ledger line
+was corrupt/torn, all flush processing (sending, queue deletion, recovery)
+is held and reported with a non-zero flush exit.
+Recovery marker errors surface as non-zero collect/flush exits even when
+there are no collect targets (watch also surfaces recovery errors in its
+JSON errors), stale valid markers for settled/absent dispatch records are
+cleaned without error, and recovery helper validation prevents deleting
+unrelated queue files. Missing-project/bad-meta/package-mismatch queue entries are
+held with an error (non-zero flush exit) when the ledger state is still
+queued, and removed as true orphans when no queued ledger record exists;
+unparseable invalid-JSON queue files are removed with an error. Quoted goal markers do not match an
+already-present package; when the same hash is present but its owner id is
+missing/ambiguous/duplicated, the queued send is cancelled (not sent) to
+avoid double execution. `flush` and
+`send` share the same reentrant send lock around preflight/delivery, so
+`max_active` is respected across them; `--wait` temporarily releases that
+lock while waiting (including nested `--save-first` waits), and a
+nonblocking flush catches only send-lock acquisition contention to return
+the locked sentinel (inner `BlockingIOError`s are not misclassified). After
+a save-first wait and lock reacquisition, the outer send re-reads the ledger
+and re-runs duplicate detection; flush also skips a queued dispatch when
+another same-hash/same-mode dispatch is already sent/replied/etc. Before
+sending, flush checks whether the session already contains a matching user
+message (exact `[pi-dispatch] ` header with unique, token-bounded id/hash/
+type/project/base fields for normal packages; exact `/goal Read <goal_path>
+and complete the work exactly as instructed there.` first line plus a
+report line starting with `[pi-dispatch-report]` and carrying the
+token-bounded id and a standalone `(hash:<12>)` line for goal packages) and records `sent` instead
+of resending; if
+session messages cannot be fetched or the payload is not a list, the
+dispatch is held rather than sent. `fetch_messages` requires a dict response
+with a list `messages` key. Send fails/queues instead of proceeding when
+session messages cannot be verified; a fetch failure preflights missing
+sessions/model mismatches as configuration errors first. Goal package validation also requires
+the first line `/goal Read <meta goal_path>` plus report id and hash. The already
+applied message cannot be recalled, and when a cancellation races with an
+in-flight apply the delivered message is not recorded as `sent` or collected
+as a report. Malformed queue files are isolated per entry (skipped with an
+error), package contents must carry a matching `hash:<12>` marker, package
+paths must be non-symlink `packages/<dispatch_id>.txt`, and a missing package
+file holds that entry without blocking later ones. If a package copy write
+fails after `apply`, it is only a warning and the ledger record continues;
+if the ledger append itself fails after `apply`, the queue file is
+quarantined (`*.failed`, with a marker created even when rename falls back
+to unlink or invalidation) and not resent, with a non-zero flush exit;
+collect/watch do not settle a quarantined `.failed` dispatch as queue-lost,
+and the failed-marker/queue checks are repeated to tolerate rename races.
+Malformed `operations/apply` responses and invalid `standing.appliedThrough`
+(anything other than a non-negative integer) are treated as `unknown`,
+recorded, and their queue files removed rather than retried. `send` holds the
+process-wide send lock from duplicate/idempotency checks through delivery
+(reentrant for `--save-first`, released during `--wait`/nested waits, skipped
+for `--dry-run`); non-`--wait` network requests hold the lock. Queue metadata
+is validated against its filename, ledger
+project/type/base/session/hash/mode/goal_path, 64-hex content hash, all
+package hash markers, strict goal-only extra metadata, and the package
+header's id/type/project/base/hash. Project/base/type fields reject
+whitespace and `hash:`, `--wait`/`--save-wait` must be non-negative, and
+registry/project shapes plus existing session ids are validated. Watch uses
+a short 60-second throttle for no-activity and statuses/entry-error deferred
+collections, catches lock-setup failures in `run_cycle` without raising,
+and reports a locked-skip with a `warning` field (exit code stays 0: the
+skip is a benign overlap with a running cycle). Hook processing enforces
+a per-cycle 300-second total budget: default subprocess hooks are capped to
+the remaining budget (spawn time and post-timeout kill/drain of up to about
+5 seconds can slightly exceed the nominal budget; any `killpg` OSError on
+timeout falls back to `proc.kill()`, non-timeout communicate failures also
+attempt to kill the process group, and if kill or drain fails the timeout/
+original error explicitly notes that the hook may still be running), failed/deferred
+transitions are rotated to the front of the next cycle and persisted in
+`hook_deferred` so later transitions are not starved, When transitions are about to run,
+watch first probes persistability by rewriting/fsyncing state before any
+hook runs (even if the content matches: this is the one exception to the
+unchanged-content write skip), deferring all transitions equally if that
+fails. A save failure after an individual hook succeeds does not stop the
+remaining hooks: they all run in the same cycle and persist is retried after
+each success, so the contract stays at-least-once without starving later
+transitions. State writes use best-effort fsync of the temp file and
+directory without failing the save. `notified` entries are retained even
+when a dispatch is temporarily absent from a snapshot; this means the state
+grows linearly with dispatch history and is rewritten/fsynced per successful
+hook, an accepted at-least-once tradeoff (pruning can replay notifications
+after temporary ledger loss). Initial seeding is deferred with
+`seed_pending` when the ledger file is temporarily absent, empty, or
+whitespace-only, and completed once the ledger snapshot has content: only
+terminal entries with `state_ts + 1 <= seed_cutoff` (definitively older
+than the cutoff, since ledger timestamps are second-granularity) are
+seeded, so terminals in the ambiguous same-second or later region are
+replayed rather than lost (`--dry-run` applies the same rule without
+writing state). Validation rejects `seed_pending` states with missing or
+non-finite `seed_cutoff` (including integers too large for `math.isfinite`)
+instead of guessing; when an initial ledger
+read error/fatal error occurs with no state file, watch still saves
+`seed_pending` plus a cutoff so recovery does not replay or lose history.
+When the ledger has partial read errors (including errors appearing in the
+mid-cycle current/after re-reads), watch/collect refuse new state
+transitions, suppress notifications and state persistence, and surface
+non-zero errors; non-dry-run `send` (including `--steer`) refuses to apply
+before preflight when the ledger has read errors, `collect` returns non-zero
+for ledger errors even with no targets, `status` returns non-zero on ledger
+errors, `--dry-run` suppresses its preview and records `preview_deferred`,
+and throttle state is simply not persisted while ledger errors persist
+(accepted tradeoff). When the ledger file is missing/empty or unreadable while queue files
+exist, `collect`, `status`, and `watch` surface an explicit held-queue error
+instead of silently idling or showing only a ledger error; queue directory listing/glob errors in collect/flush are
+caught and reported as unified non-zero errors rather than tracebacks. `append_ledger_if_current` raises so no
+transition is appended; all-invalid ledgers and IO/decoding failures surface
+a unified ledger error instead of a traceback. Quarantine recovery is
+deferred with an error while the ledger file is missing, empty, or has read
+errors; stale markers are cleaned only when the ledger exists, has no read errors,
+and still has a record for the dispatch; a marker whose ledger record vanished
+is left for inspection with an error instead of being silently unlinked.
+Stale markers are checked before `recover_event` validation so an
+invalid-event stale marker does not wedge recovery. Recovery and duplicate
+cancellation appends require an operation-start snapshot and defer/keep the
+queue when it cannot be captured; reconciliation still fails closed on a
+missing dispatch record but does not additionally verify the full history
+identity (accepted scope). A marker with no ledger record
+intentionally keeps flush fail-closed until manually inspected/removed, which
+can hold unrelated queued entries in the meantime. While
+the ledger is missing/empty/whitespace-only, flush holds all queue entries
+with a non-zero exit and performs no deletions or sends; once recovery
+reports any error, remaining queue processing is held (no orphan cleanup or
+delivery), and a queue entry whose `.failed` quarantine marker coexists is
+always held until recovery removes it. Watch recovery runs without the
+flush lock path: it takes the send lock non-blockingly only when `.failed`
+markers exist (marker discovery errors are reported as quarantine errors and
+the cycle continues) and reports contention as an error. Flush re-reads the
+ledger after recovery before deriving states so `max_active` reflects
+recovered dispatches, and queue files whose invalid JSON/non-object/bad meta
+is tied to a `queued` ledger dispatch (by filename id or meta id) are held
+with a non-zero exit instead of unlinked. Watch state is rewritten only
+when its content changed (except the pre-hook probe above), and
+`hook_deferred` is pruned to still-unnotified terminals before saving while
+an invalid on-terminal hook preserves the existing deferred order for the
+next valid cycle. Quarantined `.failed` markers are
+recorded even when rename falls back; if marker creation fails, the queue file is invalidated instead
+of unlinked so it cannot be settled as queue-lost.
+
 ## State machine and ledger
 
 The ledger is append-only JSONL; state is derived from events (the last
@@ -172,7 +465,8 @@ branches: blocked (needs a decision), unknown (outcome unconfirmed),
 - `replied`: `collect` found the structured report for the dispatch id.
 - `verified` / `closed` are for the orchestrator's own bookkeeping after it
   has checked the actual artifacts (pushed head, test results). Pi's
-  self-report alone never advances a dispatch that far.
+  self-report alone never advances a dispatch that far. Watch treats
+  `verified` as a terminal state for notification.
 - `blocked` dispatches are never resent automatically; they go back to a
   human or to the orchestrator's judgement.
 
@@ -190,7 +484,13 @@ but only on conclusive evidence:
   has `stopReason: aborted`, and there is no structured report. Settles
   immediately. A session absent from the statuses list is not loaded in
   PI WEB and cannot be running; failing to fetch statuses at all settles
-  nothing.
+  nothing. Malformed status entries (including missing `isStreaming`/`activity`/
+  `activity.phase` or invalid guard fields) or a missing `statuses` key make
+  the whole statuses fetch a failure (abandonment deferred, reports still
+  collected) rather than treating sessions as absent. Timestamps far in the future are
+  ignored; if only future/invalid timestamps remain, classify warns instead
+  of abandoning (and may remain in warn until a valid timestamp appears),
+  and a tail-after user message with an unusable timestamp also warns.
 - **no-report**: the turn ended without the structured block (including
   work abandoned after an abort followed by later turns), or the dispatch
   message disappeared from the session. Requires an idle session with
@@ -330,5 +630,13 @@ back to `done` when no valid structured block is present.
   Anyone who can run this tool against a PI WEB instance can make its Pi
   sessions work, and `--save-first` writes a file on the target machine
   through the agent. See "Trust boundary" in the README.
+- Threat model: the data directory is trusted against other local users.
+  Registry/queue/package writes use unique atomic temp files where
+  applicable; symlinks are rejected on package paths. Session ids, dispatch
+  ids, project/type/base header fields, and allowed_types shapes are
+  validated.
+  Best-effort checks reject symlinks and use unique atomic temp files, but
+  hardlinks, local TOCTOU races, and a compromised writable data directory
+  are out of scope.
 - Data files (registry, ledger, packages) stay on the orchestrator side;
   nothing is installed on the target machine by this tool itself.

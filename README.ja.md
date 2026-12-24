@@ -170,11 +170,87 @@ pi-web-dispatch send --project demo-app --type question \
 pi-web-dispatch collect    # 返信を回収して台帳を進める
 pi-web-dispatch status     # 未完了の dispatch 一覧
 pi-web-dispatch flush      # idle になった宛先のキューを送る
+pi-web-dispatch watch      # 監視サイクル1回: flush + collect + 終端通知
 ```
 
 オーケストレーターやスケジューラの典型ループは `collect` → `flush` →
 次の `send` の判断です。常駐プロセスはなく、すべてのコマンドは一回限りの
 プロセスで、実行間の記憶は台帳だけです。
+
+人手なしで運用するには、`watch` を定期実行します（例: cron や systemd
+timer から毎分）。各サイクルはキュー済みの dispatch を flush し（キュー・
+ファイルが失われた queued は abandoned 化、`extra` 非オブジェクト・
+不正な id・symlink の package・`packages/<dispatch_id>.txt` 外の package
+パス等の壊れたキュー項目は ledger 上 queued ならエラー付きで hold、記録が
+無ければ orphan として明示的に除去して非ゼロ終了し、package 欠落は後続を止めず hold）、
+idle なセッションから返信を collect し、
+終端遷移を JSON として出力します。`watch --on-terminal CMD`
+は遷移ごとに CMD を実行し、遷移 JSON を stdin に渡すので、スケジューラや
+エージェントフックは実際に何かが終わったときだけ起きれば済みます。
+flush は手動 `flush` とロックで排他されます。send と flush は冪等性確認・
+preflight・送出まで共通の send ロックで直列化されます（`--save-first` は
+再入可能、`--wait` 中は待機前にロックを解放（入れ子の save-first wait も
+同様）、`--dry-run` はロック不要）。lastActivityAt が無いセッションは
+60秒の短い回収スロットルを使います。終端通知は at-least-once で、
+フックの非ゼロ終了や例外は記録されて次サイクルに再試行され、成功した
+通知ごとに状態を保存し、フックの出力は JSON に混ざらないよう捕捉されます。
+状態ファイルが無い初回は既存終端を通知済みとして seed し、破損・型違いは
+履歴の再生も通知の喪失もせずエラーとして報告してファイルを触りません。
+破損からの回復は、有効な JSON に直して `notified` に通知済みの dispatch
+id を列挙する（`last_collect` はオブジェクト）か、バックアップを復元します。
+未通知の終端が残っている間にファイルを削除すると既存終端がすべて通知済み
+として seed され、`notified` を `[]` に戻すと全履歴が再生されるため、どちらも
+避けてください。`last_collect` の値が activity 文字列の旧形式は `notified`
+を保持したまま移行され、不正な個別エントリは通知を抑制せずに破棄されます。
+フックはプロセスの全環境（設定されていれば `PI_WEB_ACCESS_TOKEN` を含む）を
+継承し、stdout/stderr をサイズ上限なしでメモリに捕捉し、UTF-8（出力は置換
+デコード）で実行します。1フック120秒のタイムアウトは1サイクル300秒の
+残予算で上限化し、タイムアウト時はフックのプロセスグループを終了します
+（起動時間と kill 後の drain 最大約5秒で公称予算をわずかに超えうる）。
+killpg が OSError でも proc.kill にフォールバックして drain を続行します。
+失敗・延期した遷移は次サイクル向けにローテーションされ、フック成功後の
+状態保存に失敗してもそのサイクルの残フックは実行されます（at-least-once で再試行）。`setsid` で切り離した子孫は残りうるほか、stdout/stderr を
+開いたままにする子孫がいる場合はフックが正常終了していてもタイムアウト
+扱いとなり、毎サイクル失敗として再実行されます。タイムアウトエラーには
+捕捉できた stderr が含まれます。`--dry-run` は副作用・状態保存・
+フック実行なしで、キュー件数と現在すでに終端かつ未通知の遷移プレビューを
+出力します（collect/abandoned の遷移はシミュレートしません。状態ファイルが
+不正な場合は全終端をプレビューして `notified` の再構築を支援します。台帳読み取り
+エラー時はプレビューを抑止し `preview_deferred` を記録します）。
+`--on-terminal` に空文字は CLI 検証でサイクル実行前に拒否されます。
+状態ファイルは内容が変わったときだけ書き換えられます（ただしフック実行前に
+保存可否を確認するプローブは内容が同じでも強制的に書き換え・fsync します）。
+`notified` は剪定されません（dispatch 履歴に応じて線形に成長し、通知成功ごとに
+fsync されます。台帳の一時欠落後の再通知を防ぐための at-least-once トレードオフ
+です）。台帳ファイルが不在・空・空白のみの間は初回シーディングを延期し、内容が
+現れた時点で `state_ts + 1 <= seed_cutoff` を満たす確実に古い終端だけを通知済み
+扱いにするため、同一秒やそれ以降の新しい終端は再通知側に倒されます。`seed_pending`
+で `seed_cutoff` が欠落・非有限の状態は不正としてエラー表示し、状態ファイルは
+変更しません。台帳が不在・空の間、flush はキューを削除・送信せず非ゼロで保持し、
+`.failed` マーカーが共存するキューは回復成功まで保持します。台帳読み取りエラー中は
+watch の遷移・状態保存を抑止し、`collect`/`flush` は終了コード 1 と統一エラー
+メッセージを返します。`status` は読み取り専用でデータディレクトリやロックファイルを作らず、
+orphan キューは status/collect/watch で報告されます。送信ロック競合・
+スキャン中のロック出現・通常ファイルでない/FIFO のロック・lock open/flock
+失敗はキュー件数付きの専用確認延期として表面化し、キューが空なら即時正常
+終了します。書き手側の全ロック（watch.lock を含む）も同じ no-follow 通常ファイル/inode
+検証ヘルパーを使い、FIFO・symlink・置換ロックは traceback ではなく統一
+LOCK ERROR になります。ロック失敗時はキューを再一覧し、空になっていれば正常終了します。
+台帳の同時追記で破損行を読んだ場合は一度だけ再読します。send は台帳ゲート前に inode/内容 prefix の snapshot を取得し、履歴ありで
+snapshot が取得できない場合は適用前に拒否します。snapshot 後〜追記までの
+削除・再作成も追記時照合で拒否します。適用/queue 中に履歴が消失・再作成された場合は
+expected_states 経路も含めて記録を拒否します。`send` は queue/適用の直前に
+台帳エラーを再確認し（`--save-first` 待機後を含む）、queue の台帳追記も
+台帳ロック下で検査するため、apply 中・追記中の破損台帳に成功扱いの記録を
+追加しません。statuses を取得できない間（不正エントリや `statuses` キー欠落を含む）も、
+abandoned 判定は行わずに報告回収は継続（猶予期間内はスロットル）し、失敗は
+記録されます。別の flush が
+flush ロックを保持中なら、watch は終端通知を止めずにそのサイクルの flush を
+スキップし、`flushed: false` と `flush` エラーを結果に記録します。別の watch が
+watch ロックを保持中なら、`skipped: locked` と warning を出力します（実行中サイクルとの
+正常な競合のため終了コードは 0 です）。statuses 取得失敗・壊れた queue/registry・
+フック失敗などのサイクルエラーは JSON の `errors`（またはトップレベル
+`error`）に残り、`watch` は終了コード 1 を返します。
 
 ### `/goal` モード
 
@@ -202,7 +278,8 @@ summary から回収します（`goal_complete` 後は最終テキストが出�
 
 | コード | 意味 |
 |---|---|
-| 0 | 正常（受理・重複検出・dry-run・collect/status/flush/doctor 正常） |
+| 0 | 正常（受理・重複検出・dry-run・collect/status/flush/watch/doctor 正常） |
+| 1 | エラー記録（`watch`/`status` のエラーは JSON/stderr 出力で台帳読み取りエラー、orphan キュー、キュー一覧エラー含む。`send` は読み取りエラー時に非 dry-run の適用を拒否し dry-run でも明示エラー。`collect`/`flush` は台帳読み取りエラー、キュー一覧・隔離回復・マーカーエラー、台帳不在時のキュー保持、orphan 除去の明示、エラー付きで保持またはスキップした不正キュー項目、queued 状態が台帳に残る bad-meta 保持を含む） |
 | 2 | `--wait` タイムアウト。dispatch 自体は受理済みで `sent` のまま |
 | 3 | 設定エラー（未知のプロジェクト、セッション未登録・不存在、モデル不一致、未完了 `/goal`、doctor 到達不可） |
 | 4 | キュー投入（宛先 busy、`max_active` 到達、PI WEB 到達不可） |

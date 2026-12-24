@@ -191,11 +191,100 @@ pi-web-dispatch send --project demo-app --type question \
 pi-web-dispatch collect    # collect replies, advance the ledger
 pi-web-dispatch status     # unfinished dispatches
 pi-web-dispatch flush      # send queued packages whose destination is idle
+pi-web-dispatch watch      # one monitor cycle: flush + collect + terminals
 ```
 
 A typical loop for an orchestrator or scheduler: `collect`, then `flush`,
 then decide what to `send` next. There is no daemon; every command is a
 one-shot process, and the ledger is the only memory between runs.
+
+For hands-off operation, run `watch` periodically (e.g. every minute from
+cron or a systemd timer): each cycle flushes queued dispatches (settling
+queued entries whose queue file is gone; malformed queue entries including
+non-object `extra`, unsafe ids, symlinked package files, or package paths
+outside `packages/<dispatch_id>.txt` are held with an error when their
+ledger state is still queued and cleaned up as announced orphans (with a
+non-zero exit) when no ledger record exists; missing package files are held
+without blocking later entries), collects replies from idle sessions, and
+prints terminal
+transitions as JSON. If another flush holds
+the flush lock, watch skips that cycle's flush instead of blocking terminal
+notifications and reports `flushed: false` with a `flush` error. If another
+watch cycle holds the watch lock, run output reports `skipped: locked` with
+a warning field and exits 0 (a benign overlap with a running cycle).
+`watch --on-terminal
+CMD` runs CMD for each transition with the transition JSON on stdin, so a
+scheduler or agent hook only needs to wake up when something actually
+finished. Sends and flushes are serialized by a shared send lock across idempotency
+checks, preflight, and delivery. `--wait` releases the send lock while
+waiting (including nested `--save-first` waits), and `--dry-run` skips the
+lock. Sessions without `lastActivityAt` use a shorter 60-second collection
+throttle. Flush is serialized with manual `flush` by a lock. Terminal
+notifications are at-least-once: a non-zero hook exit or exception is
+recorded and retried next cycle, state is saved after each successful
+notification, and hook output is captured rather than mixed into the JSON.
+A missing state file seeds existing terminals (unless the ledger file is
+absent, empty, or whitespace-only, in which case seeding is deferred until it
+has content so new terminals are not lost; only terminals with
+`state_ts + 1 <= seed_cutoff` are seeded, and same-second/newer terminals are
+replayed); a corrupt or malformed state file (including `seed_pending` with a
+missing/non-finite cutoff) is reported and left untouched instead of replaying
+or dropping notifications. While the ledger is missing/empty, flush holds
+queue entries with a non-zero exit without deleting or sending them, and
+queues with a coexisting `.failed` marker stay held until recovery succeeds.
+The state file is only rewritten when its content changes (except the
+pre-hook persistability probe, which always rewrites/fsyncs before running
+hooks), and `notified` is retained unpruned: state grows linearly with
+dispatch history and is fsynced per successful hook, an accepted
+at-least-once tradeoff. Ledger read errors suppress watch transitions and
+persistence, and `collect`/`flush` return non-zero with unified ledger error
+messages (including IO/decode failures). To recover a corrupt file, repair it to valid JSON with
+`notified` listing already-notified dispatch ids (and `last_collect` as an
+object), or restore a backup; do not delete it while unnotified terminals
+exist, because a missing file seeds all current terminals as notified, and
+do not reset `notified` to `[]` because that replays all terminal history.
+Legacy state files whose `last_collect` values are activity strings are
+migrated without changing `notified`; invalid individual `last_collect`
+entries are discarded without suppressing notifications. Hooks inherit the
+full process environment (including `PI_WEB_ACCESS_TOKEN` if set), capture
+stdout/stderr in memory without a size limit, use UTF-8 (replacement
+decoding for output) and a 120-second per-hook timeout capped to the
+remaining 300-second per-cycle hook budget, killing the hook's process
+group; a killpg OSError falls back to proc.kill and drain still runs. Spawn time and post-timeout kill/drain (up to about 5 seconds) can
+slightly exceed the nominal budget; failed/deferred transitions are rotated
+for the next cycle, and if a state save fails after an individual hook
+succeeds the remaining hooks still run for that cycle (at-least-once retry). Descendants that detach via `setsid` may survive, and descendants
+that keep stdout/stderr open can delay completion until timeout even after
+the hook exits successfully; such a hook is treated as failed and retried
+every cycle. Stderr is included in timeout errors when it can be captured. `--dry-run` reports the queued count
+and a preview of currently terminal, unnotified transitions without side
+effects, state writes, or running hooks; it does not simulate collect or
+abandonment transitions (with an invalid state file it previews all current
+terminals to help rebuild `notified`, while ledger read errors suppress the
+preview and report `preview_deferred`). An empty `--on-terminal` is rejected
+at CLI validation before the cycle runs.
+`status` is read-only and does not create data directories or lock files;
+orphan queue files are reported there, by collect, and by watch, with lock
+contention/appearance/open failure surfaced as a deferred check (including
+queue counts) and an empty queue returning immediately. Orphan scanning
+retries once for a concurrent torn append, treats non-regular lock paths and
+lock-open/flock failures as dedicated deferred checks (writer locks also
+verify the no-follow regular-file/inode identity, including watch.lock), and re-lists the queue
+on lock failure so an emptied queue returns cleanly. `send` rechecks ledger
+errors just before queueing/applying (including after `--save-first` waits),
+captures an atomic ledger inode/content-prefix snapshot before the gate and
+the gate-time history flag (history created and removed entirely while the
+baseline was empty is outside this guard); if history existed but the
+snapshot is missing/unreadable send refuses before apply, and deletion/
+recreation/truncation between snapshot/gate/append is detected, and checks the queue
+ledger append under the ledger lock, so a ledger corrupted during apply or
+append cannot be extended with a successful-looking record; if a previously
+populated ledger vanishes during the operation, the record is refused
+(including flush's expected-state path) instead of creating a fresh ledger. When statuses cannot be fetched (including malformed entries or a missing
+`statuses` key), reports are still collected without abandonment checks
+(throttled within the grace period) and the failure is recorded. Cycle errors (statuses fetch
+failure, bad queue/registry entries, failed hooks) appear in the JSON
+`errors` array (or a top-level `error`) and make `watch` exit 1.
 
 ### `/goal` mode
 
@@ -225,7 +314,8 @@ and a goal ending in `goal_blocked` is collected as `blocked`.
 
 | Code | Meaning |
 |---|---|
-| 0 | ok (accepted, duplicate detected, dry-run, collect/status/flush/doctor ok) |
+| 0 | ok (accepted, duplicate detected, dry-run, collect/status/flush/watch/doctor ok) |
+| 1 | errors recorded (`watch`/`status` cycle errors in JSON/stderr, including ledger read errors, orphan queue files, and queue-listing errors; `send` refuses non-dry-run applies when the ledger has read errors and reports dry-run ledger errors; `collect`/`flush` ledger read errors, queue-listing/quarantine errors, held queue files while the ledger is missing/empty, announced orphan removal, and invalid/malformed queue entries held or skipped with an error, including held bad-meta entries whose dispatch is still queued) |
 | 2 | `--wait` timed out; the dispatch was accepted and stays `sent` |
 | 3 | configuration error (unknown project, unregistered/missing session, model mismatch, active `/goal`, doctor unreachable) |
 | 4 | queued (destination busy, `max_active` reached, or PI WEB unreachable) |
