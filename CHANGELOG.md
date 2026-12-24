@@ -39,13 +39,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   queue files removed after listing, and records `sent` only if the
   dispatch is still `queued` after apply, so a dispatch terminalized or
   cancelled concurrently is not resurrected.
-- Report parsing keeps ids scoped to their own block or attached closing
-  marker (ignoring field values and bounded id matches), recognizes
-  closing-marker suffixes without hiding opening markers, supports
-  multiple inline fields while preserving free-text values, and applies
+- Report parsing keeps ids scoped to block marker/header lines and
+  attached closing markers (including bounded id matches), recognizes
+  closing-marker suffixes based on following fields, supports multiple
+  inline fields while free-text values consume the remainder, and applies
   literal-newline normalization line-by-line only inside literal report
-  fields. New-user turns after the tail assistant are bounded by the same
-  abandonment grace.
+  fields. Free-text-first inline/literal ordering and literal escapes
+  inside `commits`/`tests` remain documented limitations. New-user turns
+  after the tail assistant are bounded by the same abandonment grace (or
+  warn when their timestamp is unreadable), and malformed numeric
+  timestamps no longer crash classification.
+- `flush` isolates malformed queue entries and missing package files per
+  entry so later queued dispatches continue, while malformed session
+  status activity is reported as malformed instead of crashing. The
+  cancel-during-apply limitation (message delivered but ledger remains
+  cancelled and report is not collected) is documented.
 
 ## [0.3.0] - 2026-12-22
 

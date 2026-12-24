@@ -1913,3 +1913,156 @@ def test_flush_skips_queue_file_removed_after_glob(env, monkeypatch):
     monkeypatch.setattr(pd, "queue_dir", lambda: FlakyQueueDir())
     assert pd.main(["flush"]) == 0
     assert env["fake"].apply_count == 1
+
+
+# ---------------------------------------------------------------- review fixes 7
+def test_parse_report_prose_prefixed_literal_newlines():
+    did = "0123456789abcdef"
+    text = (f"Goal complete: [pi-dispatch-report] id:{did}\\n"
+            "status: done\\ncommits: abc")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done" and rep["commits"] == "abc"
+    quoted = (f"> [pi-dispatch-report] id:{did}\\n"
+              "status: done\\ncommits: abc")
+    rep2 = pd.parse_report(quoted, did)
+    assert rep2["status"] == "done" and rep2["commits"] == "abc"
+
+
+def test_parse_report_closing_status_word_and_opening_label():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did}\nstatus: done\ncommits: abc\n"
+            f"[pi-dispatch-report] id:{did} done\nSome prose\n"
+            "status: blocked\n")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done" and rep["commits"] == "abc"
+    direct = (f"[pi-dispatch-report] id:{did}\nstatus: done\ncommits: abc\n"
+              f"[pi-dispatch-report] id:{did} done\nstatus: blocked\n")
+    rep_direct = pd.parse_report(direct, did)
+    assert rep_direct["status"] == "done"
+    opening = (f"[pi-dispatch-report] id:{did} end\n"
+               "status: done\ncommits: abc\n")
+    rep2 = pd.parse_report(opening, did)
+    assert rep2["status"] == "done" and rep2["commits"] == "abc"
+
+
+def test_parse_report_id_less_block_rejects_field_prose_and_bullets():
+    did = "0123456789abcdef"
+    inline_field = (f"[pi-dispatch-report] unresolved: see id:{did}\n"
+                    "status: done\n")
+    assert pd.parse_report(inline_field, did) is None
+    for extra in [f"see id:{did}", f"- id:{did}", f"> id:{did}",
+                  f"STATUS: {did}"]:
+        text = f"[pi-dispatch-report]\nstatus: done\n{extra}\n"
+        assert pd.parse_report(text, did) is None, extra
+
+
+def test_parse_report_id_suffix_and_double_id_inline():
+    did = "0123456789abcdef"
+    for suffix in [".0", "/0", ":0"]:
+        text = (f"[pi-dispatch-report] id:{did}{suffix}\n"
+                "status: done\ncommits: abc\n")
+        assert pd.parse_report(text, did) is None, suffix
+    double = (f"[pi-dispatch-report] id:{did} id:{did} status: done\n"
+              "commits: abc\n")
+    rep = pd.parse_report(double, did)
+    assert rep["status"] == "done" and rep["commits"] == "abc"
+
+
+@pytest.mark.parametrize("bad", [10 ** 400, float("inf"), float("nan")])
+def test_parse_ts_rejects_overflow_and_nonfinite(bad):
+    assert pd.parse_ts(bad) is None
+
+
+def test_classify_survives_huge_and_infinite_timestamps():
+    did = "d" * 16
+    msgs = [_msg("user", f"[pi-dispatch] id:{did} type:review-fix",
+                 ts=NOW - 7200),
+            _msg("assistant", "working", ts=NOW - 3600, stopReason="stop")]
+    msgs[1]["timestamp"] = 10 ** 400
+    status = _idle_status(NOW - 600)
+    status["lastActivityAt"] = 10 ** 400
+    d = pd.classify_dispatch(_state(), msgs, status, NOW)
+    assert d["action"] in ("warn", "keep", "abandoned")
+
+
+def test_collect_does_not_refetch_statuses_on_failure(env, monkeypatch):
+    did1 = _seed_sent(env, did="a" * 16)
+    did2 = _seed_sent(env, did="b" * 16)
+    env["fake"].messages["sess-1"] = _dispatch_msgs(did=did1)
+    calls = []
+
+    def fail():
+        calls.append(1)
+        raise RuntimeError("statuses down")
+
+    monkeypatch.setattr(pd, "fetch_statuses", fail)
+    assert pd.main(["collect"]) == 0
+    assert len(calls) == 1
+    states = pd.derive_states(pd.read_ledger())
+    assert states[did1]["state"] == "sent"
+    assert states[did2]["state"] == "sent"
+
+
+def test_collect_and_flush_survive_malformed_activity(env, capsys):
+    did = _seed_sent(env)
+    env["fake"].messages["sess-1"] = _dispatch_msgs(did=did)
+    env["fake"].statuses["sess-1"] = {
+        "sessionId": "sess-1", "isStreaming": False, "activity": "oops"}
+    assert pd.main(["collect"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "sent"
+    capsys.readouterr()
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"], )) == 4
+    env["fake"].set_idle("sess-1")
+    env["fake"].statuses["sess-1"] = {
+        "sessionId": "sess-1", "isStreaming": False, "activity": "oops"}
+    assert pd.main(["flush"]) == 0
+    out = capsys.readouterr().out
+    assert "malformed" in out
+    assert env["fake"].apply_count == 0
+
+
+def test_classify_missing_timestamp_after_tail_warns():
+    did = "d" * 16
+    msgs = [_msg("user", f"[pi-dispatch] id:{did} type:review-fix", ts=NOW - 7200),
+            _msg("assistant", "working", ts=NOW - 7000, stopReason="stop",
+                 entryId="e-tail"),
+            _msg("user", "new instruction")]
+    d = pd.classify_dispatch(_state(state_ts=NOW - 1e7), msgs,
+                             _idle_status(NOW - 1e7), NOW)
+    assert d["action"] == "warn"
+    assert d["reason_code"] is None
+
+
+@pytest.mark.parametrize("poison", ["corrupt", "missing_project", "missing_package"])
+def test_flush_isolates_poison_queue_entry(env, poison):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    env["fake"].set_idle("sess-1")
+    qdir = env["tmp"] / "queue"
+    pfile = qdir / "0000000000000000.json"
+    if poison == "corrupt":
+        pfile.write_text("{not json", encoding="utf-8")
+    elif poison == "missing_project":
+        pfile.write_text(json.dumps({
+            "dispatch_id": "0" * 16, "type": "review-fix", "base": "b",
+            "content_hash": "h" * 64,
+            "package_file": str(env["tmp"] / "packages" / "x.txt"),
+            "extra": {}}), encoding="utf-8")
+    else:
+        pd.append_ledger("0" * 16, "demo-app", "sess-1", "queued",
+                         {"content_hash": "h" * 64, "base": "b",
+                          "type": "review-fix"})
+        pfile.write_text(json.dumps({
+            "dispatch_id": "0" * 16, "project": "demo-app",
+            "session": "sess-1", "type": "review-fix", "base": "b",
+            "content_hash": "h" * 64,
+            "package_file": str(env["tmp"] / "missing-package.txt"),
+            "extra": {}}), encoding="utf-8")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 1
+    states = pd.derive_states(pd.read_ledger())
+    assert any(s["state"] == "sent" and s["dispatch_id"] != "0" * 16
+               for s in states.values())

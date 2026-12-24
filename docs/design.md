@@ -134,6 +134,21 @@ Report contract: ...
 - Bodies containing secret-like patterns (common token/key shapes) are
   rejected before sending. Credentials do not belong in packages.
 
+Parser boundaries: an id is accepted only from the block's marker line,
+dedicated `id:` header line, or attached closing marker (not from field
+values, prose, lists, quotes, or differently-cased field lines). Free-text
+`unresolved`/`decisions` values consume the rest of an inline line; placing
+them before `status` in inline or literal form is not supported because a
+literal `\nstatus:` inside a free-text value is intentionally not promoted
+to a field. Literal-newline normalization is line-scoped and skips
+free-text values, so quoted literal escapes inside `commits`/`tests` are not
+interpreted as fields. Closing-marker suffixes close the preceding block
+when the next non-blank line is not a report field; a suffix used as an
+opening label works when fields follow immediately, but a closing suffix
+followed directly by a prose line that looks like `status:` is ambiguous
+and treated as an opening block. When an earlier real-newline report exists,
+a later literal-newline update is not retroactively considered.
+
 ## Send flow
 
 1. Validate the package (type allowed for the project, non-empty body, no
@@ -156,6 +171,15 @@ Report contract: ...
 
 PI WEB unreachable at send time queues the package instead of failing, so a
 scheduler loop can simply retry on its next cycle.
+
+`flush` rechecks the ledger immediately before sending and appends `sent`
+only if the dispatch is still `queued` after `apply`; a dispatch cancelled
+or abandoned concurrently is not resurrected in the ledger. The already
+applied message cannot be recalled, and when a cancellation races with an
+in-flight apply the delivered message is not recorded as `sent` or collected
+as a report. Malformed queue files are isolated per entry (skipped with an
+error) and a missing package file holds that entry without blocking later
+ones.
 
 ## State machine and ledger
 

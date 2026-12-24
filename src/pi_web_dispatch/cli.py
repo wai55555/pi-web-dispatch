@@ -47,6 +47,7 @@ import datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -272,20 +273,26 @@ def parse_ts(value):
     """
     if value is None:
         return None
-    if isinstance(value, (int, float)):
-        return value / 1000.0 if value > 1e11 else float(value)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            parsed = value / 1000.0 if value > 1e11 else float(value)
+        except (OverflowError, ValueError):
+            return None
+        return parsed if math.isfinite(parsed) else None
     text = str(value).strip()
     if not text:
         return None
     try:
-        return datetime.datetime.fromisoformat(
+        parsed = datetime.datetime.fromisoformat(
             text.replace("Z", "+00:00")).timestamp()
-    except ValueError:
+        return parsed if math.isfinite(parsed) else None
+    except (ValueError, OverflowError):
         pass
     for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S.%f%z"):
         try:
-            return datetime.datetime.strptime(text, fmt).timestamp()
-        except ValueError:
+            parsed = datetime.datetime.strptime(text, fmt).timestamp()
+            return parsed if math.isfinite(parsed) else None
+        except (ValueError, OverflowError):
             continue
     return None
 
@@ -504,9 +511,18 @@ def fetch_statuses():
 def session_busy(status_entry):
     if status_entry is None:
         return False
+    if not isinstance(status_entry, dict):
+        return True
     if status_entry.get("isStreaming"):
         return True
-    phase = (status_entry.get("activity") or {}).get("phase")
+    activity = status_entry.get("activity")
+    if activity is None:
+        return False
+    if not isinstance(activity, dict):
+        return True
+    phase = activity.get("phase")
+    if phase is not None and not isinstance(phase, str):
+        return True
     return phase not in (None, "idle")
 
 
@@ -593,6 +609,16 @@ def preflight(project_key, proj, states, steer=False):
             fetch_messages(session, proj["cwd"])
         except Exception:
             return "missing", "session does not exist"
+    elif not isinstance(entry, dict):
+        return "queue", "session status entry is malformed"
+    else:
+        activity = entry.get("activity")
+        if activity is not None and not isinstance(activity, dict):
+            return "queue", "session status activity is malformed"
+        if isinstance(activity, dict):
+            phase = activity.get("phase")
+            if phase is not None and not isinstance(phase, str):
+                return "queue", "session status activity phase is malformed"
     expected_model = proj.get("expected_model")
     if expected_model:
         if entry is None:
@@ -691,6 +717,9 @@ _REPORT_ID_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])id[:=][A-Za-z0-9_-]+")
 _CLOSING_SUFFIX_RE = re.compile(
     r"^(?:end|close|closed|finish|finished)[.!]?$", re.IGNORECASE)
+_STATUS_SUFFIX_RE = re.compile(
+    r"^(?:done|completed|complete|partial|blocked|failed|failure|error|ok|"
+    r"success|succeeded|in-progress|in_progress)[.!]?$", re.IGNORECASE)
 _LITERAL_SPLIT_RE = re.compile(
     r"\\n(?=(?:status|commits|tests|decisions|unresolved)\s*:|"
     r"\[pi-dispatch-report\])")
@@ -698,7 +727,7 @@ _LITERAL_SPLIT_RE = re.compile(
 
 def _report_id_re(dispatch_id):
     return (rf"(?<![A-Za-z0-9_-])id[:=]{re.escape(dispatch_id)}"
-            rf"(?![A-Za-z0-9_-])")
+            rf"(?![A-Za-z0-9_-]|[./:][A-Za-z0-9_-])")
 
 
 def _marker_rest(line):
@@ -708,18 +737,46 @@ def _marker_rest(line):
     return line[pos + len(REPORT_MARKER):].strip()
 
 
+def _strip_leading_id_tokens(text):
+    s = text.strip()
+    while True:
+        m = re.match(r"^id[:=][A-Za-z0-9_-]+", s)
+        if not m:
+            return s
+        s = s[m.end():].strip()
+
+
+def _marker_line_has_id(line, dispatch_id):
+    pos = line.find(REPORT_MARKER)
+    if pos < 0:
+        return False
+    rest = line[pos + len(REPORT_MARKER):].strip()
+    id_re = _report_id_re(dispatch_id)
+    if re.match(rf"^{id_re}(?=\s|$)", rest):
+        return True
+    return bool(re.match(rf"^status\s*:\s*\S+\s+{id_re}(?=\s|$)",
+                         rest, re.IGNORECASE))
+
+
+def _next_nonblank_is_field(lines, idx, end):
+    for line in lines[idx + 1:end]:
+        if line.strip():
+            return bool(_REPORT_FIELD_LINE_RE.match(line))
+    return False
+
+
 def _is_report_marker_line(line):
     if not line.lstrip().startswith(REPORT_MARKER):
         return False
     rest = _marker_rest(line) or ""
     if not rest:
         return True
-    m = re.match(r"^id[:=][A-Za-z0-9_-]+", rest)
-    if m:
-        after = rest[m.end():].strip()
+    after = _strip_leading_id_tokens(rest)
+    if after != rest.strip():
         if not after or re.match(
                 r"^(?:status|commits|tests|decisions|unresolved)\s*:", after) \
                 or after.startswith("\\n") \
+                or _CLOSING_SUFFIX_RE.fullmatch(after) \
                 or re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,15}[.!]?", after):
             return True
     if re.match(r"^(?:status|commits|tests|decisions|unresolved)\s*:", rest):
@@ -733,24 +790,19 @@ def _marker_is_closing(lines, marker_indices, pos):
     idx = marker_indices[pos]
     rest = _marker_rest(lines[idx]) or ""
     end = marker_indices[pos + 1] if pos + 1 < len(marker_indices) else len(lines)
+    next_is_field = _next_nonblank_is_field(lines, idx, end)
     if not rest:
-        return not any(_REPORT_FIELD_LINE_RE.match(line)
-                       for line in lines[idx + 1:end])
-    m = re.match(r"^id[:=][A-Za-z0-9_-]+", rest)
-    if m:
-        after = rest[m.end():].strip()
-        if after and re.match(
-                r"^(?:status|commits|tests|decisions|unresolved)\s*:", after):
-            return False
-        if after and _CLOSING_SUFFIX_RE.fullmatch(after):
-            return True
-        if not after:
-            return not any(_REPORT_FIELD_LINE_RE.match(line)
-                           for line in lines[idx + 1:end])
+        return not next_is_field
+    stripped = _strip_leading_id_tokens(rest)
+    if re.match(r"^(?:status|commits|tests|decisions|unresolved)\s*:",
+                stripped):
         return False
-    if re.match(r"^(?:status|commits|tests|decisions|unresolved)\s*:", rest):
-        return False
-    return bool(_CLOSING_SUFFIX_RE.fullmatch(rest))
+    if _STATUS_SUFFIX_RE.fullmatch(stripped):
+        return True
+    if not stripped or re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,15}[.!]?",
+                                    stripped):
+        return not next_is_field
+    return False
 
 
 def _parse_report_with_markers(lines, marker_indices, dispatch_id):
@@ -769,10 +821,16 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
         end_idx = (marker_indices[pos + 1]
                    if pos + 1 < len(marker_indices) else len(lines))
         block_lines = lines[idx:end_idx]
-        header_lines = [block_lines[0]] + [
-            line for line in block_lines[1:]
-            if not _REPORT_FIELD_LINE_RE.match(line)]
-        id_found = bool(re.search(id_re, "\n".join(header_lines)))
+        id_found = _marker_line_has_id(block_lines[0], dispatch_id)
+        if not id_found:
+            for line in block_lines[1:]:
+                if _REPORT_FIELD_LINE_RE.match(line):
+                    continue
+                if re.fullmatch(
+                        rf"\s*(?:report\s+)?{id_re}\s*", line,
+                        re.IGNORECASE):
+                    id_found = True
+                    break
         if not id_found:
             if pos == 0:
                 start = max(0, idx - 5)
@@ -788,7 +846,8 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
                     break
         if not id_found and pos + 1 < len(marker_indices) \
                 and closing_flags[pos + 1]:
-            if re.search(id_re, lines[marker_indices[pos + 1]]):
+            if _marker_line_has_id(lines[marker_indices[pos + 1]],
+                                   dispatch_id):
                 id_found = True
         if not id_found:
             continue
@@ -864,36 +923,33 @@ def _parse_report_text(text, dispatch_id):
 
 def _line_first_field(line):
     s = line.strip()
-    if s.startswith(REPORT_MARKER):
-        s = s[len(REPORT_MARKER):].strip()
-        m = re.match(r"^id[:=][A-Za-z0-9_-]+\s*", s)
-        if m:
-            s = s[m.end():].strip()
+    pos = s.find(REPORT_MARKER)
+    if pos >= 0:
+        s = s[pos + len(REPORT_MARKER):].strip()
+        s = _strip_leading_id_tokens(s)
     m = re.match(r"^(status|commits|tests|decisions|unresolved)\s*:", s)
     return m.group(1) if m else None
 
 
 def _normalize_literal_line(line):
     s = line.lstrip()
-    if not (s.startswith(REPORT_MARKER)
+    if not (REPORT_MARKER in line
             or re.match(r"^(status|commits|tests|decisions|unresolved)\s*:",
                         s)):
         return line
-    if s.startswith(REPORT_MARKER):
+    if REPORT_MARKER in line:
         prefix = line.split("\\n", 1)[0]
-        rest = _marker_rest(prefix) or ""
-        rest = re.sub(r"^id[:=][A-Za-z0-9_-]+\s*", "", rest).strip()
-        if _CLOSING_SUFFIX_RE.fullmatch(rest):
+        rest = _strip_leading_id_tokens(_marker_rest(prefix) or "")
+        if _CLOSING_SUFFIX_RE.fullmatch(rest) \
+                or _STATUS_SUFFIX_RE.fullmatch(rest):
             return line
     out = ""
     rest = line
     while True:
-        if rest.lstrip().startswith(REPORT_MARKER):
+        if REPORT_MARKER in rest:
             prefix = rest.split("\\n", 1)[0]
-            rest_after_marker = _marker_rest(prefix) or ""
-            rest_after_marker = re.sub(
-                r"^id[:=][A-Za-z0-9_-]+\s*", "",
-                rest_after_marker).strip()
+            rest_after_marker = _strip_leading_id_tokens(
+                _marker_rest(prefix) or "")
             if _CLOSING_SUFFIX_RE.fullmatch(rest_after_marker):
                 out += rest.replace("\\n", "\n")
                 break
@@ -908,10 +964,9 @@ def _normalize_literal_line(line):
         segment = rest[:m.start()]
         out += segment + "\n"
         after = rest[m.end():]
-        if segment.lstrip().startswith(REPORT_MARKER):
-            seg_rest = _marker_rest(segment) or ""
-            seg_rest = re.sub(
-                r"^id[:=][A-Za-z0-9_-]+\s*", "", seg_rest).strip()
+        if REPORT_MARKER in segment:
+            seg_rest = _strip_leading_id_tokens(
+                _marker_rest(segment) or "")
             if _CLOSING_SUFFIX_RE.fullmatch(seg_rest):
                 out += after.replace("\\n", "\n")
                 break
@@ -1107,12 +1162,18 @@ def _session_idle(status_entry, status_absent=False):
     # (status_absent=False with no entry), which must not settle anything.
     if status_absent:
         return True
-    if status_entry is None:
+    if not isinstance(status_entry, dict):
         return False
     if status_entry.get("isStreaming"):
         return False
-    phase = (status_entry.get("activity") or {}).get("phase")
-    return phase in (None, "idle")
+    activity = status_entry.get("activity")
+    if activity is None:
+        return True
+    if not isinstance(activity, dict):
+        return False
+    phase = activity.get("phase")
+    return phase in (None, "idle") and (
+        phase is None or isinstance(phase, str))
 
 
 def _idle_guards_ok(status_entry, status_absent=False):
@@ -1140,11 +1201,15 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
     """
     did = st["dispatch_id"]
     state = st.get("state")
+    entry_dict = status_entry if isinstance(status_entry, dict) else {}
+    activity = entry_dict.get("activity")
+    phase = activity.get("phase") if isinstance(activity, dict) else None
     evidence = {
-        "phase": (status_entry.get("activity") or {}).get("phase")
-                 if status_entry else None,
-        "is_streaming": bool(status_entry.get("isStreaming")) if status_entry else None,
-        "last_activity_at": status_entry.get("lastActivityAt") if status_entry else None,
+        "phase": phase,
+        "is_streaming": bool(entry_dict.get("isStreaming"))
+                        if status_entry else None,
+        "last_activity_at": entry_dict.get("lastActivityAt")
+                            if status_entry else None,
         "status_absent": status_absent,
     }
 
@@ -1202,7 +1267,7 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
         if active_goal_id(msgs) is not None:
             return keep("unfinished /goal in session; not abandoning")
         candidates = [parse_ts(status_entry.get("lastActivityAt"))
-                      if status_entry else None,
+                      if isinstance(status_entry, dict) else None,
                       st.get("state_ts")]
         times = [t for t in candidates if t is not None]
         if not times:
@@ -1260,8 +1325,12 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
         return keep("awaiting reply (session not idle)")
     if active_goal_id(msgs) is not None:
         return keep("unfinished /goal in session; not abandoning")
+    if any(parse_ts(m.get("timestamp")) is None
+           for m in substantive_after_tail):
+        return warn("user message after tail has no readable timestamp; "
+                    "not abandoning yet")
     candidates = [parse_ts(status_entry.get("lastActivityAt"))
-                  if status_entry else None,
+                  if isinstance(status_entry, dict) else None,
                   parse_ts(msgs[idx].get("timestamp")),
                   parse_ts(tail_assistant.get("timestamp"))
                   if tail_assistant else None,
@@ -1441,7 +1510,9 @@ def reconcile_project_blockers(registry, project_key, detected_by):
             continue
         try:
             state, note = reconcile_dispatch(
-                st, proj, detected_by, statuses=statuses)
+                st, proj, detected_by, statuses=statuses,
+                refetch_statuses=False,
+                allow_abandonment=statuses is not None)
         except Exception as e:
             state, note = st["state"], f"settle failed ({type(e).__name__}: {e})"
         results.append((st["dispatch_id"], state, note))
@@ -1714,7 +1785,9 @@ def cmd_collect(args):
                     msg_cache[session] = fetch_messages(session, proj["cwd"])
                 msgs = msg_cache[session]
             cur, note = reconcile_dispatch(
-                st, proj, "collect", now=now, msgs=msgs, statuses=statuses)
+                st, proj, "collect", now=now, msgs=msgs, statuses=statuses,
+                refetch_statuses=False,
+                allow_abandonment=statuses is not None)
         except Exception as e:
             # Isolate per-dispatch failures; one bad session must not
             # block collection for the rest.
@@ -1768,7 +1841,27 @@ def _cmd_flush_locked(args):
             meta = json.loads(qf.read_text(encoding="utf-8"))
         except FileNotFoundError:
             continue
-        proj = get_project(registry, meta["project"])
+        except Exception as e:
+            print(f"flush: skipped {qf.name} (invalid queue entry: "
+                  f"{type(e).__name__}: {e})")
+            continue
+        if not isinstance(meta, dict):
+            print(f"flush: skipped {qf.name} (invalid queue entry: not an object)")
+            continue
+        required = ("dispatch_id", "project", "type", "base",
+                    "content_hash", "package_file")
+        missing = [k for k in required if k not in meta]
+        if missing or not isinstance(meta.get("dispatch_id"), str) \
+                or not isinstance(meta.get("project"), str):
+            print(f"flush: skipped {qf.name} (invalid queue entry: "
+                  f"missing or malformed keys)")
+            continue
+        try:
+            proj = get_project(registry, meta["project"])
+        except Exception as e:
+            print(f"flush: skipped {qf.name} (invalid project "
+                  f"{meta['project']!r}: {e})")
+            continue
         # Clean up queue leftovers for dispatches that already moved on.
         # A queue file in a terminal state (cancelled/abandoned included)
         # must never be sent.
@@ -1834,7 +1927,12 @@ def _cmd_flush_locked(args):
             if latest in ("sent", "replied", "verified", "blocked") + TERMINAL_STATES:
                 qf.unlink(missing_ok=True)
             continue
-        package_text = Path(meta["package_file"]).read_text(encoding="utf-8")
+        try:
+            package_text = Path(meta["package_file"]).read_text(encoding="utf-8")
+        except Exception as e:
+            print(f"flush: {meta['dispatch_id']} held (package unreadable: "
+                  f"{type(e).__name__}: {e})")
+            continue
         result = deliver(meta["dispatch_id"], meta["project"], proj, meta["type"],
                          meta["base"], meta["content_hash"], package_text,
                          meta.get("extra") or {},
