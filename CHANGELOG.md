@@ -12,17 +12,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `watch`: one automatic monitoring cycle for periodic invocation
   (cron, systemd timer, agent hook). Flushes queued dispatches, collects
   sent/unknown dispatches whose session is idle, and reports terminal
-  transitions as JSON; `--on-terminal CMD` runs CMD once per transition
-  with the transition JSON on stdin. Unnotified terminals are picked up
-  even when another process settled them between cycles, and unchanged
-  sessions are not refetched every cycle.
+  transitions as JSON; `--on-terminal CMD` runs CMD per transition with
+  the transition JSON on stdin. Unnotified terminals are picked up even
+  when another process settled them between cycles, and unchanged
+  sessions are not refetched during the abandonment grace period.
 
 ### Fixed
 
 - Report parsing now handles a closing `[pi-dispatch-report]` marker
-  (including one carrying the dispatch id) and report blocks written
-  with literal `\n` instead of newlines, instead of settling finished
-  work as report-less.
+  (including one carrying the dispatch id), same-line status fields,
+  and report blocks written with literal `\n` instead of newlines
+  (normalized only as a fallback). It picks the last valid block without
+  borrowing an id from another block, instead of settling finished work
+  as report-less.
+- `watch` now retries failed or grace-expired collections, isolates
+  flush/registry/project errors so terminal notifications continue,
+  settles queue-lost queued dispatches, validates its state file instead
+  of replaying or dropping history, serializes flush with manual runs,
+  and treats terminal hook delivery as at-least-once. It exits 1 when a
+  cycle records errors.
 
 ## [0.3.0] - 2026-12-22
 

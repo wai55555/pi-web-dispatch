@@ -178,11 +178,19 @@ pi-web-dispatch watch      # 監視サイクル1回: flush + collect + 終端通
 プロセスで、実行間の記憶は台帳だけです。
 
 人手なしで運用するには、`watch` を定期実行します（例: cron や systemd
-timer から毎分）。各サイクルはキュー済みの dispatch を flush し、idle な
-セッションから返信を collect し、終端遷移を JSON として出力します。
-`watch --on-terminal CMD` は遷移ごとに CMD を1回実行し、遷移 JSON を
-stdin に渡すので、スケジューラやエージェントフックは実際に何かが終わった
-ときだけ起きれば済みます。
+timer から毎分）。各サイクルはキュー済みの dispatch を flush し（キュー・
+ファイルが失われた queued は abandoned 化）、idle なセッションから返信を
+collect し、終端遷移を JSON として出力します。`watch --on-terminal CMD`
+は遷移ごとに CMD を実行し、遷移 JSON を stdin に渡すので、スケジューラや
+エージェントフックは実際に何かが終わったときだけ起きれば済みます。
+flush は手動 `flush` とロックで排他されます。終端通知は at-least-once で、
+フックの非ゼロ終了や例外は記録されて次サイクルに再試行され、成功した
+通知ごとに状態を保存し、フックの出力は JSON に混ざらないよう捕捉されます。
+状態ファイルが無い初回は既存終端を通知済みとして seed し、破損・型違いは
+履歴の再生も通知の喪失もせずエラーとして報告してファイルを触りません。
+statuses 取得失敗・壊れた queue/registry・フック失敗などのサイクル
+エラーは JSON の `errors`（またはトップレベル `error`）に残り、`watch`
+は終了コード 1 を返します。
 
 ### `/goal` モード
 
@@ -210,7 +218,8 @@ summary から回収します（`goal_complete` 後は最終テキストが出�
 
 | コード | 意味 |
 |---|---|
-| 0 | 正常（受理・重複検出・dry-run・collect/status/flush/doctor 正常） |
+| 0 | 正常（受理・重複検出・dry-run・collect/status/flush/watch/doctor 正常） |
+| 1 | `watch` サイクルがエラーを記録（詳細は JSON 出力） |
 | 2 | `--wait` タイムアウト。dispatch 自体は受理済みで `sent` のまま |
 | 3 | 設定エラー（未知のプロジェクト、セッション未登録・不存在、モデル不一致、未完了 `/goal`、doctor 到達不可） |
 | 4 | キュー投入（宛先 busy、`max_active` 到達、PI WEB 到達不可） |

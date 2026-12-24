@@ -31,7 +31,8 @@ Data files live in the data directory:
   registry.json / ledger.jsonl / queue/ / packages/ / locks/ / state/
 
 Exit codes:
-  0  ok (accepted, duplicate detected, dry-run, collect/status/flush/doctor ok)
+  0  ok (accepted, duplicate detected, dry-run, collect/status/flush/doctor/watch ok)
+  1  watch cycle recorded errors (details in its JSON output)
   2  --wait timed out (the dispatch itself was accepted; state stays "sent")
   3  configuration error (unknown project, unregistered/missing session,
      model mismatch, active /goal, doctor could not reach pi-web)
@@ -667,27 +668,37 @@ STATUS_SYNONYMS = {
 }
 
 
-def parse_report(text, dispatch_id):
-    """Parse the structured report block; None if absent."""
-    # Some reports write the whole block with literal \n instead of
-    # newlines; normalize before parsing.
-    if "\\n" in text:
-        text = text.replace("\\n", "\n")
-    if REPORT_MARKER not in text or not re.search(
-            rf"id[:=]{re.escape(dispatch_id)}", text):
-        return None
+def _parse_report_with_markers(lines, marker_indices, dispatch_id):
+    id_re = rf"id[:=]{re.escape(dispatch_id)}"
     # Reports may end with a closing [pi-dispatch-report] marker (which
     # may itself carry the id), and the contract template may be quoted
-    # before the real report, so try each id-bearing marker in order
-    # instead of taking the last marker.
-    for marker in re.finditer(re.escape(REPORT_MARKER), text):
-        head = text[marker.start():marker.start() + 80]
-        if not re.search(rf"id[:=]{re.escape(dispatch_id)}", head):
+    # before the real report. Try markers from last to first so the last
+    # valid report wins, and only accept an id that belongs to the block.
+    for idx in reversed(marker_indices):
+        end_idx = next((j for j in marker_indices if j > idx), len(lines))
+        block_lines = lines[idx:end_idx]
+        block_text = "\n".join(block_lines)
+        id_found = bool(re.search(id_re, block_text))
+        if not id_found and idx == marker_indices[0]:
+            # Legacy shape: the id may appear before the first marker.
+            id_found = bool(re.search(id_re, "\n".join(lines[:idx])))
+        if not id_found and idx > 0:
+            prev = lines[idx - 1]
+            if REPORT_MARKER not in prev and re.fullmatch(
+                    rf"\s*(?:report\s+)?id[:=]{re.escape(dispatch_id)}\s*",
+                    prev, re.IGNORECASE):
+                id_found = True
+        if not id_found:
             continue
         report = {}
-        for line in text[marker.start():].splitlines()[1:]:
-            if REPORT_MARKER in line:
-                break
+        marker_at = block_lines[0].find(REPORT_MARKER)
+        rest = block_lines[0][marker_at + len(REPORT_MARKER):]
+        inline = re.compile(
+            r"(?:^|\s)(status|commits|tests|decisions|unresolved)\s*:\s*"
+            r"(.*?)(?=\s+(?:status|commits|tests|decisions|unresolved)\s*:|$)")
+        for m in inline.finditer(rest):
+            report[m.group(1)] = m.group(2).strip()
+        for line in block_lines[1:]:
             m = re.match(
                 r"\s*(status|commits|tests|decisions|unresolved)\s*:\s*(.*)",
                 line)
@@ -715,6 +726,54 @@ def parse_report(text, dispatch_id):
             return report
     return None
 
+
+def _is_report_marker_line(line):
+    stripped = line.lstrip()
+    if not stripped.startswith(REPORT_MARKER):
+        return False
+    rest = stripped[len(REPORT_MARKER):].strip()
+    if not rest:
+        return True
+    if re.match(r"^(?:id[:=]\S+)(?:\s+(?:status|commits|tests|decisions|"
+                r"unresolved)\s*:|$)", rest):
+        return True
+    if re.match(r"^(?:status|commits|tests|decisions|unresolved)\s*:", rest):
+        return True
+    return False
+
+
+def _parse_report_text(text, dispatch_id):
+    lines = text.splitlines()
+    marker_indices = [i for i, line in enumerate(lines)
+                      if _is_report_marker_line(line)]
+    report = _parse_report_with_markers(lines, marker_indices, dispatch_id)
+    if report is not None or not marker_indices and REPORT_MARKER not in text:
+        return report
+    # Legacy shape: a marker may follow leading prose on the same line
+    # (e.g. "Goal complete: [pi-dispatch-report] id:..."). Do not treat a
+    # marker mentioned inside a report field value as a block start.
+    extra = [i for i, line in enumerate(lines)
+             if i not in marker_indices and REPORT_MARKER in line
+             and not re.match(
+                 r"\s*(status|commits|tests|decisions|unresolved)\s*:",
+                 line)]
+    if not extra:
+        return report
+    return _parse_report_with_markers(
+        lines, sorted(marker_indices + extra), dispatch_id)
+
+def parse_report(text, dispatch_id):
+    """Parse the structured report block; None if absent."""
+    report = _parse_report_text(text, dispatch_id)
+    if report is None and "\\n" in text and any(
+            REPORT_MARKER in line and "\\n" in line
+            for line in text.splitlines()):
+        # Some reports write the whole block with literal \n instead of
+        # newlines on the marker line. Only fall back to normalizing in that
+        # literal format so a real report's field values containing \n are
+        # never rewritten into fields.
+        report = _parse_report_text(text.replace("\\n", "\n"), dispatch_id)
+    return report
 
 def parse_goal_report(text, dispatch_id):
     """Parse a report from goal_complete toolResult text.
@@ -1514,6 +1573,18 @@ def cmd_status(args):
 
 
 def cmd_flush(args):
+    """Serialize queue sends across watch and manual flush runs."""
+    _ensure_dirs()
+    lock_path = locks_dir() / "flush.lock"
+    with open(lock_path, "a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            return _cmd_flush_locked(args)
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+def _cmd_flush_locked(args):
     registry = load_registry()
     states = derive_states(read_ledger())
     qfiles = sorted(queue_dir().glob("*.json")) if queue_dir().exists() else []
@@ -1707,6 +1778,8 @@ def cmd_watch(args):
     result = watch.run_cycle(dry_run=args.dry_run,
                          on_terminal=args.on_terminal)
     print(json.dumps(result, ensure_ascii=False))
+    if "error" in result or result.get("errors"):
+        return 1
     return 0
 
 

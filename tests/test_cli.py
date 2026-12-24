@@ -1,8 +1,10 @@
 """Tests for pi-web-dispatch. No real pi-web traffic: `call` is replaced
 with a fake transport."""
 import datetime
+import fcntl
 import json
 import sys
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -1492,3 +1494,149 @@ def test_parse_report_literal_newlines():
             "unresolved: none")
     rep = pd.parse_report(text, did)
     assert rep["status"] == "done" and rep["commits"] == "abc"
+
+
+# ---------------------------------------------------------------- review fixes 4
+def test_parse_report_last_valid_block_wins():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+            "commits: first\ntests: ok\n\n"
+            f"[pi-dispatch-report] id:{did}\nstatus: blocked\n"
+            "commits: second\ntests: ok\n")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "blocked"
+    assert rep["commits"] == "second"
+
+
+def test_parse_report_does_not_borrow_next_block_id():
+    did = "0123456789abcdef"
+    text = ("[pi-dispatch-report]\nstatus: done\ncommits: first\ntests: ok\n"
+            f"[pi-dispatch-report] id:{did}\nstatus: blocked\n"
+            "commits: second\ntests: ok\n")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "blocked"
+    assert rep["commits"] == "second"
+
+
+def test_parse_report_template_quote_before_real_report():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did}\n"
+            "status: done | partial | blocked\n"
+            "commits: <sha, ...> | none\n"
+            f"[pi-dispatch-report] id:{did}\nstatus: completed\n"
+            "commits: abc\ntests: ok\n")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done" and rep["commits"] == "abc"
+
+
+def test_parse_report_id_before_marker_and_beyond_80_chars():
+    did = "0123456789abcdef"
+    before = (f"Report id:{did}\n[pi-dispatch-report]\nstatus: done\n"
+              "commits: abc\n")
+    rep = pd.parse_report(before, did)
+    assert rep["status"] == "done" and rep["commits"] == "abc"
+    long_commits = "x" * 120
+    after = (f"[pi-dispatch-report]\nstatus: done\ncommits: {long_commits}\n"
+             f"id:{did}\ntests: ok\n")
+    rep = pd.parse_report(after, did)
+    assert rep["status"] == "done" and rep["commits"] == long_commits
+    assert rep["tests"] == "ok"
+
+
+def test_parse_report_marker_mention_in_field_does_not_drop_fields():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+            "unresolved: quoted [pi-dispatch-report] marker mention\n"
+            "commits: abc\ntests: ok\n")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done"
+    assert "[pi-dispatch-report]" in rep["unresolved"]
+    assert rep["commits"] == "abc" and rep["tests"] == "ok"
+    text2 = (f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+             "unresolved: first\n"
+             "[pi-dispatch-report] mention inside a value\n"
+             "commits: abc\n")
+    rep2 = pd.parse_report(text2, did)
+    assert rep2["status"] == "done"
+    assert rep2["unresolved"] == "first"
+    assert rep2["commits"] == "abc"
+
+
+def test_parse_report_status_on_marker_line():
+    did = "0123456789abcdef"
+    text = f"[pi-dispatch-report] id:{did} status: done commits: abc\n"
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done" and rep["commits"] == "abc"
+
+
+def test_parse_report_literal_newline_in_field_values_preserved():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+            "commits: abc\n"
+            "unresolved: quoted \\nstatus: blocked and C:\\new\\file\n")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done"
+    assert "\\nstatus: blocked" in rep["unresolved"]
+    assert "C:\\new\\file" in rep["unresolved"]
+    no_status = (f"[pi-dispatch-report] id:{did}\n"
+                 "unresolved: quoted \\nstatus: done\ncommits: abc\n")
+    assert pd.parse_report(no_status, did) is None
+
+
+def test_watch_settles_queue_lost_queued_dispatch(env, capsys):
+    did = "q" * 16
+    pd.append_ledger(did, "demo-app", "sess-1", "queued",
+                     {"content_hash": "h" * 64, "base": "b",
+                      "type": "review-fix"})
+    assert pd.main(["watch"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "abandoned"
+    assert pd.read_ledger()[-1]["detail"]["reason_code"] == "queue-lost"
+    out = capsys.readouterr().out
+    line = [l for l in out.splitlines() if l.startswith("{")][-1]
+    data = json.loads(line)
+    assert any(t["dispatch_id"] == did and t["state"] == "abandoned"
+               for t in data["transitions"])
+
+
+def test_watch_statuses_failure_recorded_and_nonzero(env, monkeypatch, capsys):
+    def fail():
+        raise RuntimeError("statuses down")
+
+    monkeypatch.setattr(pd, "fetch_statuses", fail)
+    assert pd.main(["watch"]) == 1
+    out = capsys.readouterr().out
+    line = [l for l in out.splitlines() if l.startswith("{")][-1]
+    data = json.loads(line)
+    assert any(e["stage"] == "statuses" for e in data["errors"])
+
+
+def test_watch_ledger_failure_returns_nonzero(env, capsys):
+    (env["tmp"] / "ledger.jsonl").write_text("not json\n", encoding="utf-8")
+    assert pd.main(["watch"]) == 1
+    out = capsys.readouterr().out
+    line = [l for l in out.splitlines() if l.startswith("{")][-1]
+    data = json.loads(line)
+    assert "error" in data
+
+
+def test_manual_flush_waits_for_flush_lock(env):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    env["fake"].set_idle("sess-1")
+    lock_path = pd.locks_dir() / "flush.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lf = open(lock_path, "a+")
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    result = []
+    thread = threading.Thread(target=lambda: result.append(pd.main(["flush"])))
+    thread.start()
+    time.sleep(0.2)
+    assert env["fake"].apply_count == 0
+    assert thread.is_alive()
+    fcntl.flock(lf, fcntl.LOCK_UN)
+    lf.close()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert result == [0]
+    assert env["fake"].apply_count == 1

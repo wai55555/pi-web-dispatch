@@ -199,11 +199,20 @@ then decide what to `send` next. There is no daemon; every command is a
 one-shot process, and the ledger is the only memory between runs.
 
 For hands-off operation, run `watch` periodically (e.g. every minute from
-cron or a systemd timer): each cycle flushes queued dispatches, collects
-replies from idle sessions, and prints terminal transitions as JSON.
-`watch --on-terminal CMD` runs CMD once per transition with the transition
-JSON on stdin, so a scheduler or agent hook only needs to wake up when
-something actually finished.
+cron or a systemd timer): each cycle flushes queued dispatches (settling
+queued entries whose queue file is gone), collects replies from idle
+sessions, and prints terminal transitions as JSON. `watch --on-terminal
+CMD` runs CMD for each transition with the transition JSON on stdin, so a
+scheduler or agent hook only needs to wake up when something actually
+finished. Flush is serialized with manual `flush` by a lock. Terminal
+notifications are at-least-once: a non-zero hook exit or exception is
+recorded and retried next cycle, state is saved after each successful
+notification, and hook output is captured rather than mixed into the JSON.
+A missing state file seeds existing terminals; a corrupt or malformed state
+file is reported and left untouched instead of replaying or dropping
+notifications. Cycle errors (statuses fetch failure, bad queue/registry
+entries, failed hooks) appear in the JSON `errors` array (or a top-level
+`error`) and make `watch` exit 1.
 
 ### `/goal` mode
 
@@ -233,7 +242,8 @@ and a goal ending in `goal_blocked` is collected as `blocked`.
 
 | Code | Meaning |
 |---|---|
-| 0 | ok (accepted, duplicate detected, dry-run, collect/status/flush/doctor ok) |
+| 0 | ok (accepted, duplicate detected, dry-run, collect/status/flush/watch/doctor ok) |
+| 1 | `watch` cycle recorded errors (details in its JSON output) |
 | 2 | `--wait` timed out; the dispatch was accepted and stays `sent` |
 | 3 | configuration error (unknown project, unregistered/missing session, model mismatch, active `/goal`, doctor unreachable) |
 | 4 | queued (destination busy, `max_active` reached, or PI WEB unreachable) |
