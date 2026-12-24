@@ -57,14 +57,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output notes when abandonment is deferred by a statuses failure. The
   cancel-during-apply limitation (message delivered but ledger remains
   cancelled and report is not collected) is documented.
-- Ledger reads skip malformed lines with line-numbered stderr warnings
-  while processing valid lines (or fail clearly when no valid events
-  remain). Numeric timestamps reject overflow/non-finite values and far
-  future observations no longer suppress abandonment. Watch reports a
-  `replied` record whose report status is `blocked` as a `blocked`
-  transition. Report parsing handles status-word opening labels when no
-  prior report exists, allows trailing punctuation after ids, and documents
-  remaining marker/parser boundaries.
+- Ledger reads skip malformed lines (including non-object `detail` and
+  unknown events) with line-numbered stderr warnings while processing valid
+  lines (or fail clearly when no valid events remain). Numeric timestamps
+  reject overflow/non-finite values and far future observations no longer
+  suppress abandonment; tail-after user messages with unusable timestamps
+  warn instead of abandoning. Watch reports a `replied` record whose report
+  status is `blocked` as a `blocked` transition. Report parsing handles
+  status-word opening labels linearly with prior-report context, allows
+  trailing punctuation after ids, recovers id header lines inside blocks,
+  and documents remaining marker/parser boundaries.
+- Statuses responses with malformed entries, invalid fields, duplicate
+  session ids, or a missing `statuses` key are treated as a fetch failure
+  (abandonment deferred, reports still collected) instead of marking
+  sessions absent. Queue metadata validates dispatch ids, package paths,
+  base/content-hash types, and extra precedence; seq state is sanitized;
+  watch skips flush instead of blocking on a held flush lock; malformed
+  registry/model/max_active values report explicit reasons.
 
 ## [0.3.0] - 2026-12-22
 

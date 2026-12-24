@@ -252,7 +252,8 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
         buf = io.StringIO()
         try:
             with redirect_stdout(buf):
-                rc = (flush_fn or (lambda: pd.cmd_flush(None)))()
+                rc = (flush_fn or (
+                    lambda: pd.cmd_flush(None, nonblocking=True)))()
             result["flushed"] = True
             result["flush_rc"] = rc
         except Exception as e:
@@ -344,27 +345,37 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                      "state": cur, "note": note})
                 continue
             entry = statuses.get(session)
+            entry_error = None
             if entry is not None and not isinstance(entry, dict):
-                _add_error(result, "status_entry",
-                           error="status entry is not an object",
-                           dispatch_id=did)
-                continue
-            if entry is not None:
+                entry_error = "status entry is not an object"
+            elif entry is not None:
                 activity_obj = entry.get("activity")
                 if activity_obj is not None \
                         and not isinstance(activity_obj, dict):
-                    _add_error(result, "status_entry",
-                               error="status entry activity is not an object",
-                               dispatch_id=did)
-                    continue
-                if isinstance(activity_obj, dict):
+                    entry_error = "status entry activity is not an object"
+                elif isinstance(activity_obj, dict):
                     phase = activity_obj.get("phase")
                     if phase is not None and not isinstance(phase, str):
-                        _add_error(
-                            result, "status_entry",
-                            error="status entry activity phase is not a string",
-                            dispatch_id=did)
-                        continue
+                        entry_error = (
+                            "status entry activity phase is not a string")
+            if entry_error:
+                _add_error(result, "status_entry", error=entry_error,
+                           dispatch_id=did)
+                try:
+                    cur, note = _call_reconcile(
+                        reconcile, st, proj, "watch", None,
+                        allow_abandonment=False, refetch_statuses=False)
+                except Exception as e:
+                    _add_error(result, "reconcile", exc=e, dispatch_id=did)
+                    cur, note = state, (
+                        f"warning: {type(e).__name__}: {e}")
+                result["collected"].append(
+                    {"dispatch_id": did, "project": st.get("project"),
+                     "state": cur,
+                     "note": f"status entry malformed (abandonment deferred): "
+                             f"{note}"})
+                continue
+            if entry is not None:
                 try:
                     busy = pd.session_busy(entry)
                 except Exception as e:

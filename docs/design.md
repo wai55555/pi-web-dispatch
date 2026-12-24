@@ -103,7 +103,10 @@ runs.
   stops the dispatch rather than being recreated — the fixed-session
   assumption breaking should be loud, not papered over.
 - `expected_model` is optional. When set, a session running a different
-  model stops the dispatch. The tool never switches models.
+  model stops the dispatch. The tool never switches models. If the session
+  is absent from statuses, a normal send cannot verify the model and
+  proceeds after the existence check, while `--steer` refuses because it
+  cannot verify the model.
 
 ## Package format
 
@@ -135,11 +138,13 @@ Report contract: ...
   rejected before sending. Credentials do not belong in packages.
 
 Parser boundaries: an id is accepted only from the block's marker line,
-dedicated `id:`/`Report id:` header line (case-insensitive), or attached
-closing marker, not from field values, prose, lists, quotes, or field-like
-lines such as `STATUS: ...`. A trailing punctuation character directly
-after an id (`.`, `,`, `;`, `)`) is allowed while `.0`/`/0`/`:0` suffixes
-and hyphen/alphanumeric continuations are rejected. Free-text
+dedicated `id:`/`Report id:` header line (case-insensitive, including
+inside the block before fields), or attached closing marker, not from field
+values, prose, lists, quotes, or field-like lines such as `STATUS: ...`.
+Trailing punctuation after an id is tolerated when it is not followed by an
+alphanumeric/hyphen continuation (for example `.`, `,`, `;`, `)`, `:`, `!`
+at end of token), while `.0`/`/0`/`:0` suffixes and hyphen/alphanumeric
+continuations are rejected. Free-text
 `unresolved`/`decisions` values consume the rest of an inline line; placing
 them before `status` in inline or literal form is not supported because a
 literal `\nstatus:` inside a free-text value is intentionally not promoted
@@ -222,7 +227,12 @@ but only on conclusive evidence:
   has `stopReason: aborted`, and there is no structured report. Settles
   immediately. A session absent from the statuses list is not loaded in
   PI WEB and cannot be running; failing to fetch statuses at all settles
-  nothing.
+  nothing. Malformed status entries or a missing `statuses` key make the
+  whole statuses fetch a failure (abandonment deferred, reports still
+  collected) rather than treating sessions as absent. Timestamps far in the
+  future are ignored; if only future/invalid timestamps remain, classify
+  warns instead of abandoning, and a tail-after user message with an
+  unusable timestamp also warns.
 - **no-report**: the turn ended without the structured block (including
   work abandoned after an abort followed by later turns), or the dispatch
   message disappeared from the session. Requires an idle session with

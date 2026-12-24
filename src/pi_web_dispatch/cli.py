@@ -273,6 +273,13 @@ def read_ledger():
                 or not isinstance(ev.get("event"), str):
             errors.append(f"line {lineno}: missing dispatch_id/event")
             continue
+        if ev["event"] not in EVENTS:
+            errors.append(f"line {lineno}: unknown event {ev['event']!r}")
+            continue
+        detail = ev.get("detail")
+        if detail is not None and not isinstance(detail, dict):
+            errors.append(f"line {lineno}: detail is not an object")
+            continue
         out.append(ev)
     if errors:
         for err in errors:
@@ -525,17 +532,40 @@ def fetch_statuses():
     res = call("GET", f"/api/machines/{MACHINE}/sessions/statuses")
     if not isinstance(res, dict):
         raise ValueError("statuses response is not a JSON object")
-    items = res.get("statuses", [])
+    if "statuses" not in res:
+        raise ValueError("statuses response is missing the statuses key")
+    items = res.get("statuses")
     if not isinstance(items, list):
         raise ValueError("statuses payload is not a list")
     out = {}
-    for s in items:
+    bad = []
+    for pos, s in enumerate(items):
         if not isinstance(s, dict):
+            bad.append(f"item {pos}: not an object")
             continue
         sid = s.get("sessionId")
         if not isinstance(sid, str) or not sid:
+            bad.append(f"item {pos}: missing or invalid sessionId")
+            continue
+        if "isStreaming" in s and not isinstance(s["isStreaming"], bool):
+            bad.append(f"item {pos}: isStreaming is not a boolean")
+            continue
+        activity = s.get("activity")
+        if activity is not None and not isinstance(activity, dict):
+            bad.append(f"item {pos}: activity is not an object")
+            continue
+        if isinstance(activity, dict):
+            phase = activity.get("phase")
+            if phase is not None and not isinstance(phase, str):
+                bad.append(f"item {pos}: activity.phase is not a string")
+                continue
+        if sid in out:
+            bad.append(f"item {pos}: duplicate sessionId {sid}")
             continue
         out[sid] = s
+    if bad:
+        raise ValueError("statuses contains malformed entries: "
+                         + "; ".join(bad[:3]))
     return out
 
 
@@ -560,12 +590,27 @@ def session_busy(status_entry):
 # ---------------------------------------------------------------- seq state
 def load_seq():
     p = seq_path()
-    if p.exists():
-        try:
-            return json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-    return {}
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:
+        print(f"seq warning: ignoring unreadable seq state at {p}: "
+              f"{type(e).__name__}: {e}", file=sys.stderr)
+        return {}
+    if not isinstance(data, dict):
+        print(f"seq warning: ignoring malformed seq state at {p} "
+              "(not an object)", file=sys.stderr)
+        return {}
+    out = {}
+    for sid, val in data.items():
+        if isinstance(sid, str) and isinstance(val, int) \
+                and not isinstance(val, bool) and val >= 0:
+            out[sid] = val
+        else:
+            print(f"seq warning: ignoring malformed seq entry {sid!r} at {p}",
+                  file=sys.stderr)
+    return out
 
 
 def save_seq(state):
@@ -626,6 +671,8 @@ def preflight(project_key, proj, states, steer=False):
     (unreachability is raised as an exception). With steer=True, only the
     existence and model checks apply; busy/max_active are bypassed.
     """
+    if not isinstance(proj, dict):
+        return "queue", "project config is malformed"
     session = proj.get("session")
     if not session:
         raise ConfigError(
@@ -672,9 +719,20 @@ def preflight(project_key, proj, states, steer=False):
         return "ok", ""
     if session_busy(entry):
         return "queue", "destination session is busy"
-    if active_count(states, project_key) >= int(proj.get("max_active", 1)):
+    try:
+        max_active = int(proj.get("max_active", 1))
+    except (TypeError, ValueError):
+        return "queue", "max_active config is malformed"
+    if active_count(states, project_key) >= max_active:
         return "queue", "max_active reached"
     return "ok", ""
+
+
+def _valid_dispatch_id(dispatch_id):
+    return (isinstance(dispatch_id, str) and bool(dispatch_id)
+            and dispatch_id not in (".", "..")
+            and "/" not in dispatch_id and "\\" not in dispatch_id
+            and ".." not in dispatch_id and "\x00" not in dispatch_id)
 
 
 def queue_package(dispatch_id, project_key, proj, dtype, base, content_hash, package_text, reason, extra=None):
@@ -691,8 +749,8 @@ def queue_package(dispatch_id, project_key, proj, dtype, base, content_hash, pac
     (queue_dir() / f"{dispatch_id}.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     append_ledger(dispatch_id, project_key, proj.get("session"), "queued",
-                  {"content_hash": content_hash, "base": base, "type": dtype,
-                   "reason": reason, **(extra or {})})
+                  {**(extra or {}), "content_hash": content_hash,
+                   "base": base, "type": dtype, "reason": reason})
     return meta
 
 
@@ -701,6 +759,8 @@ def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_t
             expected_states=None):
     """Actually send, assuming preflight passed. Returns event | "unknown" |
     "state-changed" (when expected_states no longer matches after apply)."""
+    if not _valid_dispatch_id(dispatch_id):
+        raise ValueError("invalid dispatch id")
     if extra is not None and not isinstance(extra, dict):
         raise ValueError("dispatch extra metadata is not an object")
     outcome = apply_message(proj["session"], proj["cwd"], package_text,
@@ -708,8 +768,8 @@ def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_t
     if outcome == "applied":
         _ensure_dirs()
         (packages_dir() / f"{dispatch_id}.txt").write_text(package_text, encoding="utf-8")
-        detail = {"content_hash": content_hash, "base": base, "type": dtype,
-                  **(extra or {})}
+        detail = {**(extra or {}), "content_hash": content_hash,
+                  "base": base, "type": dtype}
         if expected_states is not None:
             if not append_ledger_if_current(
                     dispatch_id, project_key, proj["session"], event, detail,
@@ -719,9 +779,9 @@ def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_t
             append_ledger(dispatch_id, project_key, proj["session"], event,
                           detail)
         return event
-    detail = {"content_hash": content_hash, "base": base, "type": dtype,
-              "reason": "could not confirm the apply result (not resent)",
-              **(extra or {})}
+    detail = {**(extra or {}), "content_hash": content_hash,
+              "base": base, "type": dtype,
+              "reason": "could not confirm the apply result (not resent)"}
     if expected_states is not None:
         if not append_ledger_if_current(
                 dispatch_id, project_key, proj["session"], "unknown", detail,
@@ -796,8 +856,12 @@ def _marker_line_has_id(line, dispatch_id):
 
 def _next_nonblank_is_field(lines, idx, end):
     for line in lines[idx + 1:end]:
-        if line.strip():
-            return bool(_REPORT_FIELD_LINE_RE.match(line))
+        if not line.strip():
+            continue
+        if re.fullmatch(r"\s*(?:report\s+)?id[:=][A-Za-z0-9_-]+\s*",
+                        line, re.IGNORECASE):
+            continue
+        return bool(_REPORT_FIELD_LINE_RE.match(line))
     return False
 
 
@@ -849,33 +913,23 @@ def _marker_ctx_suffix(line):
                 or _CLOSING_SUFFIX_RE.fullmatch(stripped))
 
 
-def _has_prior_valid_report(lines, marker_indices, pos, dispatch_id):
-    if pos <= 0:
-        return False
-    idx = marker_indices[pos]
-    return _parse_report_with_markers(
-        lines[:idx], marker_indices[:pos], dispatch_id) is not None
-
-
 def _parse_report_with_markers(lines, marker_indices, dispatch_id):
     id_re = _report_id_re(dispatch_id)
     closing_flags = [_marker_is_closing(lines, marker_indices, pos)
                      for pos in range(len(marker_indices))]
-    # Reports may end with a closing [pi-dispatch-report] marker (which
-    # may itself carry the id), and the contract template may be quoted
-    # before the real report. Try opening markers from last to first so the
-    # last valid report wins, and only accept an id that belongs to the
-    # block itself (or its immediately attached closing marker).
-    for pos in range(len(marker_indices) - 1, -1, -1):
+    # Process markers once from left to right, keeping the last valid block.
+    # A suffix-labeled marker acts as closing only after an earlier valid
+    # report; otherwise it is an opening label.
+    prior_valid = False
+    result_report = None
+    for pos in range(len(marker_indices)):
         if closing_flags[pos]:
             continue
         idx = marker_indices[pos]
         end_idx = (marker_indices[pos + 1]
                    if pos + 1 < len(marker_indices) else len(lines))
         block_lines = lines[idx:end_idx]
-        if _marker_ctx_suffix(block_lines[0]) \
-                and _has_prior_valid_report(
-                    lines, marker_indices, pos, dispatch_id):
+        if _marker_ctx_suffix(block_lines[0]) and prior_valid:
             continue
         id_found = _marker_line_has_id(block_lines[0], dispatch_id)
         if not id_found:
@@ -933,18 +987,15 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
             m = _REPORT_FIELD_LINE_RE.match(line)
             if m:
                 report[m.group(1)] = m.group(2).strip()
-        # The contract template itself (choice notation copied verbatim)
-        # must never count as a reply. Synonyms are normalized, and an
-        # unknown status with other fields present is collected as
-        # partial so finished work is not misjudged as report-less and
-        # resent.
         raw = (report.get("status") or "").strip()
         if not raw or "|" in raw or "<" in raw:
             continue
         norm = STATUS_SYNONYMS.get(raw.lower())
         if norm:
             report["status"] = norm
-            return report
+            result_report = report
+            prior_valid = True
+            continue
         def filled(key):
             value = (report.get(key) or "").strip()
             return bool(value) and "|" not in value and "<" not in value
@@ -952,9 +1003,10 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
                ("commits", "tests", "decisions", "unresolved")):
             report["status_raw"] = raw
             report["status"] = "partial"
-            return report
-    return None
-
+            result_report = report
+            prior_valid = True
+            continue
+    return result_report
 
 def _parse_report_text(text, dispatch_id):
     lines = text.splitlines()
@@ -1381,9 +1433,9 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
         return keep("awaiting reply (session not idle)")
     if active_goal_id(msgs) is not None:
         return keep("unfinished /goal in session; not abandoning")
-    if any(parse_ts(m.get("timestamp")) is None
+    if any(not usable_ts(parse_ts(m.get("timestamp")))
            for m in substantive_after_tail):
-        return warn("user message after tail has no readable timestamp; "
+        return warn("user message after tail has no usable timestamp; "
                     "not abandoning yet")
     candidates = [parse_ts(status_entry.get("lastActivityAt"))
                   if isinstance(status_entry, dict) else None,
@@ -1880,12 +1932,17 @@ def cmd_status(args):
     return 0
 
 
-def cmd_flush(args):
+def cmd_flush(args, nonblocking=False):
     """Serialize queue sends across watch and manual flush runs."""
     _ensure_dirs()
     lock_path = locks_dir() / "flush.lock"
     with open(lock_path, "a+") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
+        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+        try:
+            fcntl.flock(lf, flags)
+        except BlockingIOError:
+            print("flush: another flush is running; skipped")
+            return 0
         try:
             return _cmd_flush_locked(args)
         finally:
@@ -1915,11 +1972,26 @@ def _cmd_flush_locked(args):
                     "content_hash", "package_file")
         missing = [k for k in required if k not in meta]
         extra = meta.get("extra")
-        if missing or not isinstance(meta.get("dispatch_id"), str) \
-                or not isinstance(meta.get("project"), str) \
-                or not isinstance(meta.get("type"), str) \
-                or not isinstance(meta.get("package_file"), str) \
-                or (extra is not None and not isinstance(extra, dict)):
+        did = meta.get("dispatch_id")
+        bad_meta = (
+            bool(missing)
+            or not _valid_dispatch_id(did)
+            or not isinstance(meta.get("project"), str)
+            or not isinstance(meta.get("type"), str)
+            or not isinstance(meta.get("base"), str)
+            or not isinstance(meta.get("content_hash"), str)
+            or not isinstance(meta.get("package_file"), str)
+            or (extra is not None and not isinstance(extra, dict)))
+        if not bad_meta:
+            try:
+                pkg_dir = packages_dir().resolve()
+                expected_pkg = (pkg_dir / f"{did}.txt").resolve()
+                actual_pkg = Path(meta["package_file"]).resolve()
+                if actual_pkg != expected_pkg:
+                    bad_meta = True
+            except Exception:
+                bad_meta = True
+        if bad_meta:
             print(f"flush: skipped {qf.name} (invalid queue entry: "
                   f"missing or malformed keys)")
             continue
@@ -1928,6 +2000,10 @@ def _cmd_flush_locked(args):
         except Exception as e:
             print(f"flush: skipped {qf.name} (invalid project "
                   f"{meta['project']!r}: {e})")
+            continue
+        if not isinstance(proj, dict):
+            print(f"flush: skipped {qf.name} (invalid project "
+                  f"{meta['project']!r}: project config is not an object)")
             continue
         # Clean up queue leftovers for dispatches that already moved on.
         # A queue file in a terminal state (cancelled/abandoned included)
@@ -1945,7 +2021,7 @@ def _cmd_flush_locked(args):
         except Exception as e:
             print(f"flush: {meta['dispatch_id']} held (unreachable: {e})")
             continue
-        if outcome == "queue" and reason.startswith("max_active"):
+        if outcome == "queue" and reason == "max_active reached":
             # Idle yet blocked by max_active: settle the occupying
             # dispatch first, then retry preflight.
             for bid, bstate, bnote in reconcile_project_blockers(

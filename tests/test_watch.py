@@ -324,9 +324,12 @@ def test_poison_status_entry_string_isolated(tmp_path):
                                       "sess-good": {}},
                  registry_fn=lambda: reg, reconcile_fn=reconcile,
                  state_path=tmp_path / "s.json")
-    assert seen == ["good"]
+    assert seen == ["bad", "good"]
     assert any(e["stage"] == "status_entry" and e["dispatch_id"] == "bad"
                for e in r["errors"])
+    assert any(c["dispatch_id"] == "bad"
+               and "abandonment deferred" in c["note"]
+               for c in r["collected"])
     assert [t["dispatch_id"] for t in r["transitions"]] == ["good"]
 
 
@@ -521,9 +524,12 @@ def test_poison_status_entry_nested_activity_isolated(tmp_path, entry):
                  statuses_fn=lambda: {"sess-bad": entry, "sess-good": {}},
                  registry_fn=lambda: reg, reconcile_fn=reconcile,
                  state_path=tmp_path / "s.json")
-    assert seen == ["good"]
+    assert seen == ["bad", "good"]
     assert any(e["stage"] == "status_entry" and e["dispatch_id"] == "bad"
                for e in r["errors"])
+    assert any(c["dispatch_id"] == "bad"
+               and "abandonment deferred" in c["note"]
+               for c in r["collected"])
     assert [t["dispatch_id"] for t in r["transitions"]] == ["good"]
 
 
