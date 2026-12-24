@@ -130,6 +130,13 @@ def queue_dir():
     return _p("queue")
 
 
+def list_queue_files(pattern="*.json"):
+    qdir = queue_dir()
+    if not qdir.exists():
+        return []
+    return sorted(qdir.glob(pattern))
+
+
 def packages_dir():
     return _p("packages")
 
@@ -1489,11 +1496,13 @@ def _normalize_literal_report(text):
 
 def _literal_text_has_other_id(text, dispatch_id):
     for line in text.splitlines():
-        if _line_first_field(line) in ("unresolved", "decisions"):
+        if not line.lstrip().startswith(REPORT_MARKER):
             continue
         if "\\n" not in line:
             continue
         for seg in line.split("\\n"):
+            if _line_first_field(seg) in ("unresolved", "decisions"):
+                break
             tokens = re.findall(
                 r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
                 seg, re.IGNORECASE)
@@ -2162,6 +2171,17 @@ def _cmd_send_locked(args):
 
     hash_body = body + "\n--goal--\n" + args.goal_path if args.goal else body
     content_hash = compute_content_hash(args.project, args.base, hash_body)
+    if not args.dry_run:
+        try:
+            _, ledger_errors = read_ledger_with_errors()
+        except LedgerReadError as e:
+            print(f"SEND ERROR: ledger has read errors; refusing to send: {e}",
+                  file=sys.stderr)
+            return 1
+        if ledger_errors:
+            print("SEND ERROR: ledger has read errors; refusing to send until "
+                  "the ledger is repaired", file=sys.stderr)
+            return 1
     states = derive_states(read_ledger())
     send_mode = "steer" if steer else ("goal" if args.goal else "normal")
     hash_marker = f"hash:{content_hash[:12]}"
@@ -2444,6 +2464,16 @@ def cmd_collect(args):
     registry = load_registry()
     ledger_events, ledger_errors = read_ledger_with_errors()
     ledger_had_errors = bool(ledger_errors)
+    try:
+        queue_files = list_queue_files("*.json")
+    except Exception as e:
+        print(f"collect: ERROR: could not list queue directory: "
+              f"{type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    if queue_files and not ledger_events:
+        print(f"collect: ERROR: {len(queue_files)} queue file(s) present but "
+              "ledger file is missing or empty; cannot settle", file=sys.stderr)
+        return 1
     states = derive_states(ledger_events)
     targets = [s for s in states.values()
                if s.get("state") in ("sent", "unknown", "queued")]
@@ -2496,12 +2526,13 @@ def cmd_collect(args):
 
 
 def cmd_status(args):
-    states = derive_states(read_ledger())
+    ledger_events, ledger_errors = read_ledger_with_errors()
+    states = derive_states(ledger_events)
     open_states = {k: v for k, v in states.items()
                    if v.get("state") not in TERMINAL_STATES}
     if not open_states:
         print("status: no unfinished dispatches")
-        return 0
+        return 1 if ledger_errors else 0
     now = time.time()
     print(f"{'dispatch_id':<18} {'project':<16} {'state':<10} {'mode':<6} "
           f"{'age':<7} {'base':<10} updated")
@@ -2510,7 +2541,7 @@ def cmd_status(args):
         print(f"{st['dispatch_id']:<18} {str(st.get('project')):<16} "
               f"{str(st.get('state')):<10} {str(st.get('mode') or '-'):<6} "
               f"{age:<7} {str(st.get('base')):<10} {st.get('updated')}")
-    return 0
+    return 1 if ledger_errors else 0
 
 
 def _hash_token_search(text, hash12):
@@ -2717,9 +2748,15 @@ def _quarantine_queue_file(qf, dispatch_id, recover_event=None):
 def _recover_quarantined_dispatches():
     """Re-record applied/present/cancelled dispatches after ledger IO recovers."""
     qdir = queue_dir()
-    if not qdir.exists():
-        return [], []
-    failed_files = sorted(qdir.glob("*.json.failed"))
+    try:
+        if not qdir.exists():
+            return [], []
+        failed_files = sorted(qdir.glob("*.json.failed"))
+    except Exception as e:
+        msg = (f"could not list quarantine markers: "
+               f"{type(e).__name__}: {e}")
+        print(f"warning: {msg}", file=sys.stderr)
+        return [], [msg]
     if not failed_files:
         return [], []
     if not ledger_file_has_content():
@@ -2836,7 +2873,12 @@ def _cmd_flush_locked(args, nonblocking=False):
 
 
 def _cmd_flush_locked_inner(args):
-    qfiles = sorted(queue_dir().glob("*.json")) if queue_dir().exists() else []
+    try:
+        qfiles = list_queue_files("*.json")
+    except Exception as e:
+        print(f"flush: ERROR: could not list queue directory: "
+              f"{type(e).__name__}: {e}", file=sys.stderr)
+        return 1
     ledger_events, ledger_errors = read_ledger_with_errors()
     if ledger_errors:
         print(f"flush: held (ledger has read errors: {ledger_errors[0]})",

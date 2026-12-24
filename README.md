@@ -297,7 +297,7 @@ and a goal ending in `goal_blocked` is collected as `blocked`.
 | Code | Meaning |
 |---|---|
 | 0 | ok (accepted, duplicate detected, dry-run, collect/status/flush/watch/doctor ok) |
-| 1 | errors recorded (`watch` cycle errors in its JSON output, including ledger read errors; `collect`/`flush` ledger read errors, quarantine recovery/marker errors, and invalid/malformed queue entries held or skipped with an error, including held bad-meta entries whose dispatch is still queued) |
+| 1 | errors recorded (`watch`/`status` cycle errors in JSON/stderr, including ledger read errors; `send` refuses non-dry-run applies when the ledger has read errors; `collect`/`flush` ledger read errors, queue-listing/quarantine errors, held queue files while the ledger is missing/empty, and invalid/malformed queue entries held or skipped with an error, including held bad-meta entries whose dispatch is still queued) |
 | 2 | `--wait` timed out; the dispatch was accepted and stays `sent` |
 | 3 | configuration error (unknown project, unregistered/missing session, model mismatch, active `/goal`, doctor unreachable) |
 | 4 | queued (destination busy, `max_active` reached, or PI WEB unreachable) |

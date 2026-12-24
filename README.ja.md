@@ -265,7 +265,7 @@ summary から回収します（`goal_complete` 後は最終テキストが出�
 | コード | 意味 |
 |---|---|
 | 0 | 正常（受理・重複検出・dry-run・collect/status/flush/watch/doctor 正常） |
-| 1 | エラー記録（`watch` のサイクルエラーは JSON 出力で台帳読み取りエラー含む。`collect`/`flush` は台帳読み取りエラー、隔離回復・マーカーエラー、エラー付きで保持またはスキップした不正キュー項目、queued 状態が台帳に残る bad-meta 保持を含む） |
+| 1 | エラー記録（`watch`/`status` のエラーは JSON/stderr 出力で台帳読み取りエラー含む。`send` は読み取りエラー時に非 dry-run の適用を拒否。`collect`/`flush` は台帳読み取りエラー、キュー一覧・隔離回復・マーカーエラー、台帳不在時のキュー保持、エラー付きで保持またはスキップした不正キュー項目、queued 状態が台帳に残る bad-meta 保持を含む） |
 | 2 | `--wait` タイムアウト。dispatch 自体は受理済みで `sent` のまま |
 | 3 | 設定エラー（未知のプロジェクト、セッション未登録・不存在、モデル不一致、未完了 `/goal`、doctor 到達不可） |
 | 4 | キュー投入（宛先 busy、`max_active` 到達、PI WEB 到達不可） |

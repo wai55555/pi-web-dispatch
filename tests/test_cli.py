@@ -5333,3 +5333,90 @@ def test_watch_dry_run_ledger_fatal_does_not_write_state(env, capsys):
     data = json.loads(capsys.readouterr().out.strip())
     assert "error" in data
     assert not state.exists()
+
+
+# ---------------------------------------------------------------- review fixes 21
+def test_send_refuses_when_ledger_partially_corrupt(env, capsys):
+    pd.append_ledger("z" * 16, "demo-app", "sess-1", "queued",
+                     {"content_hash": "z" * 64, "base": "b",
+                      "type": "review-fix"})
+    with open(env["tmp"] / "ledger.jsonl", "a", encoding="utf-8") as f:
+        f.write("not json\n")
+    for extra in ([], ["steer"]):
+        args = send_args(env["body"])
+        if extra:
+            args.append("--steer")
+        assert pd.main(args) == 1
+        assert "ledger has read errors" in capsys.readouterr().err
+    assert env["fake"].apply_count == 0
+
+
+def test_collect_and_watch_surface_queue_files_without_ledger(env, capsys):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{'a' * 16}.json").write_text("{}", encoding="utf-8")
+    assert pd.main(["collect"]) == 1
+    assert "queue file(s) present but ledger file" in capsys.readouterr().err
+    assert pd.main(["watch"]) == 1
+    out = capsys.readouterr().out
+    data = json.loads(
+        [l for l in out.splitlines() if l.startswith("{")][-1])
+    assert any(e["stage"] == "queue" for e in data["errors"])
+
+
+def test_watch_huge_seed_cutoff_is_invalid_state(env, capsys):
+    pd.append_ledger("a" * 16, "demo-app", "sess-1", "cancelled", {})
+    state = env["tmp"] / "watch_state.json"
+    text = ('{"notified": [], "last_collect": {}, "seed_pending": true, '
+            '"seed_cutoff": ' + str(10 ** 400) + '}')
+    state.write_text(text, encoding="utf-8")
+    assert pd.main(["watch"]) == 1
+    data = json.loads(
+        [l for l in capsys.readouterr().out.splitlines()
+         if l.startswith("{")][-1])
+    assert any(e["stage"] == "watch_state" for e in data["errors"])
+    assert state.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.parametrize("cmd", ["collect", "flush"])
+def test_queue_glob_error_unified_nonzero(env, capsys, monkeypatch, cmd):
+    class BadQueue:
+        def exists(self):
+            return True
+        def mkdir(self, *a, **kw):
+            return None
+        def glob(self, pattern):
+            raise OSError("permission denied")
+    monkeypatch.setattr(pd, "queue_dir", lambda: BadQueue())
+    assert pd.main([cmd]) == 1
+    err = capsys.readouterr().err
+    assert "could not list" in err and "Traceback" not in err
+
+
+def test_status_returns_nonzero_on_partial_ledger_errors(env, capsys):
+    ledger = env["tmp"] / "ledger.jsonl"
+    ledger.write_text(
+        json.dumps({"dispatch_id": "a" * 16, "project": "demo-app",
+                    "session": "sess-1", "event": "cancelled",
+                    "detail": {}}) + "\nnot json\n", encoding="utf-8")
+    assert pd.main(["status"]) == 1
+    err = capsys.readouterr().err
+    assert "ledger warning" in err
+
+
+def test_parse_report_literal_unresolved_other_id_allowed():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    text = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+            f"commits: abc\\nunresolved: waiting id:{other}")
+    rep = pd.parse_report(text, did)
+    assert rep is not None and rep["status"] == "done"
+    assert other in rep["unresolved"]
+
+
+def test_parse_report_literal_block_outside_prose_other_id_allowed():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    text = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\ncommits: abc\n"
+            f"[pi-dispatch-report] id:{did}\nnote id:{other}")
+    rep = pd.parse_report(text, did)
+    assert rep is not None and rep["status"] == "done"

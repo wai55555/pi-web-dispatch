@@ -150,7 +150,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after a post-hook state-save failure (at-least-once), preserves
   deferred order on invalid hook cycles, uses ASCII-safe JSON for ledger and
   watch state, and aligns closing-marker adjacency/suffix-own-id parsing and
-  literal-segment normalization/drop semantics with docs. Parser ownership rules: any other-dispatch id token on the marker
+  literal-segment normalization/drop semantics with docs. Non-dry-run send
+  (including steer) refuses to apply when the ledger has read errors; status
+  exits non-zero on ledger errors; collect/watch surface held queue files when
+  the ledger is missing/empty; collect/flush wrap queue glob/listing errors as
+  unified non-zero errors; huge seed_cutoff integers are invalid state; and
+  literal other-id fallback scanning is limited to report-marker segments and
+  exempts unresolved/decisions and prose outside the block. Parser ownership rules: any other-dispatch id token on the marker
   line, in the bounded preceding region (up to 5 lines), on internal
   non-field lines, or on the closing marker blocks the block; field-line
   values remain ignored (documented asymmetry); literal prefixed dedicated

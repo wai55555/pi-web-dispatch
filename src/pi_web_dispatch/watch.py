@@ -99,15 +99,20 @@ def _ledger_ready():
         return False
 
 
+def _finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
 def _seed_eligible(st, cutoff):
     st_ts = st.get("state_ts")
     return (st.get("state") in WATCH_TERMINAL
-            and isinstance(cutoff, (int, float))
-            and not isinstance(cutoff, bool)
-            and math.isfinite(cutoff)
-            and isinstance(st_ts, (int, float))
-            and not isinstance(st_ts, bool)
-            and math.isfinite(st_ts)
+            and _finite_number(cutoff)
+            and _finite_number(st_ts)
             and st_ts + 1 <= cutoff)
 
 
@@ -151,7 +156,7 @@ def _load_watch_state(path):
             or (seed_cutoff is not None
                 and not isinstance(seed_cutoff, (int, float))):
         return "invalid", "watch state seed_cutoff must be numeric or null"
-    if seed_cutoff is not None and not math.isfinite(seed_cutoff):
+    if seed_cutoff is not None and not _finite_number(seed_cutoff):
         return "invalid", "watch state seed_cutoff must be finite"
     if seed_pending and seed_cutoff is None:
         return "invalid", "watch state seed_pending requires seed_cutoff"
@@ -321,6 +326,17 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
     queued = sum(1 for s in before.values() if s.get("state") == "queued")
     result = {"queued": queued, "flushed": False, "collected": [],
               "transitions": [], "dry_run": dry_run, "errors": []}
+    if using_default_states and (ledger_fatal or not snapshot_ready):
+        try:
+            qdir = pd.queue_dir()
+            queue_files = sorted(qdir.glob("*.json")) if qdir.exists() else []
+        except Exception as e:
+            queue_files = []
+            _add_error(result, "queue", exc=e)
+        if queue_files:
+            _add_error(result, "queue",
+                       error=f"{len(queue_files)} queue file(s) present but "
+                       "ledger file is missing or empty; queue held")
     state_path = Path(state_path or _state_path())
     if ledger_fatal:
         result["error"] = ledger_fatal

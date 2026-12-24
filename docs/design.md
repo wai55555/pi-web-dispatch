@@ -156,8 +156,11 @@ literal segment is token-scanned for other ids (blocking the block, even
 when the segment also parses as a field line) and, if it matches a field
 line, updates that field; non-field literal continuation segments are
 scanned and then discarded rather than appended to the value. The
-literal-newline normalization fallback applies the same other-id rejection,
-so a normalized field line cannot bypass the literal scan. A
+literal-newline normalization fallback applies the same other-id rejection
+only to segments of report-marker lines and stops at an
+`unresolved`/`decisions` segment (free-text consumes the rest), so prose
+outside the block and other ids in free-text values do not invalidate an
+otherwise valid literal report. A
 closing marker line with any other-id token blocks the block; otherwise its
 own id may validate the preceding block. Only physically consecutive pure
 closing markers (blank lines allowed; any nonblank line such as prose ends
@@ -325,16 +328,22 @@ than the cutoff, since ledger timestamps are second-granularity) are
 seeded, so terminals in the ambiguous same-second or later region are
 replayed rather than lost (`--dry-run` applies the same rule without
 writing state). Validation rejects `seed_pending` states with missing or
-non-finite `seed_cutoff` instead of guessing; when an initial ledger
+non-finite `seed_cutoff` (including integers too large for `math.isfinite`)
+instead of guessing; when an initial ledger
 read error/fatal error occurs with no state file, watch still saves
 `seed_pending` plus a cutoff so recovery does not replay or lose history.
 When the ledger has partial read errors (including errors appearing in the
 mid-cycle current/after re-reads), watch/collect refuse new state
 transitions, suppress notifications and state persistence, and surface
-non-zero errors; `collect` returns non-zero for ledger errors even with no
-targets, `--dry-run` suppresses its preview and records
-`preview_deferred`, and throttle state is simply not persisted while ledger
-errors persist (accepted tradeoff). `append_ledger_if_current` raises so no
+non-zero errors; non-dry-run `send` (including `--steer`) refuses to apply
+before preflight when the ledger has read errors, `collect` returns non-zero
+for ledger errors even with no targets, `status` returns non-zero on ledger
+errors, `--dry-run` suppresses its preview and records `preview_deferred`,
+and throttle state is simply not persisted while ledger errors persist
+(accepted tradeoff). When the ledger file is missing/empty while queue files
+exist, `collect` and `watch` surface an explicit held-queue error instead of
+silently idling; queue directory listing/glob errors in collect/flush are
+caught and reported as unified non-zero errors rather than tracebacks. `append_ledger_if_current` raises so no
 transition is appended; all-invalid ledgers and IO/decoding failures surface
 a unified ledger error instead of a traceback. Quarantine recovery is
 deferred with an error while the ledger file is missing, empty, or has read
