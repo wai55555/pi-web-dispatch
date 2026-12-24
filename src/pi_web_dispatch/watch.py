@@ -58,7 +58,6 @@ frees and replies are collected without an agent polling.
   keep stdout/stderr open can be reported as timed out and retried every
   cycle even after the hook process itself exited successfully.
 """
-import fcntl
 import inspect
 import io
 import json
@@ -250,17 +249,22 @@ def _run_on_terminal(cmd, payload, timeout=None):
     try:
         out, err = proc.communicate(input=payload, timeout=timeout)
     except subprocess.TimeoutExpired:
+        kill_failed = False
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             try:
                 proc.kill()
             except Exception:
-                pass
+                kill_failed = True
         try:
             out, err = proc.communicate(timeout=5)
         except Exception:
             out, err = "", ""
+        if kill_failed:
+            note = ("hook process could not be killed or reaped; it may "
+                    "still be running")
+            err = (err + "\n" + note) if err else note
         raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
@@ -820,18 +824,23 @@ def run_cycle(dry_run=False, on_terminal=None):
     try:
         pd._ensure_dirs()
         lock_path = pd.locks_dir() / "watch.lock"
-        with open(lock_path, "a+") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return {"skipped": "locked",
-                        "warning": "another watch cycle is running; "
-                                   "flush/collect deferred",
-                        "transitions": []}
+        try:
+            ctx = pd._writer_lock(lock_path, nonblocking=True)
+            ctx.__enter__()
+        except BlockingIOError:
+            return {"skipped": "locked",
+                    "warning": "another watch cycle is running; "
+                               "flush/collect deferred",
+                    "transitions": []}
+        try:
             try:
                 return cycle(dry_run=dry_run, on_terminal=on_terminal)
             except Exception as e:
                 return {"error": f"{type(e).__name__}: {e}",
                         "transitions": []}
+        finally:
+            ctx.__exit__(None, None, None)
+    except pd.LockPathError as e:
+        return {"error": f"LOCK ERROR: {e}", "transitions": []}
     except Exception as e:
         return {"error": f"{type(e).__name__}: {e}", "transitions": []}

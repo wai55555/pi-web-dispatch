@@ -269,11 +269,12 @@ contention/appearance/open failure surfaced as a deferred check (including
 queue counts) and an empty queue returning immediately. Orphan scanning
 retries once for a concurrent torn append, treats non-regular lock paths and
 lock-open/flock failures as dedicated deferred checks (writer locks also
-verify the regular-file/inode identity), and re-lists the queue
+verify the no-follow regular-file/inode identity, including watch.lock), and re-lists the queue
 on lock failure so an emptied queue returns cleanly. `send` rechecks ledger
 errors just before queueing/applying (including after `--save-first` waits),
-captures the history baseline at the initial ledger gate (history created and
-removed entirely while the gate baseline was empty is outside this guard), and checks the queue
+captures the ledger inode/content-prefix snapshot at the initial ledger gate
+(history created and removed entirely while the gate baseline was empty is
+outside this guard), detects deletion/recreation/truncation, and checks the queue
 ledger append under the ledger lock, so a ledger corrupted during apply or
 append cannot be extended with a successful-looking record; if a previously
 populated ledger vanishes during the operation, the record is refused

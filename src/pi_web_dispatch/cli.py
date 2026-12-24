@@ -140,7 +140,7 @@ def list_queue_files(pattern="*.json"):
 
 def _open_lock_file(path, create=True):
     flags = ((os.O_RDWR | os.O_CREAT) if create else os.O_RDONLY)
-    flags |= getattr(os, "O_NONBLOCK", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(path, flags, 0o600)
     except FileNotFoundError:
@@ -279,6 +279,12 @@ def scan_queue_files(states=None):
             return [], [], None
         held = (getattr(_send_lock_state, "depth", 0) > 0
                 and getattr(_send_lock_state, "lf", None) is not None)
+        if held:
+            try:
+                _verify_lock_identity(
+                    _send_lock_state.lf, locks_dir() / "send.lock")
+            except LockPathError as e:
+                raise SendLockError(str(e)) from e
         lock_ctx = (contextlib.nullcontext(True) if held
                     else _readonly_send_lock())
         with lock_ctx as locked:
@@ -291,22 +297,44 @@ def scan_queue_files(states=None):
             if not qfiles:
                 return [], [], None
             if not held and not locked and send_lock_present():
+                latest = _safe_queue_files()
+                if latest is not None:
+                    qfiles = latest
+                    if not qfiles:
+                        return [], [], None
                 return qfiles, [], (
                     f"{len(qfiles)} queue file(s) present but send lock "
                     "appeared during scan; orphan queue check deferred")
+            def scan_read():
+                try:
+                    return read_ledger_with_errors()
+                except BlockingIOError as e:
+                    raise RuntimeError(
+                        f"could not read ledger: {type(e).__name__}: {e}"
+                    ) from e
             try:
-                events, errors = read_ledger_with_errors()
+                events, errors = scan_read()
             except LedgerReadError:
                 time.sleep(0.01)
-                events, errors = read_ledger_with_errors()
+                events, errors = scan_read()
             if errors:
                 time.sleep(0.01)
-                events, errors = read_ledger_with_errors()
+                events, errors = scan_read()
             if errors:
+                latest = _safe_queue_files()
+                if latest is not None:
+                    qfiles = latest
+                    if not qfiles:
+                        return [], [], None
                 return qfiles, [], (
                     f"{len(qfiles)} queue file(s) present but ledger has "
                     "read errors; orphan queue check deferred")
             if not held and not locked and send_lock_present():
+                latest = _safe_queue_files()
+                if latest is not None:
+                    qfiles = latest
+                    if not qfiles:
+                        return [], [], None
                 return qfiles, [], (
                     f"{len(qfiles)} queue file(s) present but send lock "
                     "appeared during scan; orphan queue check deferred")
@@ -492,7 +520,7 @@ def append_ledger(dispatch_id, project, session, event, detail=None):
 
 
 def append_ledger_if_clean(dispatch_id, project, session, event, detail=None,
-                           require_history=False):
+                           require_history=False, history_snapshot=None):
     """Append under the ledger lock only when the ledger has no read errors.
 
     require_history makes a ledger that existed with content before an
@@ -500,6 +528,10 @@ def append_ledger_if_clean(dispatch_id, project, session, event, detail=None,
     instead of silently starting a new ledger with only this record.
     """
     with _ledger_lock():
+        if history_snapshot is not None \
+                and not _ledger_snapshot_matches(history_snapshot):
+            raise LedgerReadError(
+                "ledger file was replaced or truncated during the operation")
         if require_history and not ledger_file_has_content():
             raise LedgerReadError(
                 "ledger file vanished or emptied during the operation")
@@ -512,13 +544,18 @@ def append_ledger_if_clean(dispatch_id, project, session, event, detail=None,
 
 
 def append_ledger_if_current(dispatch_id, project, session, event, detail,
-                             expected_states, require_history=False):
+                             expected_states, require_history=False,
+                             history_snapshot=None):
     """Append only if the dispatch is still in one of expected_states.
 
     Guards against two concurrent runs settling the same dispatch.
     Returns True if appended.
     """
     with _ledger_lock():
+        if history_snapshot is not None \
+                and not _ledger_snapshot_matches(history_snapshot):
+            raise LedgerReadError(
+                "ledger file was replaced or truncated during the operation")
         if require_history and not ledger_file_has_content():
             raise LedgerReadError(
                 "ledger file vanished or emptied during the operation")
@@ -527,7 +564,7 @@ def append_ledger_if_current(dispatch_id, project, session, event, detail,
             raise LedgerReadError(
                 "ledger has read errors; refusing state transition")
         cur = derive_states(events).get(dispatch_id, {}).get("state")
-        if require_history and cur is None:
+        if cur is None and None not in expected_states:
             raise LedgerReadError(
                 "ledger record disappeared or was replaced during the "
                 "operation")
@@ -535,6 +572,46 @@ def append_ledger_if_current(dispatch_id, project, session, event, detail,
             return False
         _append_ledger_unlocked(dispatch_id, project, session, event, detail)
         return True
+
+
+def ledger_snapshot():
+    """Capture ledger identity/content prefix for append-time verification.
+
+    Returns None when the ledger is absent or whitespace-only (the accepted
+    empty-baseline window). Concurrent appends are allowed when the captured
+    prefix is unchanged; deletion/recreation or truncation is detected.
+    """
+    p = ledger_path()
+    try:
+        if not p.exists():
+            return None
+        data = p.read_bytes()
+        if not data.strip():
+            return None
+        st = p.stat()
+    except OSError as e:
+        raise LedgerReadError(
+            f"could not read ledger: {type(e).__name__}: {e}") from e
+    return {"dev": st.st_dev, "ino": st.st_ino, "size": len(data),
+            "sha": hashlib.sha256(data).hexdigest()}
+
+
+def _ledger_snapshot_matches(snapshot):
+    p = ledger_path()
+    try:
+        if not p.exists():
+            return False
+        st = p.stat()
+        if (st.st_dev, st.st_ino) != (snapshot["dev"], snapshot["ino"]):
+            return False
+        if st.st_size < snapshot["size"]:
+            return False
+        with open(p, "rb") as f:
+            prefix = f.read(snapshot["size"])
+    except OSError as e:
+        raise LedgerReadError(
+            f"could not verify ledger: {type(e).__name__}: {e}") from e
+    return hashlib.sha256(prefix).hexdigest() == snapshot["sha"]
 
 
 def ledger_file_has_content():
@@ -1161,17 +1238,20 @@ def _sanitize_queue_extra(extra, strict=False):
     return out
 
 
-def queue_package(dispatch_id, project_key, proj, dtype, base, content_hash, package_text, reason, extra=None, require_history=None):
+def queue_package(dispatch_id, project_key, proj, dtype, base, content_hash, package_text, reason, extra=None, require_history=None, history_snapshot=None):
     """Store a package in the queue and record "queued" in the ledger."""
     if not _valid_dispatch_id(dispatch_id):
         raise ValueError("invalid dispatch id")
-    if require_history is None:
+    if history_snapshot is None:
         try:
-            started_with_history = ledger_file_has_content()
+            history_snapshot = ledger_snapshot()
         except LedgerReadError:
-            started_with_history = True
+            history_snapshot = None
+    if require_history is None:
+        started_with_history = history_snapshot is not None
     else:
-        started_with_history = bool(require_history)
+        started_with_history = bool(require_history) \
+            or history_snapshot is not None
     _ensure_dirs()
     pkg_path = packages_dir() / f"{dispatch_id}.txt"
     if pkg_path.is_symlink():
@@ -1192,7 +1272,8 @@ def queue_package(dispatch_id, project_key, proj, dtype, base, content_hash, pac
             dispatch_id, project_key, proj.get("session"), "queued",
             {**safe_extra, "content_hash": content_hash,
              "base": base, "type": dtype, "reason": reason},
-            require_history=started_with_history)
+            require_history=started_with_history,
+            history_snapshot=history_snapshot)
     except Exception:
         try:
             meta_path.unlink(missing_ok=True)
@@ -1208,7 +1289,8 @@ def queue_package(dispatch_id, project_key, proj, dtype, base, content_hash, pac
 
 def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_text,
             extra=None, streaming_behavior=None, event="sent",
-            expected_states=None, require_history=None):
+            expected_states=None, require_history=None,
+            history_snapshot=None):
     """Actually send, assuming preflight passed. Returns event | "unknown" |
     "state-changed" (when expected_states no longer matches after apply)."""
     if not _valid_dispatch_id(dispatch_id):
@@ -1218,13 +1300,16 @@ def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_t
     pkg_target = packages_dir() / f"{dispatch_id}.txt"
     if pkg_target.is_symlink():
         raise ValueError("package path is a symlink")
-    if require_history is None:
+    if history_snapshot is None:
         try:
-            started_with_history = ledger_file_has_content()
+            history_snapshot = ledger_snapshot()
         except LedgerReadError:
-            started_with_history = True
+            history_snapshot = None
+    if require_history is None:
+        started_with_history = history_snapshot is not None
     else:
-        started_with_history = bool(require_history)
+        started_with_history = bool(require_history) \
+            or history_snapshot is not None
     outcome = apply_message(proj["session"], proj["cwd"], package_text,
                             streaming_behavior=streaming_behavior)
     if outcome == "applied":
@@ -1242,12 +1327,14 @@ def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_t
                 if not append_ledger_if_current(
                         dispatch_id, project_key, proj["session"], event,
                         detail, expected_states=expected_states,
-                        require_history=started_with_history):
+                        require_history=started_with_history,
+                        history_snapshot=history_snapshot):
                     return "state-changed"
             else:
                 append_ledger_if_clean(
                     dispatch_id, project_key, proj["session"], event,
-                    detail, require_history=started_with_history)
+                    detail, require_history=started_with_history,
+                    history_snapshot=history_snapshot)
         except Exception as e:
             print(f"ERROR: dispatch {dispatch_id} was applied but could not "
                   f"be recorded in the ledger: {type(e).__name__}: {e}",
@@ -1262,12 +1349,14 @@ def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_t
             if not append_ledger_if_current(
                     dispatch_id, project_key, proj["session"], "unknown",
                     detail, expected_states=expected_states,
-                    require_history=started_with_history):
+                    require_history=started_with_history,
+                    history_snapshot=history_snapshot):
                 return "state-changed"
         else:
             append_ledger_if_clean(
                 dispatch_id, project_key, proj["session"], "unknown", detail,
-                require_history=started_with_history)
+                require_history=started_with_history,
+                history_snapshot=history_snapshot)
     except Exception as e:
         print(f"ERROR: dispatch {dispatch_id} apply outcome unknown and "
               f"could not be recorded in the ledger: "
@@ -1881,9 +1970,13 @@ def parse_report(text, dispatch_id):
         value = report.get(key)
         if isinstance(value, str):
             m = re.search(
-                r"\\n[^\n]{0,200}?\[pi-dispatch-report\]", value)
+                r"\\n(?:(?!\\n).){0,200}?\[pi-dispatch-report\]", value)
             if m:
                 report[key] = value[:m.start()]
+            elif REPORT_MARKER in value and "\\n" in value:
+                # A literal next block beyond the supported prefix would
+                # otherwise promote its fields into this report.
+                return None
     guard_lines = []
     _, direct_line = _parse_report_text(text, dispatch_id,
                                         return_line=True)
@@ -2464,6 +2557,25 @@ _send_lock_state = threading.local()
 def _send_lock(nonblocking=False):
     depth = getattr(_send_lock_state, "depth", 0)
     if depth:
+        cur = getattr(_send_lock_state, "lf", None)
+        if cur is None:
+            # Intentionally suspended (e.g. --wait): a nested command must
+            # acquire a real temporary lock rather than believing it is held.
+            lf = _acquire_lock_file(locks_dir() / "send.lock",
+                                    nonblocking=nonblocking)
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(lf, fcntl.LOCK_UN)
+                finally:
+                    lf.close()
+            return
+        try:
+            _verify_lock_identity(cur, locks_dir() / "send.lock")
+        except LockPathError:
+            _send_lock_state.depth = 0
+            raise
         _send_lock_state.depth = depth + 1
         try:
             yield
@@ -2492,6 +2604,8 @@ def _send_lock(nonblocking=False):
 def _send_lock_suspended():
     lf = getattr(_send_lock_state, "lf", None)
     if lf is None:
+        _send_lock_state.depth = 0
+        _send_lock_state.lf = None
         yield
         return
     fcntl.flock(lf, fcntl.LOCK_UN)
@@ -2500,9 +2614,14 @@ def _send_lock_suspended():
     try:
         yield
     finally:
-        _ensure_dirs()
-        newlf = _acquire_lock_file(locks_dir() / "send.lock")
-        _send_lock_state.lf = newlf
+        try:
+            _ensure_dirs()
+            newlf = _acquire_lock_file(locks_dir() / "send.lock")
+            _send_lock_state.lf = newlf
+        except Exception:
+            _send_lock_state.lf = None
+            _send_lock_state.depth = 0
+            raise
 
 
 def cmd_send(args):
@@ -2577,9 +2696,10 @@ def _cmd_send_locked(args):
     if not ledger_gate():
         return 1
     try:
-        send_started_with_history = ledger_file_has_content()
+        send_history_snapshot = ledger_snapshot()
     except LedgerReadError:
-        send_started_with_history = True
+        send_history_snapshot = None
+    send_started_with_history = send_history_snapshot is not None
     states = derive_states(read_ledger())
     send_mode = "steer" if steer else ("goal" if args.goal else "normal")
     hash_marker = f"hash:{content_hash[:12]}"
@@ -2726,7 +2846,8 @@ def _cmd_send_locked(args):
         queue_package(dispatch_id, args.project, proj, args.type, args.base,
                       content_hash, package_text,
                       f"could not verify session messages: {e}", extra,
-                      require_history=send_started_with_history)
+                      require_history=send_started_with_history,
+                      history_snapshot=send_history_snapshot)
         print(f"QUEUED: dispatch {dispatch_id} queued "
               "(could not verify session messages)")
         return 4
@@ -2780,7 +2901,8 @@ def _cmd_send_locked(args):
         result = deliver(dispatch_id, args.project, proj, args.type, args.base,
                          content_hash, package_text, extra,
                          streaming_behavior="steer", event="steered",
-                         require_history=send_started_with_history)
+                         require_history=send_started_with_history,
+                      history_snapshot=send_history_snapshot)
         if result in ("record-failed", "record-failed-applied",
                       "record-failed-unknown"):
             print(f"ERROR: steer dispatch {dispatch_id} was applied but could "
@@ -2803,7 +2925,8 @@ def _cmd_send_locked(args):
             return 1
         queue_package(dispatch_id, args.project, proj, args.type, args.base,
                       content_hash, package_text, f"pi-web unreachable: {e}",
-                      extra, require_history=send_started_with_history)
+                      extra, require_history=send_started_with_history,
+                      history_snapshot=send_history_snapshot)
         print(f"QUEUED: dispatch {dispatch_id} queued (pi-web unreachable)")
         return 4
     if outcome in ("missing", "model-mismatch"):
@@ -2825,7 +2948,8 @@ def _cmd_send_locked(args):
             queue_package(dispatch_id, args.project, proj, args.type, args.base,
                           content_hash, package_text,
                           f"pi-web unreachable: {e}", extra,
-                          require_history=send_started_with_history)
+                          require_history=send_started_with_history,
+                      history_snapshot=send_history_snapshot)
             print(f"QUEUED: dispatch {dispatch_id} queued (pi-web unreachable)")
             return 4
         if outcome in ("missing", "model-mismatch"):
@@ -2838,7 +2962,8 @@ def _cmd_send_locked(args):
             return 1
         queue_package(dispatch_id, args.project, proj, args.type, args.base,
                       content_hash, package_text, reason, extra,
-                      require_history=send_started_with_history)
+                      require_history=send_started_with_history,
+                      history_snapshot=send_history_snapshot)
         print(f"QUEUED: dispatch {dispatch_id} queued ({reason})")
         return 4
 
@@ -2846,7 +2971,8 @@ def _cmd_send_locked(args):
         return 1
     result = deliver(dispatch_id, args.project, proj, args.type, args.base,
                      content_hash, package_text, extra,
-                     require_history=send_started_with_history)
+                     require_history=send_started_with_history,
+                      history_snapshot=send_history_snapshot)
     if result in ("record-failed", "record-failed-applied",
                   "record-failed-unknown"):
         print(f"ERROR: dispatch {dispatch_id} was applied but could not be "
@@ -3136,9 +3262,14 @@ def _cancel_duplicate_queue_entry(qf, did, meta,
     ok = False
     try:
         cur = derive_states(read_ledger()).get(did, {}).get("state")
-        if cur is None or cur in ("cancelled", "closed", "abandoned",
-                                  "steered", "sent", "replied", "verified",
-                                  "blocked"):
+        if cur is None:
+            print(f"flush: ERROR: duplicate cancellation for {did} has no "
+                  "ledger record; leaving queue for inspection",
+                  file=sys.stderr)
+            return False
+        if cur in ("cancelled", "closed", "abandoned",
+                   "steered", "sent", "replied", "verified",
+                   "blocked"):
             ok = True
         else:
             ok = append_ledger_if_current(
@@ -3262,7 +3393,13 @@ def _recover_quarantined_dispatches():
             errors.append(msg)
             continue
         st = states.get(did)
-        if not st or st.get("state") != "queued":
+        if st is None:
+            msg = (f"quarantine marker {failed.name} has no ledger record; "
+                   "leaving for inspection")
+            print(f"warning: {msg}", file=sys.stderr)
+            errors.append(msg)
+            continue
+        if st.get("state") != "queued":
             try:
                 failed.unlink(missing_ok=True)
             except Exception as e:
@@ -3714,12 +3851,13 @@ def _cmd_flush_locked_inner(args):
                     flush_had_error = True
             continue
         try:
-            flush_history = ledger_file_has_content()
+            flush_history_snapshot = ledger_snapshot()
         except LedgerReadError as e:
             print(f"flush: {meta['dispatch_id']} held (ledger unreadable "
                   f"before send: {e})", file=sys.stderr)
             flush_had_error = True
             continue
+        flush_history = flush_history_snapshot is not None
         if not flush_history:
             print(f"flush: {meta['dispatch_id']} held (ledger disappeared "
                   "before send)", file=sys.stderr)
@@ -3778,7 +3916,8 @@ def _cmd_flush_locked_inner(args):
                             {**(meta.get("extra") or {}),
                              "content_hash": meta["content_hash"],
                              "base": meta["base"], "type": meta["type"]},
-                            expected_states=("queued",))
+                            expected_states=("queued",),
+                            history_snapshot=flush_history_snapshot)
                     except Exception:
                         appended = False
                     if not appended:
@@ -3826,7 +3965,8 @@ def _cmd_flush_locked_inner(args):
                              meta["type"], meta["base"], meta["content_hash"],
                              package_text, meta.get("extra") or {},
                              expected_states=("queued",),
-                             require_history=flush_history)
+                             require_history=flush_history,
+                             history_snapshot=flush_history_snapshot)
         except Exception as e:
             print(f"flush: ERROR: {meta['dispatch_id']} deliver failed: "
                   f"{type(e).__name__}: {e}", file=sys.stderr)
@@ -3843,7 +3983,8 @@ def _cmd_flush_locked_inner(args):
                      "content_hash": meta["content_hash"],
                      "base": meta["base"], "type": meta["type"],
                      "recovered_from_record_failed": True},
-                    expected_states=("queued",))
+                    expected_states=("queued",),
+                    history_snapshot=flush_history_snapshot)
             except Exception:
                 recovered = False
             if recovered:

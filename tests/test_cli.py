@@ -6331,3 +6331,198 @@ def test_scan_send_lock_present_permission_error(env, monkeypatch):
     monkeypatch.setattr(Path, "exists", denied)
     qfiles, orphans, error = pd.scan_queue_files({})
     assert qfiles and "could not check send lock" in error
+
+
+@pytest.mark.parametrize("abandoned", [False, True])
+def test_collect_ledger_recreated_loses_record(env, monkeypatch, capsys,
+                                               abandoned):
+    did = _seed_sent(env)
+    if abandoned:
+        env["fake"].messages["sess-1"] = _dispatch_msgs(did=did)
+    else:
+        env["fake"].messages["sess-1"] = [
+            _msg("user", f"[pi-dispatch] id:{did} type:review-fix"),
+            _msg("assistant", REPORT.format(did=did))]
+    env["fake"].statuses["sess-1"] = _idle_status()
+    real = pd.append_ledger_if_current
+    def replace_then_append(*a, **kw):
+        (env["tmp"] / "ledger.jsonl").unlink()
+        pd.append_ledger("z" * 16, "demo-app", "sess-1", "cancelled", {})
+        return real(*a, **kw)
+    monkeypatch.setattr(pd, "append_ledger_if_current", replace_then_append)
+    assert pd.main(["collect"]) == 1
+    states = pd.derive_states(pd.read_ledger())
+    assert did not in states and "z" * 16 in states
+
+
+def test_send_ledger_recreated_after_gate_is_record_failed(env, monkeypatch,
+                                                           capsys):
+    pd.append_ledger("z" * 16, "demo-app", "sess-1", "cancelled", {})
+    def replace_during_apply(*a, **kw):
+        (env["tmp"] / "ledger.jsonl").unlink()
+        pd.append_ledger("y" * 16, "demo-app", "sess-1", "cancelled", {})
+        return "applied"
+    monkeypatch.setattr(pd, "apply_message", replace_during_apply)
+    assert pd.main(send_args(env["body"])) == 5
+    states = pd.derive_states(pd.read_ledger())
+    assert "y" * 16 in states and len(states) == 1
+    assert "could not be recorded" in capsys.readouterr().err
+
+
+def test_queue_ledger_recreated_during_append_is_refused(env, monkeypatch,
+                                                         capsys):
+    pd.append_ledger("z" * 16, "demo-app", "sess-1", "cancelled", {})
+    env["fake"].statuses["sess-1"] = _idle_status(isStreaming=True,
+                                                  pendingMessageCount=1)
+    real = pd.append_ledger_if_clean
+    def replace_then_append(*a, **kw):
+        (env["tmp"] / "ledger.jsonl").unlink()
+        pd.append_ledger("y" * 16, "demo-app", "sess-1", "cancelled", {})
+        return real(*a, **kw)
+    monkeypatch.setattr(pd, "append_ledger_if_clean", replace_then_append)
+    assert pd.main(send_args(env["body"])) == 1
+    assert pd.list_queue_files("*.json") == []
+    states = pd.derive_states(pd.read_ledger())
+    assert "y" * 16 in states and len(states) == 1
+
+
+def test_free_text_prefix_201_rejects_other_block_fields():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    for field in ("decisions", "unresolved"):
+        text = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                f"{field}: x\\n" + ("A" * 200)
+                + f" [pi-dispatch-report] id:{other}\\nstatus: blocked\\n"
+                "commits: evil")
+        assert pd.parse_report(text, did) is None
+        ok = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+              f"{field}: x\\n" + ("A" * 199)
+              + f" [pi-dispatch-report] id:{other}\\nstatus: blocked")
+        rep = pd.parse_report(ok, did)
+        assert rep is not None and rep["status"] == "done" and rep[field] == "x"
+
+
+def test_free_text_multisegment_value_preserved_before_prefixed_marker():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    for field in ("decisions", "unresolved"):
+        text = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                f"{field}: first\\nsecond line\\nDone: "
+                f"[pi-dispatch-report] id:{other}\\nstatus: blocked")
+        rep = pd.parse_report(text, did)
+        assert rep is not None
+        assert rep[field] == "first\\nsecond line"
+
+
+def test_watch_lock_fifo_returns_unified_error(env, capsys):
+    import os
+    locks = pd.locks_dir(); locks.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(locks / "watch.lock")
+    assert pd.main(["watch"]) == 1
+    data = json.loads(capsys.readouterr().out.strip())
+    assert "LOCK ERROR" in data["error"]
+
+
+def test_suspended_send_lock_reacquire_failure_resets_state(env, monkeypatch):
+    with pd._send_lock():
+        def fail(*a, **kw):
+            raise OSError("reacquire failed")
+        monkeypatch.setattr(pd, "_acquire_lock_file", fail)
+        with pytest.raises(OSError):
+            with pd._send_lock_suspended():
+                pass
+    assert pd._send_lock_state.depth == 0
+    assert pd._send_lock_state.lf is None
+
+
+def test_scan_ledger_blocking_io_not_lock_busy(env, monkeypatch):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{'a' * 16}.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(pd, "read_ledger_with_errors",
+                        lambda: (_ for _ in ()).throw(
+                            BlockingIOError("ledger blocking")))
+    qfiles, orphans, error = pd.scan_queue_files({})
+    assert "send lock busy" not in error and "ledger blocking" in error
+
+
+def test_scan_flock_nonblocking_oserror_is_dedicated(env, monkeypatch):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{'a' * 16}.json").write_text("{}", encoding="utf-8")
+    lock_path = pd.locks_dir() / "send.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_text("", encoding="utf-8")
+    monkeypatch.setattr(pd.fcntl, "flock",
+                        lambda *a, **kw: (_ for _ in ()).throw(
+                            OSError("EINVAL")))
+    qfiles, orphans, error = pd.scan_queue_files({})
+    assert "could not lock send lock" in error
+
+
+def test_scan_held_lock_replacement_detected(env):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{'a' * 16}.json").write_text("{}", encoding="utf-8")
+    with pd._send_lock():
+        lock_path = pd.locks_dir() / "send.lock"
+        lock_path.unlink()
+        lock_path.write_text("replacement", encoding="utf-8")
+        qfiles, orphans, error = pd.scan_queue_files({})
+    assert "replaced while locked" in error
+
+
+def test_lock_symlink_rejected(env):
+    locks = pd.locks_dir(); locks.mkdir(parents=True, exist_ok=True)
+    target = locks / "real.lock"
+    target.write_text("", encoding="utf-8")
+    (locks / "send.lock").symlink_to(target)
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{'a' * 16}.json").write_text("{}", encoding="utf-8")
+    qfiles, orphans, error = pd.scan_queue_files({})
+    assert "could not open lock file" in error or "Too many levels" in error
+
+
+def test_quarantine_marker_without_record_is_kept_and_surfaced(env, capsys):
+    pd.append_ledger("z" * 16, "demo-app", "sess-1", "cancelled", {})
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    marker = qdir / f"{'a' * 16}.json.failed"
+    marker.write_text(json.dumps({"dispatch_id": "a" * 16,
+                                  "recover_event": "sent"}),
+                      encoding="utf-8")
+    assert pd.main(["collect"]) == 1
+    assert marker.exists()
+    assert "no ledger record" in capsys.readouterr().err
+
+
+def test_cancel_duplicate_without_record_keeps_queue(env, capsys):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    did = "a" * 16
+    qf = qdir / f"{did}.json"
+    qf.write_text("{}", encoding="utf-8")
+    pd.append_ledger("z" * 16, "demo-app", "sess-1", "cancelled", {})
+    meta = {"project": "demo-app", "session": "sess-1",
+            "content_hash": "a" * 64, "extra": {}}
+    assert pd._cancel_duplicate_queue_entry(qf, did, meta) is False
+    assert qf.exists()
+    assert "no ledger record" in capsys.readouterr().err
+
+
+def test_on_terminal_kill_and_killpg_both_fail_surfaces_note(tmp_path,
+                                                              monkeypatch):
+    import subprocess
+    from pi_web_dispatch import watch as pw
+    class FakeProc:
+        pid = 123
+        args = "hook"
+        returncode = None
+        def communicate(self, input=None, timeout=None):
+            raise subprocess.TimeoutExpired("hook", timeout)
+        def kill(self):
+            raise OSError("kill denied")
+        def wait(self, timeout=None):
+            raise OSError("wait denied")
+    monkeypatch.setattr(pw.subprocess, "Popen", lambda *a, **kw: FakeProc())
+    monkeypatch.setattr(pw.os, "killpg",
+                        lambda *a, **kw: (_ for _ in ()).throw(
+                            OSError("killpg denied")))
+    with pytest.raises(subprocess.TimeoutExpired) as exc:
+        pw._run_on_terminal("hook", "{}")
+    assert "could not be killed or reaped" in (exc.value.stderr or "")

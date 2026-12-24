@@ -168,7 +168,10 @@ region. `unresolved`/`decisions`
 free text is exempt only when it is the block tail; if a later field line
 follows, the remaining segments are still scanned for other ids. A literal
 next marker after free-text starts a separate block (the guard stops there)
-and the leading free-text value is trimmed before that marker. Prose
+and the leading free-text value is trimmed before that marker, preserving
+intermediate literal continuation segments. The supported prefix is at most
+200 characters; a longer prefixed next block is rejected rather than
+promoting its fields into the current report. Prose
 outside the selected block and other ids in a tail free-text value do not
 invalidate an otherwise valid literal report. A
 closing marker line with any other-id token blocks the block; otherwise its
@@ -239,10 +242,14 @@ lock; a ledger torn while waiting or applying refuses delivery, queue
 package/meta files are removed on queue-append failure, and an applied
 dispatch that cannot be recorded returns `record-failed-applied` (non-zero)
 without appending to the broken ledger. If a ledger that had content before
-the apply/queue operation vanishes or empties by append time, the append is
-refused (including the flush `expected_states` path) rather than silently
-starting a new ledger containing only the new `sent`/`queued`/`unknown`
-record; flush also holds a queue entry whose ledger record disappeared at
+the apply/queue operation vanishes, empties, or is recreated as a different
+file by append time, the append is refused (including the flush
+`expected_states` path and collect reconciliation, where a vanished dispatch
+record is always an error rather than "already settled") rather than silently
+starting a new ledger or losing another dispatch's records. Send captures a
+ledger inode/content-prefix snapshot at the initial gate; concurrent appends
+on the same ledger are allowed while deletion/recreation/truncation is
+detected. Flush also holds a queue entry whose ledger record disappeared at
 the immediate pre-send re-read. The send history baseline is captured at the
 initial ledger gate (not only at the deliver/queue entry), and an uncertain
 capture failure is treated as history. If the ledger is absent/empty at the
@@ -256,11 +263,12 @@ lock. It reports lock contention/appearance, non-regular/FIFO lock paths,
 lock-open and other flock failures as dedicated deferred checks with queue
 counts, retries one concurrent torn read, and returns immediately when the
 queue is empty so a long-running send does not make status/watch fail. All
-writer locks (send/flush/ledger/seq/session/device-id/registry) share the same
-nonblocking open + regular-file/inode verification helper, so FIFO or
-replaced lock paths surface as one unified lock error (never a traceback or
-a false lock acquisition); a suspended send lock closes its old descriptor
-before reopening. On
+writer locks (send/flush/watch/ledger/seq/session/device-id/registry) share
+the same nonblocking no-follow open + regular-file/inode verification helper,
+so FIFO, symlink, or replaced lock paths surface as one unified lock error
+(never a traceback or a false lock acquisition). A suspended send lock closes
+its old descriptor before reopening, a reacquire failure resets the depth/state,
+and nested commands during suspension acquire a real temporary lock. On
 lock busy/open failure it re-lists the queue and returns cleanly if it has
 become empty; generic scan failures also include the current queue count.
 Queue listing errors are reported separately. `collect` continues
@@ -359,7 +367,8 @@ skip is a benign overlap with a running cycle). Hook processing enforces
 a per-cycle 300-second total budget: default subprocess hooks are capped to
 the remaining budget (spawn time and post-timeout kill/drain of up to about
 5 seconds can slightly exceed the nominal budget; any `killpg` OSError on
-timeout falls back to `proc.kill()` and still drains), failed/deferred
+timeout falls back to `proc.kill()`, and if both kill paths fail the timeout
+error explicitly notes that the hook may still be running), failed/deferred
 transitions are rotated to the front of the next cycle and persisted in
 `hook_deferred` so later transitions are not starved, When transitions are about to run,
 watch first probes persistability by rewriting/fsyncing state before any
@@ -400,9 +409,11 @@ caught and reported as unified non-zero errors rather than tracebacks. `append_l
 transition is appended; all-invalid ledgers and IO/decoding failures surface
 a unified ledger error instead of a traceback. Quarantine recovery is
 deferred with an error while the ledger file is missing, empty, or has read
-errors; stale markers are cleaned only when the ledger exists and has no
-read errors, and stale markers are checked before `recover_event`
-validation so an invalid-event stale marker does not wedge recovery. While
+errors; stale markers are cleaned only when the ledger exists, has no read errors,
+and still has a record for the dispatch; a marker whose ledger record vanished
+is left for inspection with an error instead of being silently unlinked.
+Stale markers are checked before `recover_event` validation so an
+invalid-event stale marker does not wedge recovery. While
 the ledger is missing/empty/whitespace-only, flush holds all queue entries
 with a non-zero exit and performs no deletions or sends; once recovery
 reports any error, remaining queue processing is held (no orphan cleanup or

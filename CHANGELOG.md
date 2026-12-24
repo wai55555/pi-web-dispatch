@@ -193,7 +193,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pre-send flush records that disappear are held, flush expected-state appends
   raise record-failed when the dispatch record is None, scan misclassification
   and counts are tightened, the suspended send lock closes its old descriptor,
-  and timeout killpg OSError falls back to proc.kill. Parser ownership rules: any other-dispatch id token on the marker
+  and timeout killpg OSError falls back to proc.kill (both-kill failure is
+  noted). Collect/send/queue fail closed on recreated ledgers via universal
+  None-record errors and inode/content-prefix snapshots; free-text trimming
+  preserves intermediate segments and rejects >200-char prefixed next blocks;
+  watch.lock uses the common no-follow inode-verified helper, suspended/nested
+  send-lock state is consistent, quarantine markers without records are kept
+  with errors, and duplicate cancellation no longer deletes record-less
+  queues. Parser ownership rules: any other-dispatch id token on the marker
   line, in the bounded preceding region (up to 5 lines), on internal
   non-field lines, or on the closing marker blocks the block; field-line
   values remain ignored (documented asymmetry); literal prefixed dedicated
