@@ -1465,3 +1465,30 @@ def test_normal_send_ignores_steer_hash_in_assistant_text(env):
     assert env["fake"].apply_count == 2
     states = pd.derive_states(pd.read_ledger())
     assert sorted(s["state"] for s in states.values()) == ["sent", "steered"]
+
+
+def test_parse_report_closing_marker():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+            "commits: abc\ntests: ok\ndecisions: none\n"
+            "unresolved: none\n[pi-dispatch-report]")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done" and rep["commits"] == "abc"
+
+
+def test_parse_report_closing_marker_carrying_id():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+            "commits: abc\ntests: ok\ndecisions: none\n"
+            f"unresolved: none\n[pi-dispatch-report] id:{did}")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done" and rep["commits"] == "abc"
+
+
+def test_parse_report_literal_newlines():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+            "commits: abc\\ntests: ok\\ndecisions: none\\n"
+            "unresolved: none")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done" and rep["commits"] == "abc"

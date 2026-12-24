@@ -191,11 +191,19 @@ pi-web-dispatch send --project demo-app --type question \
 pi-web-dispatch collect    # collect replies, advance the ledger
 pi-web-dispatch status     # unfinished dispatches
 pi-web-dispatch flush      # send queued packages whose destination is idle
+pi-web-dispatch watch      # one monitor cycle: flush + collect + terminals
 ```
 
 A typical loop for an orchestrator or scheduler: `collect`, then `flush`,
 then decide what to `send` next. There is no daemon; every command is a
 one-shot process, and the ledger is the only memory between runs.
+
+For hands-off operation, run `watch` periodically (e.g. every minute from
+cron or a systemd timer): each cycle flushes queued dispatches, collects
+replies from idle sessions, and prints terminal transitions as JSON.
+`watch --on-terminal CMD` runs CMD once per transition with the transition
+JSON on stdin, so a scheduler or agent hook only needs to wake up when
+something actually finished.
 
 ### `/goal` mode
 

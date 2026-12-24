@@ -669,34 +669,50 @@ STATUS_SYNONYMS = {
 
 def parse_report(text, dispatch_id):
     """Parse the structured report block; None if absent."""
+    # Some reports write the whole block with literal \n instead of
+    # newlines; normalize before parsing.
+    if "\\n" in text:
+        text = text.replace("\\n", "\n")
     if REPORT_MARKER not in text or not re.search(
             rf"id[:=]{re.escape(dispatch_id)}", text):
         return None
-    idx = text.rfind(REPORT_MARKER)
-    block = text[idx:]
-    report = {}
-    for line in block.splitlines()[1:]:
-        m = re.match(r"\s*(status|commits|tests|decisions|unresolved)\s*:\s*(.*)", line)
-        if m:
-            report[m.group(1)] = m.group(2).strip()
-    # The contract template itself (choice notation copied verbatim) must
-    # never count as a reply. Synonyms are normalized, and an unknown
-    # status with other fields present is collected as partial so finished
-    # work is not misjudged as report-less and resent.
-    raw = (report.get("status") or "").strip()
-    if not raw or "|" in raw or "<" in raw:
-        return None
-    norm = STATUS_SYNONYMS.get(raw.lower())
-    if norm:
-        report["status"] = norm
-        return report
-    def filled(key):
-        value = (report.get(key) or "").strip()
-        return bool(value) and "|" not in value and "<" not in value
-    if any(filled(k) for k in ("commits", "tests", "decisions", "unresolved")):
-        report["status_raw"] = raw
-        report["status"] = "partial"
-        return report
+    # Reports may end with a closing [pi-dispatch-report] marker (which
+    # may itself carry the id), and the contract template may be quoted
+    # before the real report, so try each id-bearing marker in order
+    # instead of taking the last marker.
+    for marker in re.finditer(re.escape(REPORT_MARKER), text):
+        head = text[marker.start():marker.start() + 80]
+        if not re.search(rf"id[:=]{re.escape(dispatch_id)}", head):
+            continue
+        report = {}
+        for line in text[marker.start():].splitlines()[1:]:
+            if REPORT_MARKER in line:
+                break
+            m = re.match(
+                r"\s*(status|commits|tests|decisions|unresolved)\s*:\s*(.*)",
+                line)
+            if m:
+                report[m.group(1)] = m.group(2).strip()
+        # The contract template itself (choice notation copied verbatim)
+        # must never count as a reply. Synonyms are normalized, and an
+        # unknown status with other fields present is collected as
+        # partial so finished work is not misjudged as report-less and
+        # resent.
+        raw = (report.get("status") or "").strip()
+        if not raw or "|" in raw or "<" in raw:
+            continue
+        norm = STATUS_SYNONYMS.get(raw.lower())
+        if norm:
+            report["status"] = norm
+            return report
+        def filled(key):
+            value = (report.get(key) or "").strip()
+            return bool(value) and "|" not in value and "<" not in value
+        if any(filled(k) for k in
+               ("commits", "tests", "decisions", "unresolved")):
+            report["status_raw"] = raw
+            report["status"] = "partial"
+            return report
     return None
 
 
@@ -1666,6 +1682,15 @@ def build_parser():
     p = sub.add_parser("flush", help="send queued packages that can go now")
     p.set_defaults(func=cmd_flush)
 
+    p = sub.add_parser("watch", help="one monitor cycle: flush, collect, "
+                       "and run a command on terminal transitions")
+    p.add_argument("--on-terminal", default=None,
+                   help="command run once per terminal transition; the "
+                        "transition JSON is passed on stdin")
+    p.add_argument("--dry-run", action="store_true",
+                   help="report queue state without side effects")
+    p.set_defaults(func=cmd_watch)
+
     p = sub.add_parser("register-session",
                        help="create a fixed session and register it for a project")
     p.add_argument("--project", required=True)
@@ -1675,6 +1700,14 @@ def build_parser():
                        help="check pi-web connectivity and version compatibility")
     p.set_defaults(func=cmd_doctor)
     return ap
+
+
+def cmd_watch(args):
+    from . import watch
+    result = watch.run_cycle(dry_run=args.dry_run,
+                         on_terminal=args.on_terminal)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
 
 
 def main(argv=None):

@@ -170,11 +170,19 @@ pi-web-dispatch send --project demo-app --type question \
 pi-web-dispatch collect    # 返信を回収して台帳を進める
 pi-web-dispatch status     # 未完了の dispatch 一覧
 pi-web-dispatch flush      # idle になった宛先のキューを送る
+pi-web-dispatch watch      # 監視サイクル1回: flush + collect + 終端通知
 ```
 
 オーケストレーターやスケジューラの典型ループは `collect` → `flush` →
 次の `send` の判断です。常駐プロセスはなく、すべてのコマンドは一回限りの
 プロセスで、実行間の記憶は台帳だけです。
+
+人手なしで運用するには、`watch` を定期実行します（例: cron や systemd
+timer から毎分）。各サイクルはキュー済みの dispatch を flush し、idle な
+セッションから返信を collect し、終端遷移を JSON として出力します。
+`watch --on-terminal CMD` は遷移ごとに CMD を1回実行し、遷移 JSON を
+stdin に渡すので、スケジューラやエージェントフックは実際に何かが終わった
+ときだけ起きれば済みます。
 
 ### `/goal` モード
 
