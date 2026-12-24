@@ -216,12 +216,18 @@ id を列挙する（`last_collect` はオブジェクト）か、バックア�
 出力します（collect/abandoned の遷移はシミュレートしません。状態ファイルが
 不正な場合は全終端をプレビューして `notified` の再構築を支援します）。
 `--on-terminal` に空文字は CLI 検証でサイクル実行前に拒否されます。
-statuses を取得できない間（不正エントリや `statuses` キー欠落を含む）も、
+状態ファイルは内容が変わったときだけ書き換えられ、`notified` は剪定されません
+（dispatch 履歴に応じて線形に成長し、通知成功ごとに fsync されます。台帳の
+一時欠落後の再通知を防ぐための at-least-once トレードオフです）。台帳ファイルが
+不在・空の間は初回シーディングを延期し、内容が現れた時点で記録済みの
+`seed_cutoff` 以前の終端だけを通知済み扱いにするため、その間に現れた新しい
+終端は通知されます。statuses を取得できない間（不正エントリや `statuses` キー欠落を含む）も、
 abandoned 判定は行わずに報告回収は継続（猶予期間内はスロットル）し、失敗は
 記録されます。別の flush が
 flush ロックを保持中なら、watch は終端通知を止めずにそのサイクルの flush を
 スキップし、`flushed: false` と `flush` エラーを結果に記録します。別の watch が
-watch ロックを保持中なら、`skipped: locked` と warning を出力します。statuses 取得失敗・壊れた queue/registry・
+watch ロックを保持中なら、`skipped: locked` と warning を出力します（実行中サイクルとの
+正常な競合のため終了コードは 0 です）。statuses 取得失敗・壊れた queue/registry・
 フック失敗などのサイクルエラーは JSON の `errors`（またはトップレベル
 `error`）に残り、`watch` は終了コード 1 を返します。
 
@@ -252,7 +258,7 @@ summary から回収します（`goal_complete` 後は最終テキストが出�
 | コード | 意味 |
 |---|---|
 | 0 | 正常（受理・重複検出・dry-run・collect/status/flush/watch/doctor 正常） |
-| 1 | エラー記録（`watch` のサイクルエラーは JSON 出力、`collect`/`flush` は台帳・隔離回復エラー） |
+| 1 | エラー記録（`watch` のサイクルエラーは JSON 出力で台帳読み取りエラー含む。`collect`/`flush` は台帳読み取りエラー、隔離回復・マーカーエラー、エラー付きで保持またはスキップした不正キュー項目、queued 状態が台帳に残る bad-meta 保持を含む） |
 | 2 | `--wait` タイムアウト。dispatch 自体は受理済みで `sent` のまま |
 | 3 | 設定エラー（未知のプロジェクト、セッション未登録・不存在、モデル不一致、未完了 `/goal`、doctor 到達不可） |
 | 4 | キュー投入（宛先 busy、`max_active` 到達、PI WEB 到達不可） |

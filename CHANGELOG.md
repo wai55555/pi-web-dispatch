@@ -110,7 +110,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same-content follow-ups (cancel attempted before quarantine), and holds on
   invalid/missing message payloads. Goal/report matching is same-line
   marker/id and standalone hash-line based (quoted marker lines do not
-  match); duplicate normal header fields are rejected. `goal_complete`
+  match as completion reports, while quoted goal markers in queued sends
+  are cancelled to avoid double execution); duplicate normal header fields
+  are rejected. `goal_complete`
   fallback requires all id tokens to be the target id; preceding other ids
   on the same marker line override later own ids; literal dedicated
   prefixed lines match real-newline forms and `Report` is singular.

@@ -2218,8 +2218,8 @@ def test_collect_skips_poison_ledger_lines(env):
     path.write_text("not json\n\"oops\"\n"
                     '{"dispatch_id": "x", "ts": "t"}\n' + existing,
                     encoding="utf-8")
-    assert pd.main(["collect"]) == 0
-    assert pd.derive_states(pd.read_ledger())[did]["state"] == "abandoned"
+    assert pd.main(["collect"]) == 1
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "sent"
 
 
 def test_flush_holds_malformed_model_without_unreachable(env, monkeypatch):
@@ -2272,8 +2272,8 @@ def test_collect_skips_poison_detail_and_unknown_event(env):
         '{"dispatch_id": "y", "event": "sent", "detail": ["content_hash"]}\n'
         '{"dispatch_id": "z", "event": "bogus", "detail": {}}\n')
     path.write_text(poison + existing, encoding="utf-8")
-    assert pd.main(["collect"]) == 0
-    assert pd.derive_states(pd.read_ledger())[did]["state"] == "abandoned"
+    assert pd.main(["collect"]) == 1
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "sent"
 
 
 def test_parse_report_many_suffix_blocks_linear():
@@ -2591,8 +2591,8 @@ def test_collect_skips_ledger_project_non_string(env):
     path.write_text(
         '{"dispatch_id": "x", "project": 123, "event": "sent", "detail": {}}\n'
         + existing, encoding="utf-8")
-    assert pd.main(["collect"]) == 0
-    assert pd.derive_states(pd.read_ledger())[did]["state"] == "abandoned"
+    assert pd.main(["collect"]) == 1
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "sent"
 
 
 @pytest.mark.parametrize("change,needle", [
@@ -4698,6 +4698,7 @@ def test_parse_report_internal_line_own_and_other_rejected():
 
 
 def test_collect_no_targets_still_surfaces_marker_error(env, capsys):
+    pd.append_ledger("z" * 16, "demo-app", "sess-1", "cancelled", {})
     qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
     (qdir / "a.json.failed").write_text("{not json", encoding="utf-8")
     assert pd.main(["collect"]) == 1
@@ -4729,8 +4730,17 @@ def test_watch_initial_missing_ledger_does_not_replay_history(env, capsys):
     assert not (env["tmp"] / "ledger.jsonl").exists()
     assert pd.main(["watch"]) == 0
     capsys.readouterr()
+    state0 = json.loads((env["tmp"] / "watch_state.json").read_text())
+    cutoff = state0["seed_cutoff"]
+    assert state0["seed_pending"] is True
     did = "a" * 16
-    pd.append_ledger(did, "demo-app", "sess-1", "cancelled", {})
+    rec = {
+        "ts": datetime.datetime.fromtimestamp(
+            cutoff - 100, datetime.timezone.utc).isoformat(),
+        "dispatch_id": did, "project": "demo-app", "session": "sess-1",
+        "event": "cancelled", "detail": {}}
+    (env["tmp"] / "ledger.jsonl").write_text(
+        json.dumps(rec) + "\n", encoding="utf-8")
     assert pd.main(["watch"]) == 0
     out = capsys.readouterr().out
     line = [l for l in out.splitlines() if l.startswith("{")][-1]
@@ -4739,3 +4749,358 @@ def test_watch_initial_missing_ledger_does_not_replay_history(env, capsys):
     state = json.loads((env["tmp"] / "watch_state.json").read_text())
     assert did in state["notified"]
     assert state.get("seed_pending") is False
+
+
+# ---------------------------------------------------------------- review fixes 21
+def test_flush_recovery_refreshes_states_before_max_active(env):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    content_hash = "a" * 64
+    did_a = "a" * 16
+    pd.append_ledger(did_a, "demo-app", "sess-1", "queued",
+                     {"content_hash": content_hash, "base": "b",
+                      "type": "review-fix"})
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{did_a}.json.failed").write_text(json.dumps({
+        "dispatch_id": did_a, "recover_event": "sent"}), encoding="utf-8")
+    did_b = "b" * 16
+    pd.queue_package(did_b, "demo-app", {"session": "sess-1"}, "review-fix",
+                     "b", "b" * 64,
+                     pd.build_package(did_b, "review-fix", "demo-app", "b",
+                                      "b" * 64, "body2"), "max_active")
+    assert pd.main(["flush"]) == 0
+    states = pd.derive_states(pd.read_ledger())
+    assert states[did_a]["state"] == "sent"
+    assert states[did_b]["state"] == "queued"
+    assert env["fake"].apply_count == 0
+
+
+def test_flush_holds_invalid_json_and_non_dict_for_queued(env, capsys):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    did1 = "a" * 16
+    pd.append_ledger(did1, "demo-app", "sess-1", "queued",
+                     {"content_hash": "a" * 64, "base": "b",
+                      "type": "review-fix"})
+    q1 = qdir / f"{did1}.json"
+    q1.write_text("{torn", encoding="utf-8")
+    assert pd.main(["flush"]) == 1
+    assert q1.exists()
+    assert "held" in capsys.readouterr().err
+    q1.unlink()
+    did2 = "b" * 16
+    pd.append_ledger(did2, "demo-app", "sess-1", "queued",
+                     {"content_hash": "b" * 64, "base": "b",
+                      "type": "review-fix"})
+    q2 = qdir / f"{did2}.json"
+    q2.write_text("[]", encoding="utf-8")
+    capsys.readouterr()
+    assert pd.main(["flush"]) == 1
+    assert q2.exists()
+    assert "held" in capsys.readouterr().err
+
+
+def test_flush_holds_bad_meta_when_filename_did_is_queued(env):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    did = "a" * 16
+    pd.append_ledger(did, "demo-app", "sess-1", "queued",
+                     {"content_hash": "a" * 64, "base": "b",
+                      "type": "review-fix"})
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    qfile = qdir / f"{did}.json"
+    qfile.write_text(json.dumps({"dispatch_id": "b" * 16}),
+                     encoding="utf-8")
+    assert pd.main(["flush"]) == 1
+    assert qfile.exists()
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "queued"
+
+
+def test_collect_refuses_transition_when_ledger_has_errors(env, capsys):
+    did = _seed_sent(env)
+    env["fake"].messages["sess-1"] = [_msg(
+        "user", f"[pi-dispatch] id:{did} type:review-fix"),
+        _msg("assistant", REPORT.format(did=did))]
+    env["fake"].statuses["sess-1"] = _idle_status()
+    path = env["tmp"] / "ledger.jsonl"
+    with open(path, "a", encoding="utf-8") as f:
+        f.write('{"dispatch_id": "x", "event": "cancelled", "detail": {\n')
+    assert pd.main(["collect"]) == 1
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "sent"
+    assert "ledger read error" in capsys.readouterr().out
+
+
+def test_watch_refuses_transition_when_ledger_has_errors(env, capsys):
+    did = _seed_sent(env)
+    env["fake"].messages["sess-1"] = [_msg(
+        "user", f"[pi-dispatch] id:{did} type:review-fix"),
+        _msg("assistant", REPORT.format(did=did))]
+    env["fake"].statuses["sess-1"] = _idle_status()
+    with open(env["tmp"] / "ledger.jsonl", "a", encoding="utf-8") as f:
+        f.write('{"dispatch_id": "x", "event": "cancelled", "detail": {\n')
+    assert pd.main(["watch"]) == 1
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "sent"
+    out = capsys.readouterr().out
+    line = [l for l in out.splitlines() if l.startswith("{")][-1]
+    data = json.loads(line)
+    assert any(e["stage"] == "reconcile" for e in data["errors"])
+
+
+def test_recovery_deferred_when_ledger_file_missing(env, capsys):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    did = "a" * 16
+    marker = qdir / f"{did}.json.failed"
+    marker.write_text(json.dumps({"dispatch_id": did,
+                                  "recover_event": "sent"}), encoding="utf-8")
+    assert pd.main(["collect"]) == 1
+    assert marker.exists()
+    assert "ledger file missing" in capsys.readouterr().err
+    assert pd.main(["watch"]) == 1
+    assert marker.exists()
+
+
+def test_stale_invalid_event_marker_is_cleaned(env, capsys):
+    did = "a" * 16
+    pd.append_ledger(did, "demo-app", "sess-1", "cancelled", {})
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    marker = qdir / f"{did}.json.failed"
+    marker.write_text(json.dumps({"dispatch_id": did,
+                                  "recover_event": "bogus"}),
+                      encoding="utf-8")
+    assert pd.main(["collect"]) == 0
+    assert not marker.exists()
+
+
+def test_watch_empty_ledger_defers_seed_then_notifies_new_terminal(env, capsys):
+    ledger = env["tmp"] / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    assert pd.main(["watch"]) == 0
+    state = json.loads((env["tmp"] / "watch_state.json").read_text())
+    assert state["seed_pending"] is True
+    did = "a" * 16
+    ts = state["seed_cutoff"] + 100
+    ledger.write_text((json.dumps({
+        "ts": datetime.datetime.fromtimestamp(
+            ts, datetime.timezone.utc).isoformat(),
+        "dispatch_id": did, "project": "demo-app", "session": "sess-1",
+        "event": "cancelled", "detail": {}}) + "\n"), encoding="utf-8")
+    capsys.readouterr()
+    assert pd.main(["watch"]) == 0
+    out = capsys.readouterr().out
+    line = [l for l in out.splitlines() if l.startswith("{")][-1]
+    data = json.loads(line)
+    assert any(t["dispatch_id"] == did for t in data["transitions"])
+    state = json.loads((env["tmp"] / "watch_state.json").read_text())
+    assert state["seed_pending"] is False
+
+
+def test_watch_seed_pending_cutoff_separates_old_and_new(env, capsys):
+    assert not (env["tmp"] / "ledger.jsonl").exists()
+    assert pd.main(["watch"]) == 0
+    state_path = env["tmp"] / "watch_state.json"
+    state = json.loads(state_path.read_text())
+    assert state["seed_pending"] is True
+    cutoff = state["seed_cutoff"]
+    old_did = "a" * 16
+    new_did = "b" * 16
+    ledger = env["tmp"] / "ledger.jsonl"
+    def line(did, ts):
+        return json.dumps({
+            "ts": datetime.datetime.fromtimestamp(
+                ts, datetime.timezone.utc).isoformat(),
+            "dispatch_id": did, "project": "demo-app", "session": "sess-1",
+            "event": "cancelled", "detail": {}}) + "\n"
+    ledger.write_text(line(old_did, cutoff - 100) +
+                      line(new_did, cutoff + 100), encoding="utf-8")
+    capsys.readouterr()
+    assert pd.main(["watch"]) == 0
+    out = capsys.readouterr().out
+    jline = [l for l in out.splitlines() if l.startswith("{")][-1]
+    data = json.loads(jline)
+    ids = [t["dispatch_id"] for t in data["transitions"]]
+    assert new_did in ids and old_did not in ids
+    state = json.loads(state_path.read_text())
+    assert old_did in state["notified"]
+
+
+def test_all_invalid_ledger_returns_ledger_error_for_commands(env, capsys):
+    (env["tmp"] / "ledger.jsonl").write_text("{bad\n{oops\n", encoding="utf-8")
+    for cmd in (["collect"], ["flush"], ["status"]):
+        assert pd.main(cmd) == 1
+        assert "LEDGER ERROR" in capsys.readouterr().err
+
+
+def test_watch_recovery_skips_send_lock_without_markers(env):
+    lock_path = pd.locks_dir() / "send.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lf = open(lock_path, "a+")
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    result = []
+    thread = threading.Thread(target=lambda: result.append(pd.main(["watch"])))
+    try:
+        thread.start()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert result == [0]
+    finally:
+        fcntl.flock(lf, fcntl.LOCK_UN)
+        lf.close()
+
+
+def test_watch_recovery_nonblocking_when_send_lock_held(env, capsys):
+    pd.append_ledger("a" * 16, "demo-app", "sess-1", "queued",
+                     {"content_hash": "a" * 64, "base": "b",
+                      "type": "review-fix"})
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    marker = qdir / f"{'a' * 16}.json.failed"
+    marker.write_text(json.dumps({"dispatch_id": "a" * 16,
+                                  "recover_event": "sent"}), encoding="utf-8")
+    lock_path = pd.locks_dir() / "send.lock"
+    lf = open(lock_path, "a+")
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    try:
+        assert pd.main(["watch"]) == 1
+        assert marker.exists()
+        out = capsys.readouterr().out
+        line = [l for l in out.splitlines() if l.startswith("{")][-1]
+        data = json.loads(line)
+        assert any("send lock busy" in e.get("error", "")
+                   for e in data["errors"])
+    finally:
+        fcntl.flock(lf, fcntl.LOCK_UN)
+        lf.close()
+
+
+def test_parse_report_literal_field_other_id_and_field_asymmetry():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    bad = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+           f"id:{other}\\ncommits: abc")
+    assert pd.parse_report(bad, did) is None
+    good = (f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+            f"commits: abc id:{other}\ntests: ok\n")
+    rep = pd.parse_report(good, did)
+    assert rep["status"] == "done" and rep["tests"] == "ok"
+    standalone = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                  f"commits: abc\\nid:{other}")
+    assert pd.parse_report(standalone, did) is None
+    reversed_order = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                      f"commits: abc\\nid:{other} id:{did}\\n"
+                      f"tests: ok")
+    assert pd.parse_report(reversed_order, did) is None
+    in_field = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                f"commits: abc\\nstatus: ok id:{other}")
+    rep3 = pd.parse_report(in_field, did)
+    assert rep3 is not None and rep3["status"] == "partial"
+    fourth = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+              f"commits: abc\\ntests: ok")
+    rep4 = pd.parse_report(fourth, did)
+    assert rep4["tests"] == "ok"
+    reverse = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+               f"note id:{other} id:{did}\\ncommits: abc")
+    assert pd.parse_report(reverse, did) is None
+
+
+def test_parse_report_multiple_closing_markers_all_checked():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    text = (f"[pi-dispatch-report]\nstatus: done\ncommits: abc\n"
+            f"[pi-dispatch-report] id:{did}\n"
+            f"[pi-dispatch-report] id:{other}\n")
+    assert pd.parse_report(text, did) is None
+
+
+def test_watch_handles_lone_surrogate_in_report(env, capsys):
+    did = "a" * 16
+    rec = {
+        "ts": "2026-01-01T00:00:00+0000",
+        "dispatch_id": did, "project": "demo-app", "session": "sess-1",
+        "event": "replied",
+        "detail": {"report": {"status": "done", "summary": "\ud800"}},
+    }
+    (env["tmp"] / "ledger.jsonl").write_text(
+        json.dumps(rec, ensure_ascii=True) + "\n", encoding="utf-8")
+    (env["tmp"] / "watch_state.json").write_text(
+        '{"notified": [], "last_collect": {}}', encoding="utf-8")
+    assert pd.main(["watch"]) == 0
+    out = capsys.readouterr().out
+    line = [l for l in out.splitlines() if l.startswith("{")][-1]
+    assert json.loads(line)["transitions"][0]["dispatch_id"] == did
+
+
+def test_stale_marker_not_cleaned_when_ledger_has_read_errors(env, capsys):
+    (env["tmp"] / "ledger.jsonl").write_text("not json\n", encoding="utf-8")
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    marker = qdir / f"{'a' * 16}.json.failed"
+    marker.write_text(json.dumps({"dispatch_id": "a" * 16,
+                                  "recover_event": "sent"}), encoding="utf-8")
+    assert pd.main(["collect"]) == 1
+    assert marker.exists()
+
+
+def test_dry_run_reports_seed_pending_without_creating_state(env, capsys):
+    assert pd.main(["watch", "--dry-run"]) == 0
+    assert not (env["tmp"] / "watch_state.json").exists()
+    did = "a" * 16
+    pd.append_ledger(did, "demo-app", "sess-1", "cancelled", {})
+    capsys.readouterr()
+    state = env["tmp"] / "watch_state.json"
+    state.write_text(json.dumps({
+        "notified": [], "last_collect": {}, "hook_deferred": [],
+        "seed_pending": True,
+        "seed_cutoff": time.time() + 3600}), encoding="utf-8")
+    assert pd.main(["watch", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    data = json.loads(out.strip())
+    assert data["transitions"] == []
+
+
+def test_watch_ledger_read_errors_suppress_state_overwrite(env, capsys):
+    did = "a" * 16
+    pd.append_ledger(did, "demo-app", "sess-1", "cancelled", {})
+    with open(env["tmp"] / "ledger.jsonl", "a", encoding="utf-8") as f:
+        f.write("not json\n")
+    (env["tmp"] / "watch_state.json").write_text(
+        '{"notified": [], "last_collect": {}}', encoding="utf-8")
+    assert pd.main(["watch"]) == 1
+    out = capsys.readouterr().out
+    line = [l for l in out.splitlines() if l.startswith("{")][-1]
+    data = json.loads(line)
+    assert data["transitions"] == []
+    assert any(e["stage"] == "ledger" for e in data["errors"])
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "cancelled"
+
+
+def test_watch_state_not_rewritten_when_unchanged(tmp_path, monkeypatch):
+    state = tmp_path / "s.json"
+    pw = __import__("pi_web_dispatch.watch", fromlist=["cycle"])
+    from test_watch import _st, _seq, REG
+    pw.cycle(states_fn=_seq({"a": _st("a", "sent")}), statuses_fn=lambda: {},
+             registry_fn=lambda: REG, state_path=state)
+    mtime = state.stat().st_mtime_ns
+    payload = state.read_text(encoding="utf-8")
+    calls = []
+    real_replace = Path.replace
+
+    def spy(self, target):
+        calls.append(str(target))
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", spy)
+    pw.cycle(states_fn=_seq({"a": _st("a", "sent")}), statuses_fn=lambda: {},
+             registry_fn=lambda: REG, state_path=state)
+    assert calls == []
+    assert state.read_text(encoding="utf-8") == payload
+    assert state.stat().st_mtime_ns == mtime
+
+
+def test_hook_deferred_pruned_after_no_hook_cycle(tmp_path):
+    state = tmp_path / "s.json"
+    state.write_text(json.dumps({
+        "notified": [], "last_collect": {},
+        "hook_deferred": ["gone"]}))
+    from test_watch import _st, _seq, REG
+    pw = __import__("pi_web_dispatch.watch", fromlist=["cycle"])
+    r = pw.cycle(states_fn=_seq({"a": _st("a", "sent")}),
+                 statuses_fn=lambda: {}, registry_fn=lambda: REG,
+                 state_path=state)
+    assert r["transitions"] == []
+    assert json.loads(state.read_text())["hook_deferred"] == []

@@ -146,12 +146,19 @@ those lines blocks, a dedicated own-id line validates the block, and an own
 id mention in prose does not validate it. Internal non-field lines (prose,
 continuation lines, dedicated header lines) are all scanned: any other-id
 token blocks the block, a dedicated own-id line validates it, and an own-id
-mention in prose does not validate it. Field lines are intentionally not
-scanned for ownership (so an other id inside a commits/status value is
-ignored, while the same mention on a non-field line blocks; asymmetric by
-design). A closing marker line with any other-id token blocks the block;
-otherwise its own id may validate the preceding block, and additional pure
-closing markers after a valid report are ignored. Own-id validation accepts
+mention in prose does not validate it. Field-line values are intentionally not
+scanned for ownership token-by-token (so an other id inside a
+commits/status value is ignored, while the same mention on a non-field
+line blocks; asymmetric by design). Exception: a literal `\n` inside a
+non-free-text field value (`status`/`commits`/`tests`, not `unresolved` or
+`decisions`) is treated as a dedicated-line separator: each subsequent
+literal segment is token-scanned for other ids (blocking the block, even
+when the segment also parses as a field line) and, if it matches a field
+line, updates that field. A
+closing marker line with any other-id token blocks the block; otherwise its
+own id may validate the preceding block, and consecutive pure closing
+markers after a valid report are all checked (any other-id token on any of
+them blocks the block). Own-id validation accepts
 allowed wrappers (`*`, `_`, `#`, `!`, parentheses, singular `Report`,
 status-first `status: <value> id:<id>`) and literal-newline equivalents; a
 marker line with no id token (including prose prefixes such as
@@ -287,21 +294,45 @@ whitespace and `hash:`, `--wait`/`--save-wait` must be non-negative, and
 registry/project shapes plus existing session ids are validated. Watch uses
 a short 60-second throttle for no-activity and statuses/entry-error deferred
 collections, catches lock-setup failures in `run_cycle` without raising,
-and reports a locked-skip with a `warning` field. Hook processing enforces
+and reports a locked-skip with a `warning` field (exit code stays 0: the
+skip is a benign overlap with a running cycle). Hook processing enforces
 a per-cycle 300-second total budget: default subprocess hooks are capped to
 the remaining budget (spawn time and post-timeout kill/drain of up to about
 5 seconds can slightly exceed the nominal budget), failed/deferred
 transitions are rotated to the front of the next cycle and persisted in
 `hook_deferred` so later transitions are not starved, and a watch-state save
-failure after a successful hook stops the remaining hooks for that cycle.
+failure after a successful hook stops the remaining hooks for that cycle
+(watch probes persistability by persisting state before running hooks when
+its content differs, deferring all transitions equally; when the pre-hook
+content matches the file the write is skipped, so a late failure still
+defers the remaining hooks under the documented at-least-once contract).
 State writes use best-effort fsync of the temp file and directory without
 failing the save. `notified` entries are retained even when a dispatch is
 temporarily absent from a snapshot; this means the state grows with
 dispatch history and is rewritten/fsynced per successful hook, an accepted
 at-least-once tradeoff (pruning can replay notifications after temporary
 ledger loss). Initial seeding is deferred with `seed_pending` when the
-ledger file is temporarily absent, and completed once the ledger returns so
-terminal history is not replayed. Quarantined `.failed` markers are
+ledger file is temporarily absent or empty, and completed once the ledger
+has content: only terminal entries whose `state_ts` is at or before the
+recorded `seed_cutoff` are seeded, so terminals that arrived in between are
+still notified (`--dry-run` applies the same rule without writing state).
+When the ledger has partial read errors, watch/collect refuse new state
+transitions (reported as errors / non-zero exits) instead of overwriting
+existing terminal states, and `append_ledger_if_current` raises so no
+transition is appended; all-invalid ledgers surface a unified ledger error
+instead of a traceback. Quarantine recovery is deferred with an error while
+the ledger file is missing or has read errors; stale markers are cleaned
+only when the ledger exists and has no read errors, and stale markers are
+checked before `recover_event` validation so an invalid-event stale marker
+does not wedge recovery. Watch recovery runs without the flush lock path:
+it takes the send lock non-blockingly only when `.failed` markers exist and
+reports contention as an error. Flush re-reads the ledger after recovery
+before deriving states so `max_active` reflects recovered dispatches, and
+queue files whose invalid JSON/non-object/bad meta is tied to a `queued`
+ledger dispatch (by filename id or meta id) are held with a non-zero exit
+instead of unlinked. Watch state is rewritten only when its content
+changed, and `hook_deferred` is pruned to still-unnotified terminals before
+saving. Quarantined `.failed` markers are
 recorded even when rename falls back; if marker creation fails, the queue file is invalidated instead
 of unlinked so it cannot be settled as queue-lost.
 

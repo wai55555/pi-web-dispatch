@@ -277,7 +277,11 @@ def append_ledger_if_current(dispatch_id, project, session, event, detail,
     Returns True if appended.
     """
     with _ledger_lock():
-        cur = derive_states(read_ledger()).get(dispatch_id, {}).get("state")
+        events, errors = read_ledger_with_errors()
+        if errors:
+            raise LedgerReadError(
+                "ledger has read errors; refusing state transition")
+        cur = derive_states(events).get(dispatch_id, {}).get("state")
         if cur not in expected_states:
             return False
         _append_ledger_unlocked(dispatch_id, project, session, event, detail)
@@ -321,7 +325,7 @@ def read_ledger_with_errors():
         for err in errors:
             print(f"ledger warning: {err}", file=sys.stderr)
     if errors and not out:
-        raise ValueError(f"ledger has no valid events ({errors[0]})")
+        raise LedgerReadError(f"ledger has no valid events ({errors[0]})")
     return out, errors
 
 
@@ -450,6 +454,10 @@ REPORT_BLOCK_SPEC = """\
 
 
 class ConfigError(Exception):
+    pass
+
+
+class LedgerReadError(ValueError):
     pass
 
 
@@ -1274,16 +1282,19 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
             continue
         if not id_found and preceding_own:
             id_found = True
-        if pos + 1 < len(marker_indices) and closing_flags[pos + 1]:
-            close_line = lines[marker_indices[pos + 1]]
+        close_j = pos + 1
+        while close_j < len(marker_indices) and closing_flags[close_j]:
+            close_line = lines[marker_indices[close_j]]
             close_tokens = re.findall(
                 r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
                 close_line, re.IGNORECASE)
             if any(tok != dispatch_id for tok in close_tokens):
                 block_other = True
-            elif not id_found and _marker_line_has_id(
+                break
+            if not id_found and _marker_line_has_id(
                     close_line, dispatch_id):
                 id_found = True
+            close_j += 1
         if block_other:
             continue
         if not id_found:
@@ -1315,15 +1326,24 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
         for line in block_lines[1:]:
             m = _REPORT_FIELD_LINE_RE.match(line)
             if m:
-                value = m.group(2).strip()
-                if "\\n" in value:
+                key, value = m.group(1), m.group(2).strip()
+                if key in ("unresolved", "decisions") or "\\n" not in value:
+                    report[key] = value
+                    continue
+                segments = value.split("\\n")
+                report[key] = segments[0].strip()
+                for seg in segments[1:]:
                     tokens = re.findall(
                         r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
-                        value, re.IGNORECASE)
+                        seg, re.IGNORECASE)
                     if any(tok != dispatch_id for tok in tokens):
                         block_other = True
                         break
-                report[m.group(1)] = value
+                    sm = _REPORT_FIELD_LINE_RE.match(seg)
+                    if sm:
+                        report[sm.group(1)] = sm.group(2).strip()
+                if block_other:
+                    break
         if block_other:
             continue
         raw = (report.get("status") or "").strip()
@@ -2376,6 +2396,7 @@ def cmd_collect(args):
     now = time.time()
     msg_cache = {}
     rows = []
+    had_ledger_error = False
     for st in sorted(targets, key=lambda s: s.get("state_ts") or 0):
         did = st["dispatch_id"]
         age = fmt_age(now - st["state_ts"]) if st.get("state_ts") else "-"
@@ -2391,6 +2412,9 @@ def cmd_collect(args):
                 st, proj, "collect", now=now, msgs=msgs, statuses=statuses,
                 refetch_statuses=False,
                 allow_abandonment=statuses is not None)
+        except LedgerReadError as e:
+            cur, note = st["state"], f"warning: ledger read error; transition deferred ({e})"
+            had_ledger_error = True
         except Exception as e:
             # Isolate per-dispatch failures; one bad session must not
             # block collection for the rest.
@@ -2401,7 +2425,7 @@ def cmd_collect(args):
     print(f"{'dispatch_id':<18} {'project':<16} {'state':<10} {'age':<7} note")
     for did, proj_key, state, age, note in rows:
         print(f"{did:<18} {proj_key:<16} {state:<10} {age:<7} {note}")
-    return 1 if recovery_errors else 0
+    return 1 if (recovery_errors or had_ledger_error) else 0
 
 
 def cmd_status(args):
@@ -2631,6 +2655,10 @@ def _recover_quarantined_dispatches():
     failed_files = sorted(qdir.glob("*.json.failed"))
     if not failed_files:
         return [], []
+    if not ledger_path().exists():
+        msg = "ledger file missing; quarantine recovery deferred"
+        print(f"warning: {msg}", file=sys.stderr)
+        return [], [msg]
     ledger_events, ledger_errors = read_ledger_with_errors()
     if ledger_errors:
         msg = "ledger has read errors; quarantine recovery deferred"
@@ -2665,13 +2693,6 @@ def _recover_quarantined_dispatches():
             print(f"warning: {msg}", file=sys.stderr)
             errors.append(msg)
             continue
-        event = data.get("recover_event")
-        if event not in ("sent", "unknown", "steered", "cancelled"):
-            msg = (f"quarantine marker {failed.name} has no valid "
-                   "recover_event; leaving for inspection")
-            print(f"warning: {msg}", file=sys.stderr)
-            errors.append(msg)
-            continue
         st = states.get(did)
         if not st or st.get("state") != "queued":
             try:
@@ -2681,6 +2702,13 @@ def _recover_quarantined_dispatches():
                        f"{failed.name}: {type(e).__name__}: {e}")
                 print(f"warning: {msg}", file=sys.stderr)
                 errors.append(msg)
+            continue
+        event = data.get("recover_event")
+        if event not in ("sent", "unknown", "steered", "cancelled"):
+            msg = (f"quarantine marker {failed.name} has no valid "
+                   "recover_event; leaving for inspection")
+            print(f"warning: {msg}", file=sys.stderr)
+            errors.append(msg)
             continue
         detail = {"content_hash": st.get("content_hash"),
                   "base": st.get("base"), "type": st.get("type"),
@@ -2752,6 +2780,11 @@ def _cmd_flush_locked_inner(args):
     recovered, recovery_errors = _recover_quarantined_dispatches()
     for did, event in recovered:
         print(f"flush: recovered quarantined dispatch {did} as {event}")
+    ledger_events, ledger_errors = read_ledger_with_errors()
+    if ledger_errors:
+        print(f"flush: held (ledger has read errors: {ledger_errors[0]})",
+              file=sys.stderr)
+        return 1
     registry = load_registry()
     states = derive_states(ledger_events)
     flush_had_error = bool(recovery_errors)
@@ -2765,6 +2798,12 @@ def _cmd_flush_locked_inner(args):
         except FileNotFoundError:
             continue
         except Exception as e:
+            file_did = qf.name[:-5] if qf.name.endswith(".json") else qf.name
+            if states.get(file_did, {}).get("state") == "queued":
+                print(f"flush: {qf.name} held (invalid JSON but ledger "
+                      "state is queued)", file=sys.stderr)
+                flush_had_error = True
+                continue
             print(f"flush: skipped {qf.name} (invalid queue entry: "
                   f"{type(e).__name__}: {e})")
             try:
@@ -2775,7 +2814,19 @@ def _cmd_flush_locked_inner(args):
             flush_had_error = True
             continue
         if not isinstance(meta, dict):
+            file_did = qf.name[:-5] if qf.name.endswith(".json") else qf.name
+            if states.get(file_did, {}).get("state") == "queued":
+                print(f"flush: {qf.name} held (invalid queue entry but "
+                      "ledger state is queued)", file=sys.stderr)
+                flush_had_error = True
+                continue
             print(f"flush: skipped {qf.name} (invalid queue entry: not an object)")
+            try:
+                qf.unlink(missing_ok=True)
+            except Exception as ue:
+                print(f"flush: ERROR: could not remove invalid queue file "
+                      f"{qf.name}: {type(ue).__name__}: {ue}", file=sys.stderr)
+            flush_had_error = True
             continue
         required = ("dispatch_id", "project", "type", "base",
                     "content_hash", "package_file")
@@ -2842,9 +2893,13 @@ def _cmd_flush_locked_inner(args):
                 except Exception:
                     bad_meta = True
         if bad_meta:
-            bad_did = meta.get("dispatch_id") if isinstance(
-                meta.get("dispatch_id"), str) else None
-            bad_state = states.get(bad_did, {}).get("state") if bad_did else None
+            file_did = qf.name[:-5] if qf.name.endswith(".json") else qf.name
+            bad_dids = [file_did]
+            if isinstance(meta.get("dispatch_id"), str):
+                bad_dids.append(meta.get("dispatch_id"))
+            bad_state = next((
+                states.get(d, {}).get("state") for d in bad_dids
+                if states.get(d, {}).get("state") == "queued"), None)
             if bad_state == "queued":
                 print(f"flush: {qf.name} held (invalid queue entry but "
                       "ledger state is queued)", file=sys.stderr)
@@ -3343,7 +3398,7 @@ def cmd_watch(args):
         raise ValidationError("--on-terminal must not be empty")
     result = watch.run_cycle(dry_run=args.dry_run,
                          on_terminal=args.on_terminal)
-    print(json.dumps(result, ensure_ascii=False))
+    print(json.dumps(result, ensure_ascii=True))
     if "error" in result or result.get("errors"):
         return 1
     return 0
@@ -3364,6 +3419,9 @@ def main(argv=None):
     except ValidationError as e:
         print(f"VALIDATION ERROR: {e}", file=sys.stderr)
         return 6
+    except LedgerReadError as e:
+        print(f"LEDGER ERROR: {e}", file=sys.stderr)
+        return 1
 
 
 def main_entry():

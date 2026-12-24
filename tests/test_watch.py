@@ -392,10 +392,10 @@ def test_state_save_failure_stops_remaining_hooks(tmp_path, monkeypatch):
                  registry_fn=lambda: REG, state_path=state,
                  on_terminal="notify",
                  run_fn=lambda cmd, p: ran.append(json.loads(p)["dispatch_id"]))
-    assert ran == ["a"]
+    assert ran == []
     assert [t["dispatch_id"] for t in r["transitions"]] == ["a", "b"]
-    assert r["transitions"][1]["on_terminal_error"].startswith(
-        "deferred: watch state save failed")
+    assert all(t["on_terminal_error"].startswith(
+        "deferred: watch state save failed") for t in r["transitions"])
     save_errors = [e for e in r["errors"] if e["stage"] == "watch_state_save"]
     assert len(save_errors) == 1
 

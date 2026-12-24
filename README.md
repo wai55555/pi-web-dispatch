@@ -210,7 +210,7 @@ transitions as JSON. If another flush holds
 the flush lock, watch skips that cycle's flush instead of blocking terminal
 notifications and reports `flushed: false` with a `flush` error. If another
 watch cycle holds the watch lock, run output reports `skipped: locked` with
-a warning field.
+a warning field and exits 0 (a benign overlap with a running cycle).
 `watch --on-terminal
 CMD` runs CMD for each transition with the transition JSON on stdin, so a
 scheduler or agent hook only needs to wake up when something actually
@@ -222,9 +222,14 @@ throttle. Flush is serialized with manual `flush` by a lock. Terminal
 notifications are at-least-once: a non-zero hook exit or exception is
 recorded and retried next cycle, state is saved after each successful
 notification, and hook output is captured rather than mixed into the JSON.
-A missing state file seeds existing terminals; a corrupt or malformed state
+A missing state file seeds existing terminals (unless the ledger file is
+absent or empty, in which case seeding is deferred until it has content so
+new terminals are not lost); a corrupt or malformed state
 file is reported and left untouched instead of replaying or dropping
-notifications. To recover a corrupt file, repair it to valid JSON with
+notifications. The state file is only rewritten when its content changes,
+and `notified` is retained unpruned: state grows linearly with dispatch
+history and is fsynced per successful hook, an accepted at-least-once
+tradeoff. To recover a corrupt file, repair it to valid JSON with
 `notified` listing already-notified dispatch ids (and `last_collect` as an
 object), or restore a backup; do not delete it while unnotified terminals
 exist, because a missing file seeds all current terminals as notified, and
@@ -283,7 +288,7 @@ and a goal ending in `goal_blocked` is collected as `blocked`.
 | Code | Meaning |
 |---|---|
 | 0 | ok (accepted, duplicate detected, dry-run, collect/status/flush/watch/doctor ok) |
-| 1 | errors recorded (`watch` cycle errors in its JSON output; `collect`/`flush` ledger or quarantine recovery errors) |
+| 1 | errors recorded (`watch` cycle errors in its JSON output, including ledger read errors; `collect`/`flush` ledger read errors, quarantine recovery/marker errors, and invalid/malformed queue entries held or skipped with an error, including held bad-meta entries whose dispatch is still queued) |
 | 2 | `--wait` timed out; the dispatch was accepted and stays `sent` |
 | 3 | configuration error (unknown project, unregistered/missing session, model mismatch, active `/goal`, doctor unreachable) |
 | 4 | queued (destination busy, `max_active` reached, or PI WEB unreachable) |
