@@ -259,7 +259,7 @@ def _append_ledger_unlocked(dispatch_id, project, session, event, detail=None):
         "detail": detail or {},
     }
     with open(ledger_path(), "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        f.write(json.dumps(rec, ensure_ascii=True) + "\n")
     return rec
 
 
@@ -288,14 +288,41 @@ def append_ledger_if_current(dispatch_id, project, session, event, detail,
         return True
 
 
+def ledger_file_has_content():
+    """True only when the ledger exists and contains non-whitespace text.
+
+    Raises LedgerReadError on IO/decode failures so callers surface one
+    unified ledger error instead of a traceback or treating the ledger as
+    absent.
+    """
+    p = ledger_path()
+    try:
+        if not p.exists():
+            return False
+        return bool(p.read_text(encoding="utf-8").strip())
+    except (OSError, UnicodeDecodeError) as e:
+        raise LedgerReadError(
+            f"could not read ledger: {type(e).__name__}: {e}") from e
+
+
 def read_ledger_with_errors():
     p = ledger_path()
-    if not p.exists():
+    try:
+        exists = p.exists()
+    except OSError as e:
+        raise LedgerReadError(
+            f"could not read ledger: {type(e).__name__}: {e}") from e
+    if not exists:
         return [], []
     out = []
     errors = []
+    try:
+        raw_text = p.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise LedgerReadError(
+            f"could not read ledger: {type(e).__name__}: {e}") from e
     for lineno, line in enumerate(
-            p.read_text(encoding="utf-8").splitlines(), 1):
+            raw_text.splitlines(), 1):
         line = line.strip()
         if not line:
             continue
@@ -1088,12 +1115,22 @@ def _first_id_token(text):
     return m.group(1) if m else None
 
 
+_CLOSING_OR_STATUS_WORD_RE = re.compile(
+    r"^(?:(?:end|close|closed|finish|finished)[.!]?|"
+    r"(?:done|completed|complete|partial|blocked|failed|failure|error|ok|"
+    r"success|succeeded|in-progress|in_progress)[.!]?)\s+",
+    re.IGNORECASE)
+
+
 def _marker_line_has_id(line, dispatch_id):
     pos = line.find(REPORT_MARKER)
     if pos < 0:
         return False
     rest = line[pos + len(REPORT_MARKER):].strip()
     normalized = _strip_allowed_wrappers(rest)
+    m = _CLOSING_OR_STATUS_WORD_RE.match(normalized)
+    if m:
+        normalized = _strip_allowed_wrappers(normalized[m.end():])
     id_re = _report_id_re(dispatch_id)
     if re.match(rf"^{id_re}", normalized, re.IGNORECASE):
         return True
@@ -1112,6 +1149,9 @@ def _marker_line_header_id(line, dispatch_id):
     if token != dispatch_id:
         return "other"
     normalized = _strip_allowed_wrappers(rest)
+    m = _CLOSING_OR_STATUS_WORD_RE.match(normalized)
+    if m:
+        normalized = _strip_allowed_wrappers(normalized[m.end():])
     id_re = _report_id_re(dispatch_id)
     if re.match(rf"^{id_re}", normalized, re.IGNORECASE):
         return "own"
@@ -1283,8 +1323,14 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
         if not id_found and preceding_own:
             id_found = True
         close_j = pos + 1
+        prev_close_idx = None
         while close_j < len(marker_indices) and closing_flags[close_j]:
-            close_line = lines[marker_indices[close_j]]
+            next_close_idx = marker_indices[close_j]
+            if prev_close_idx is not None and any(
+                    line.strip()
+                    for line in lines[prev_close_idx + 1:next_close_idx]):
+                break
+            close_line = lines[next_close_idx]
             close_tokens = re.findall(
                 r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
                 close_line, re.IGNORECASE)
@@ -1294,6 +1340,7 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
             if not id_found and _marker_line_has_id(
                     close_line, dispatch_id):
                 id_found = True
+            prev_close_idx = next_close_idx
             close_j += 1
         if block_other:
             continue
@@ -1440,12 +1487,29 @@ def _normalize_literal_report(text):
                       for line in text.splitlines())
 
 
+def _literal_text_has_other_id(text, dispatch_id):
+    for line in text.splitlines():
+        if _line_first_field(line) in ("unresolved", "decisions"):
+            continue
+        if "\\n" not in line:
+            continue
+        for seg in line.split("\\n"):
+            tokens = re.findall(
+                r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
+                seg, re.IGNORECASE)
+            if any(tok != dispatch_id for tok in tokens):
+                return True
+    return False
+
+
 def parse_report(text, dispatch_id):
     """Parse the structured report block; None if absent."""
     report = _parse_report_text(text, dispatch_id)
     if report is None and "\\n" in text:
         normalized = _normalize_literal_report(text)
         if normalized != text:
+            if _literal_text_has_other_id(text, dispatch_id):
+                return None
             report = _parse_report_text(normalized, dispatch_id)
     return report
 
@@ -2378,12 +2442,14 @@ def cmd_collect(args):
     for did, event in recovered:
         print(f"collect: recovered quarantined dispatch {did} as {event}")
     registry = load_registry()
-    states = derive_states(read_ledger())
+    ledger_events, ledger_errors = read_ledger_with_errors()
+    ledger_had_errors = bool(ledger_errors)
+    states = derive_states(ledger_events)
     targets = [s for s in states.values()
                if s.get("state") in ("sent", "unknown", "queued")]
     if not targets:
         print("collect: no uncollected dispatches")
-        return 1 if recovery_errors else 0
+        return 1 if (recovery_errors or ledger_had_errors) else 0
     statuses_error = None
     try:
         statuses = fetch_statuses()
@@ -2425,7 +2491,8 @@ def cmd_collect(args):
     print(f"{'dispatch_id':<18} {'project':<16} {'state':<10} {'age':<7} note")
     for did, proj_key, state, age, note in rows:
         print(f"{did:<18} {proj_key:<16} {state:<10} {age:<7} {note}")
-    return 1 if (recovery_errors or had_ledger_error) else 0
+    return 1 if (recovery_errors or had_ledger_error
+                 or ledger_had_errors) else 0
 
 
 def cmd_status(args):
@@ -2655,8 +2722,8 @@ def _recover_quarantined_dispatches():
     failed_files = sorted(qdir.glob("*.json.failed"))
     if not failed_files:
         return [], []
-    if not ledger_path().exists():
-        msg = "ledger file missing; quarantine recovery deferred"
+    if not ledger_file_has_content():
+        msg = "ledger file missing or empty; quarantine recovery deferred"
         print(f"warning: {msg}", file=sys.stderr)
         return [], [msg]
     ledger_events, ledger_errors = read_ledger_with_errors()
@@ -2780,6 +2847,19 @@ def _cmd_flush_locked_inner(args):
     recovered, recovery_errors = _recover_quarantined_dispatches()
     for did, event in recovered:
         print(f"flush: recovered quarantined dispatch {did} as {event}")
+    if qfiles and not ledger_file_has_content():
+        msg = "ledger file missing or empty; refusing queue changes"
+        print(f"flush: held ({msg})", file=sys.stderr)
+        for qf in qfiles:
+            print(f"flush: {qf.name} held ({msg})", file=sys.stderr)
+        return 1
+    if recovery_errors:
+        msg = f"quarantine recovery incomplete: {recovery_errors[0]}"
+        for qf in qfiles:
+            print(f"flush: {qf.name} held ({msg})", file=sys.stderr)
+        if not qfiles:
+            print("flush: queue is empty")
+        return 1
     ledger_events, ledger_errors = read_ledger_with_errors()
     if ledger_errors:
         print(f"flush: held (ledger has read errors: {ledger_errors[0]})",
@@ -2793,6 +2873,12 @@ def _cmd_flush_locked_inner(args):
         return 1 if flush_had_error else 0
     blocked_content = set()
     for qf in qfiles:
+        base_marker = qf.with_name(qf.name + ".failed")
+        if base_marker.exists():
+            print(f"flush: {qf.name} held (quarantine marker exists: "
+                  f"{base_marker.name})", file=sys.stderr)
+            flush_had_error = True
+            continue
         try:
             meta = json.loads(qf.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -2833,6 +2919,12 @@ def _cmd_flush_locked_inner(args):
         missing = [k for k in required if k not in meta]
         extra = meta.get("extra")
         did = meta.get("dispatch_id")
+        if isinstance(did, str) and (
+                queue_dir() / f"{did}.json.failed").exists():
+            print(f"flush: {qf.name} held (quarantine marker exists: "
+                  f"{did}.json.failed)", file=sys.stderr)
+            flush_had_error = True
+            continue
         bad_meta = (
             bool(missing)
             or not _valid_dispatch_id(did)
@@ -2915,6 +3007,12 @@ def _cmd_flush_locked_inner(args):
                 flush_had_error = True
             continue
         meta["extra"] = _sanitize_queue_extra(extra, strict=True)
+        did_marker = (queue_dir() / f"{meta['dispatch_id']}.json.failed")
+        if did_marker.exists():
+            print(f"flush: {qf.name} held (quarantine marker exists: "
+                  f"{did_marker.name})", file=sys.stderr)
+            flush_had_error = True
+            continue
         try:
             proj = get_project(registry, meta["project"])
         except Exception as e:

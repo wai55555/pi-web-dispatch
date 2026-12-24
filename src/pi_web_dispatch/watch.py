@@ -93,11 +93,22 @@ def _state_path():
 
 
 def _ledger_ready():
-    p = pd.ledger_path()
     try:
-        return p.exists() and p.stat().st_size > 0
+        return pd.ledger_file_has_content()
     except Exception:
         return False
+
+
+def _seed_eligible(st, cutoff):
+    st_ts = st.get("state_ts")
+    return (st.get("state") in WATCH_TERMINAL
+            and isinstance(cutoff, (int, float))
+            and not isinstance(cutoff, bool)
+            and math.isfinite(cutoff)
+            and isinstance(st_ts, (int, float))
+            and not isinstance(st_ts, bool)
+            and math.isfinite(st_ts)
+            and st_ts + 1 <= cutoff)
 
 
 def _add_error(result, stage, error=None, exc=None, **extra):
@@ -136,10 +147,14 @@ def _load_watch_state(path):
     if not isinstance(seed_pending, bool):
         return "invalid", "watch state seed_pending must be a boolean"
     seed_cutoff = data.get("seed_cutoff")
-    if seed_cutoff is not None and (
-            isinstance(seed_cutoff, bool)
-            or not isinstance(seed_cutoff, (int, float))):
+    if isinstance(seed_cutoff, bool) \
+            or (seed_cutoff is not None
+                and not isinstance(seed_cutoff, (int, float))):
         return "invalid", "watch state seed_cutoff must be numeric or null"
+    if seed_cutoff is not None and not math.isfinite(seed_cutoff):
+        return "invalid", "watch state seed_cutoff must be finite"
+    if seed_pending and seed_cutoff is None:
+        return "invalid", "watch state seed_pending requires seed_cutoff"
     normalized_lc = {}
     for did, entry in last_collect.items():
         if not isinstance(did, str):
@@ -186,7 +201,7 @@ def _save_watch_state(path, notified, last_collect, after,
         "seed_pending": bool(seed_pending),
         "seed_cutoff": seed_cutoff,
     }
-    payload = json.dumps(data, ensure_ascii=False)
+    payload = json.dumps(data, ensure_ascii=True)
     if not force:
         try:
             if path.exists() and path.read_text(encoding="utf-8") == payload:
@@ -276,6 +291,8 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
     using_default_states = states_fn is None
     ledger_error = None
     ledger_fatal = None
+    snapshot_ready = False
+    runtime_ledger_errors = []
     if using_default_states:
         try:
             events, ledger_errors = pd.read_ledger_with_errors()
@@ -285,26 +302,56 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
         if ledger_errors:
             ledger_error = (f"ledger has {len(ledger_errors)} read error(s); "
                             "state transitions deferred")
+        snapshot_ready = bool(events)
         before = pd.derive_states(events)
+
         def states_fn():
             try:
-                ev, _ = pd.read_ledger_with_errors()
-            except pd.LedgerReadError:
+                ev, errs = pd.read_ledger_with_errors()
+            except pd.LedgerReadError as e:
+                runtime_ledger_errors.append(str(e))
                 return {}
+            if errs:
+                runtime_ledger_errors.append(
+                    f"ledger has {len(errs)} read error(s); "
+                    "state transitions deferred")
             return pd.derive_states(ev)
     else:
         before = states_fn()
     queued = sum(1 for s in before.values() if s.get("state") == "queued")
     result = {"queued": queued, "flushed": False, "collected": [],
               "transitions": [], "dry_run": dry_run, "errors": []}
+    state_path = Path(state_path or _state_path())
     if ledger_fatal:
         result["error"] = ledger_fatal
         result["dry_run"] = dry_run
+        if not dry_run:
+            try:
+                load_status, _ = _load_watch_state(state_path)
+                if load_status == "missing":
+                    _save_watch_state(state_path, set(), {}, {}, [], True,
+                                      time.time(), force=True)
+            except Exception as e:
+                _add_error(result, "watch_state_save", exc=e)
         return result
+    initial_ledger_error = bool(ledger_error)
     if ledger_error:
         _add_error(result, "ledger", error=ledger_error)
-    state_path = Path(state_path or _state_path())
+    ledger_ready = snapshot_ready if using_default_states else _ledger_ready()
+    runtime_seen = 0
+
+    def record_runtime_errors():
+        nonlocal runtime_seen
+        while runtime_seen < len(runtime_ledger_errors):
+            _add_error(result, "ledger",
+                       error=runtime_ledger_errors[runtime_seen])
+            runtime_seen += 1
+
     if dry_run:
+        if ledger_error:
+            result["preview_deferred"] = (
+                "ledger read errors; transition preview suppressed")
+            return result
         load_status, loaded = _load_watch_state(state_path)
         if load_status == "invalid":
             _add_error(result, "watch_state", error=loaded)
@@ -318,20 +365,16 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                     result["transitions"].append(t)
             return result
         if load_status == "missing":
-            notified = set() if not _ledger_ready() else {
+            notified = set() if not ledger_ready else {
                 d for d, s in before.items()
                 if s.get("state") in WATCH_TERMINAL}
         else:
             notified = set(loaded.get("notified") or [])
-            if loaded.get("seed_pending") and _ledger_ready():
+            if loaded.get("seed_pending") and ledger_ready \
+                    and not initial_ledger_error:
                 cutoff = loaded.get("seed_cutoff")
                 for d, s in before.items():
-                    st_ts = s.get("state_ts")
-                    if s.get("state") in WATCH_TERMINAL \
-                            and cutoff is not None \
-                            and isinstance(st_ts, (int, float)) \
-                            and not isinstance(st_ts, bool) \
-                            and st_ts <= cutoff:
+                    if _seed_eligible(s, cutoff):
                         notified.add(d)
         for did, st in before.items():
             wire_state = _transition_state(st)
@@ -349,9 +392,10 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
         wstate = {"notified": [], "last_collect": {},
                   "hook_deferred": [], "seed_pending": False}
     elif load_status == "missing":
-        seed_pending = (using_default_states and not _ledger_ready())
+        seed_pending = (using_default_states
+                        and (not ledger_ready or initial_ledger_error))
         # First run: seed existing terminals as notified so history is not
-        # replayed, unless the ledger file is temporarily absent/empty.
+        # replayed, unless the ledger file is temporarily absent/empty/errored.
         wstate = {"notified": [] if seed_pending else [
                       d for d, s in before.items()
                       if s.get("state") in WATCH_TERMINAL],
@@ -365,25 +409,32 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
     hook_deferred = list(wstate.get("hook_deferred") or [])
     seed_pending = bool(wstate.get("seed_pending"))
     seed_cutoff = wstate.get("seed_cutoff")
-    if seed_pending and using_default_states and _ledger_ready():
+    if seed_pending and using_default_states and ledger_ready \
+            and not initial_ledger_error and not runtime_ledger_errors:
         for d, s in before.items():
-            st_ts = s.get("state_ts")
-            if s.get("state") in WATCH_TERMINAL \
-                    and seed_cutoff is not None \
-                    and isinstance(st_ts, (int, float)) \
-                    and not isinstance(st_ts, bool) \
-                    and st_ts <= seed_cutoff:
+            if _seed_eligible(s, seed_cutoff):
                 notified.add(d)
         seed_pending = False
         seed_cutoff = None
+    if using_default_states and load_status == "missing" and seed_pending:
+        try:
+            _save_watch_state(state_path, notified, last_collect, {},
+                              hook_deferred, seed_pending=True,
+                              seed_cutoff=seed_cutoff, force=True)
+        except Exception as e:
+            _add_error(result, "watch_state_save", exc=e)
     hook_invalid = on_terminal is not None and (
         not isinstance(on_terminal, str) or not on_terminal.strip())
     if hook_invalid:
         _add_error(result, "on_terminal",
                    error="on-terminal command must not be empty")
     if using_default_states:
-        qdir = pd.queue_dir()
-        has_markers = qdir.exists() and any(qdir.glob("*.json.failed"))
+        has_markers = False
+        try:
+            qdir = pd.queue_dir()
+            has_markers = qdir.exists() and any(qdir.glob("*.json.failed"))
+        except Exception as e:
+            _add_error(result, "quarantine", exc=e)
         if has_markers:
             try:
                 with pd._send_lock(nonblocking=True):
@@ -453,6 +504,7 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
         reconcile = reconcile_fn or pd.reconcile_dispatch
         try:
             current = states_fn()
+            record_runtime_errors()
             if not isinstance(current, dict):
                 raise TypeError("states response is not an object")
         except Exception as e:
@@ -617,12 +669,14 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
     after_ok = True
     try:
         after = states_fn()
+        record_runtime_errors()
         if not isinstance(after, dict):
             raise TypeError("states response is not an object")
     except Exception as e:
         after = {}
         after_ok = False
         _add_error(result, "states", exc=e)
+    ledger_error_active = initial_ledger_error or bool(runtime_ledger_errors)
 
     save_error_reported = False
 
@@ -640,7 +694,7 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                 save_error_reported = True
             return False
 
-    if state_valid and after_ok and ledger_error is None:
+    if state_valid and after_ok and not ledger_error_active:
         for did, st in after.items():
             wire_state = _transition_state(st)
             if wire_state in WATCH_TERMINAL and did not in notified:
@@ -649,10 +703,11 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                 if st.get("report"):
                     t["report"] = st["report"]
                 result["transitions"].append(t)
-        if hook_invalid or not on_terminal:
+        if hook_invalid:
+            pass
+        elif not on_terminal:
             for t in result["transitions"]:
-                if not hook_invalid:
-                    notified.add(t["dispatch_id"])
+                notified.add(t["dispatch_id"])
             hook_deferred = []
         elif on_terminal:
             order = {d: i for i, d in enumerate(hook_deferred)}
@@ -661,6 +716,7 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
             ordered_ids = [t["dispatch_id"] for t in result["transitions"]]
             deferred_front = []
             failed_ids = []
+            hook_deferred = list(ordered_ids)
             if result["transitions"] and not persist(force=True):
                 for t in result["transitions"]:
                     t["on_terminal_error"] = (
@@ -711,13 +767,7 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                         notified.add(did)
                         hook_deferred = [
                             x for x in ordered_ids if x not in notified]
-                        if not persist():
-                            for rem in result["transitions"][idx + 1:]:
-                                if "on_terminal_error" not in rem:
-                                    rem["on_terminal_error"] = (
-                                        "deferred: watch state save failed")
-                                deferred_front.append(rem["dispatch_id"])
-                            break
+                        persist()
                 hook_deferred = deferred_front + failed_ids
         if after_ok:
             pending_notified_terms = {

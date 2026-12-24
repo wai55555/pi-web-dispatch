@@ -223,13 +223,21 @@ notifications are at-least-once: a non-zero hook exit or exception is
 recorded and retried next cycle, state is saved after each successful
 notification, and hook output is captured rather than mixed into the JSON.
 A missing state file seeds existing terminals (unless the ledger file is
-absent or empty, in which case seeding is deferred until it has content so
-new terminals are not lost); a corrupt or malformed state
-file is reported and left untouched instead of replaying or dropping
-notifications. The state file is only rewritten when its content changes,
-and `notified` is retained unpruned: state grows linearly with dispatch
-history and is fsynced per successful hook, an accepted at-least-once
-tradeoff. To recover a corrupt file, repair it to valid JSON with
+absent, empty, or whitespace-only, in which case seeding is deferred until it
+has content so new terminals are not lost; only terminals with
+`state_ts + 1 <= seed_cutoff` are seeded, and same-second/newer terminals are
+replayed); a corrupt or malformed state file (including `seed_pending` with a
+missing/non-finite cutoff) is reported and left untouched instead of replaying
+or dropping notifications. While the ledger is missing/empty, flush holds
+queue entries with a non-zero exit without deleting or sending them, and
+queues with a coexisting `.failed` marker stay held until recovery succeeds.
+The state file is only rewritten when its content changes (except the
+pre-hook persistability probe, which always rewrites/fsyncs before running
+hooks), and `notified` is retained unpruned: state grows linearly with
+dispatch history and is fsynced per successful hook, an accepted
+at-least-once tradeoff. Ledger read errors suppress watch transitions and
+persistence, and `collect`/`flush` return non-zero with unified ledger error
+messages (including IO/decode failures). To recover a corrupt file, repair it to valid JSON with
 `notified` listing already-notified dispatch ids (and `last_collect` as an
 object), or restore a backup; do not delete it while unnotified terminals
 exist, because a missing file seeds all current terminals as notified, and
@@ -243,15 +251,16 @@ decoding for output) and a 120-second per-hook timeout capped to the
 remaining 300-second per-cycle hook budget, killing the hook's process
 group. Spawn time and post-timeout kill/drain (up to about 5 seconds) can
 slightly exceed the nominal budget; failed/deferred transitions are rotated
-for the next cycle and a state-save failure stops the remaining hooks that
-cycle. Descendants that detach via `setsid` may survive, and descendants
+for the next cycle, and if a state save fails after an individual hook
+succeeds the remaining hooks still run for that cycle (at-least-once retry). Descendants that detach via `setsid` may survive, and descendants
 that keep stdout/stderr open can delay completion until timeout even after
 the hook exits successfully; such a hook is treated as failed and retried
 every cycle. Stderr is included in timeout errors when it can be captured. `--dry-run` reports the queued count
 and a preview of currently terminal, unnotified transitions without side
 effects, state writes, or running hooks; it does not simulate collect or
 abandonment transitions (with an invalid state file it previews all current
-terminals to help rebuild `notified`). An empty `--on-terminal` is rejected
+terminals to help rebuild `notified`, while ledger read errors suppress the
+preview and report `preview_deferred`). An empty `--on-terminal` is rejected
 at CLI validation before the cycle runs.
 When statuses cannot be fetched (including malformed entries or a missing
 `statuses` key), reports are still collected without abandonment checks

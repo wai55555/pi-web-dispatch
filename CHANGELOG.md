@@ -138,7 +138,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   non-field lines are fully token-checked while field lines remain ignored
   (documented asymmetry); quoted goal markers cancel queued sends to avoid
   double execution; and README/design parser, timeout, exit-code and
-  malformed-queue wording matches the implementation. Parser ownership rules: any other-dispatch id token on the marker
+  malformed-queue wording matches the implementation. Queue/ledger safety
+  now holds flush entries while the ledger is absent/empty/whitespace-only,
+  holds queues with coexisting quarantine markers or incomplete recovery,
+  suppresses watch transitions/persistence on mid-cycle ledger errors, saves
+  bootstrap `seed_pending` with `seed_cutoff` on initial ledger errors/fatal
+  reads, validates finite cutoff (missing/invalid is an invalid state),
+  seeds only `state_ts + 1 <= cutoff`, wraps ledger IO/decode errors as
+  unified ledger errors, returns non-zero from collect on ledger errors,
+  suppresses dry-run preview on ledger errors, continues remaining hooks
+  after a post-hook state-save failure (at-least-once), preserves
+  deferred order on invalid hook cycles, uses ASCII-safe JSON for ledger and
+  watch state, and aligns closing-marker adjacency/suffix-own-id parsing and
+  literal-segment normalization/drop semantics with docs. Parser ownership rules: any other-dispatch id token on the marker
   line, in the bounded preceding region (up to 5 lines), on internal
   non-field lines, or on the closing marker blocks the block; field-line
   values remain ignored (documented asymmetry); literal prefixed dedicated

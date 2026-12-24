@@ -154,13 +154,18 @@ non-free-text field value (`status`/`commits`/`tests`, not `unresolved` or
 `decisions`) is treated as a dedicated-line separator: each subsequent
 literal segment is token-scanned for other ids (blocking the block, even
 when the segment also parses as a field line) and, if it matches a field
-line, updates that field. A
+line, updates that field; non-field literal continuation segments are
+scanned and then discarded rather than appended to the value. The
+literal-newline normalization fallback applies the same other-id rejection,
+so a normalized field line cannot bypass the literal scan. A
 closing marker line with any other-id token blocks the block; otherwise its
-own id may validate the preceding block, and consecutive pure closing
-markers after a valid report are all checked (any other-id token on any of
-them blocks the block). Own-id validation accepts
+own id may validate the preceding block. Only physically consecutive pure
+closing markers (blank lines allowed; any nonblank line such as prose ends
+the chain) after a valid report are all checked, and any other-id token on
+those blocks the block. Own-id validation accepts
 allowed wrappers (`*`, `_`, `#`, `!`, parentheses, singular `Report`,
-status-first `status: <value> id:<id>`) and literal-newline equivalents; a
+status-first `status: <value> id:<id>`, and closing/status suffix forms
+`end id:<id>` / `done id:<id>`) and literal-newline equivalents; a
 marker line with no id token (including prose prefixes such as
 `Goal complete:`) still uses inline/dedicated ids in the block. A
 `goal_complete` fallback to `done` is used only when all id tokens in the
@@ -300,39 +305,58 @@ a per-cycle 300-second total budget: default subprocess hooks are capped to
 the remaining budget (spawn time and post-timeout kill/drain of up to about
 5 seconds can slightly exceed the nominal budget), failed/deferred
 transitions are rotated to the front of the next cycle and persisted in
-`hook_deferred` so later transitions are not starved, and a watch-state save
-failure after a successful hook stops the remaining hooks for that cycle
-(watch probes persistability by persisting state before running hooks when
-its content differs, deferring all transitions equally; when the pre-hook
-content matches the file the write is skipped, so a late failure still
-defers the remaining hooks under the documented at-least-once contract).
-State writes use best-effort fsync of the temp file and directory without
-failing the save. `notified` entries are retained even when a dispatch is
-temporarily absent from a snapshot; this means the state grows with
-dispatch history and is rewritten/fsynced per successful hook, an accepted
-at-least-once tradeoff (pruning can replay notifications after temporary
-ledger loss). Initial seeding is deferred with `seed_pending` when the
-ledger file is temporarily absent or empty, and completed once the ledger
-has content: only terminal entries whose `state_ts` is at or before the
-recorded `seed_cutoff` are seeded, so terminals that arrived in between are
-still notified (`--dry-run` applies the same rule without writing state).
-When the ledger has partial read errors, watch/collect refuse new state
-transitions (reported as errors / non-zero exits) instead of overwriting
-existing terminal states, and `append_ledger_if_current` raises so no
-transition is appended; all-invalid ledgers surface a unified ledger error
-instead of a traceback. Quarantine recovery is deferred with an error while
-the ledger file is missing or has read errors; stale markers are cleaned
-only when the ledger exists and has no read errors, and stale markers are
-checked before `recover_event` validation so an invalid-event stale marker
-does not wedge recovery. Watch recovery runs without the flush lock path:
-it takes the send lock non-blockingly only when `.failed` markers exist and
-reports contention as an error. Flush re-reads the ledger after recovery
-before deriving states so `max_active` reflects recovered dispatches, and
-queue files whose invalid JSON/non-object/bad meta is tied to a `queued`
-ledger dispatch (by filename id or meta id) are held with a non-zero exit
-instead of unlinked. Watch state is rewritten only when its content
-changed, and `hook_deferred` is pruned to still-unnotified terminals before
-saving. Quarantined `.failed` markers are
+`hook_deferred` so later transitions are not starved, When transitions are about to run,
+watch first probes persistability by rewriting/fsyncing state before any
+hook runs (even if the content matches: this is the one exception to the
+unchanged-content write skip), deferring all transitions equally if that
+fails. A save failure after an individual hook succeeds does not stop the
+remaining hooks: they all run in the same cycle and persist is retried after
+each success, so the contract stays at-least-once without starving later
+transitions. State writes use best-effort fsync of the temp file and
+directory without failing the save. `notified` entries are retained even
+when a dispatch is temporarily absent from a snapshot; this means the state
+grows linearly with dispatch history and is rewritten/fsynced per successful
+hook, an accepted at-least-once tradeoff (pruning can replay notifications
+after temporary ledger loss). Initial seeding is deferred with
+`seed_pending` when the ledger file is temporarily absent, empty, or
+whitespace-only, and completed once the ledger snapshot has content: only
+terminal entries with `state_ts + 1 <= seed_cutoff` (definitively older
+than the cutoff, since ledger timestamps are second-granularity) are
+seeded, so terminals in the ambiguous same-second or later region are
+replayed rather than lost (`--dry-run` applies the same rule without
+writing state). Validation rejects `seed_pending` states with missing or
+non-finite `seed_cutoff` instead of guessing; when an initial ledger
+read error/fatal error occurs with no state file, watch still saves
+`seed_pending` plus a cutoff so recovery does not replay or lose history.
+When the ledger has partial read errors (including errors appearing in the
+mid-cycle current/after re-reads), watch/collect refuse new state
+transitions, suppress notifications and state persistence, and surface
+non-zero errors; `collect` returns non-zero for ledger errors even with no
+targets, `--dry-run` suppresses its preview and records
+`preview_deferred`, and throttle state is simply not persisted while ledger
+errors persist (accepted tradeoff). `append_ledger_if_current` raises so no
+transition is appended; all-invalid ledgers and IO/decoding failures surface
+a unified ledger error instead of a traceback. Quarantine recovery is
+deferred with an error while the ledger file is missing, empty, or has read
+errors; stale markers are cleaned only when the ledger exists and has no
+read errors, and stale markers are checked before `recover_event`
+validation so an invalid-event stale marker does not wedge recovery. While
+the ledger is missing/empty/whitespace-only, flush holds all queue entries
+with a non-zero exit and performs no deletions or sends; once recovery
+reports any error, remaining queue processing is held (no orphan cleanup or
+delivery), and a queue entry whose `.failed` quarantine marker coexists is
+always held until recovery removes it. Watch recovery runs without the
+flush lock path: it takes the send lock non-blockingly only when `.failed`
+markers exist (marker discovery errors are reported as quarantine errors and
+the cycle continues) and reports contention as an error. Flush re-reads the
+ledger after recovery before deriving states so `max_active` reflects
+recovered dispatches, and queue files whose invalid JSON/non-object/bad meta
+is tied to a `queued` ledger dispatch (by filename id or meta id) are held
+with a non-zero exit instead of unlinked. Watch state is rewritten only
+when its content changed (except the pre-hook probe above), and
+`hook_deferred` is pruned to still-unnotified terminals before saving while
+an invalid on-terminal hook preserves the existing deferred order for the
+next valid cycle. Quarantined `.failed` markers are
 recorded even when rename falls back; if marker creation fails, the queue file is invalidated instead
 of unlinked so it cannot be settled as queue-lost.
 
