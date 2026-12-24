@@ -85,7 +85,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scans.
 - `send` serializes duplicate checks through delivery with a reentrant send
   lock (skipped for `--dry-run`, released during `--wait`/nested waits) and
-  rechecks duplicates after save-first wait/lock reacquisition;
+  rechecks duplicates after save-first wait/lock reacquisition; strict
+  `fetch_messages` payload validation queues/errors send when session
+  messages cannot be verified;
   `flush` shares that lock and returns a locked sentinel when nonblocking,
   isolates deliver exceptions and cleanup failures, tolerates post-apply
   package write failures, requires matching package hash markers, validates
@@ -99,9 +101,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unlinking it; malformed apply responses and non-integer `appliedThrough`
   become recorded `unknown` without resend; quarantined `.failed`
   dispatches are never queue-lost abandoned and checks tolerate rename
-  races. Goal packages require `/goal Read <goal_path>`, report id and hash;
-  flush rejects duplicate same-hash/same-mode dispatches. Statuses/entry
-  deferred collections use the short 60-second throttle; inner
+  races. Goal packages require the exact `/goal Read <goal_path> and complete the
+  work exactly as instructed there.` first line, token-bounded report id and
+  hash; normal packages require `[pi-dispatch] ` header and token-bounded
+  fields. Flush rejects duplicate same-hash/same-mode dispatches, refreshes
+  states after already-present records, cancels duplicate queue entries,
+  blocks record-failed same-content follow-ups, and holds on invalid/missing
+  message payloads. The first-id-token ownership rule applies across marker
+  fields, preceding headers and literal forms; statuses/entry deferred
+  collections use the short 60-second throttle; inner
   `BlockingIOError`s are no longer confused with send-lock contention; and
   project/base/type `hash:` injection and prefix/dedicated-id parser forms
   are handled consistently. Queue/package cleanup on ledger failure, `register-session`

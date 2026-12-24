@@ -739,3 +739,24 @@ def test_statuses_unavailable_uses_short_throttle(tmp_path):
     pw.cycle(**kw)
     pw.cycle(**kw)
     assert len(seen) == 2
+
+
+def test_entry_error_with_activity_uses_short_throttle(tmp_path):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": [], "last_collect": {}}')
+    sent = {"a": _st("a", "sent")}
+    seen = []
+    times = iter([1000.0, 1030.0, 1100.0])
+    entry = {"lastActivityAt": "T1", "activity": "oops"}
+
+    def reconcile(st, proj, by, statuses=None, **kw):
+        seen.append(st["dispatch_id"])
+        return "sent", "grace"
+
+    kw = dict(states_fn=_seq(sent), statuses_fn=lambda: {"sess-1": entry},
+              registry_fn=lambda: REG, reconcile_fn=reconcile,
+              state_path=state, now_fn=lambda: next(times))
+    pw.cycle(**kw)
+    pw.cycle(**kw)
+    pw.cycle(**kw)
+    assert len(seen) == 2

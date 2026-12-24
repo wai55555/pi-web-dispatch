@@ -411,10 +411,7 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
             if entry_error:
                 _add_error(result, "status_entry", error=entry_error,
                            dispatch_id=did)
-                activity = (entry.get("lastActivityAt")
-                            if isinstance(entry, dict) else None)
-                if activity is None:
-                    activity = "__status_entry_invalid__"
+                activity = "__status_entry_invalid__"
                 prev = last_collect.get(did)
                 if isinstance(prev, dict) and not prev.get("legacy") \
                         and prev.get("activity") == activity:

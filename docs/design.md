@@ -139,16 +139,19 @@ Report contract: ...
   rejected before sending. Credentials do not belong in packages.
 
 Parser boundaries: ownership is decided by the first id token in the
-block's marker/header region (the marker line, a dedicated id-only header
-line, or an attached closing marker, case-insensitive and in literal-newline
-form, even if it appears after fields). Dedicated id lines accept only
-wrapper/marker punctuation (`*`, `_`, `#`, `!`, parentheses, optional
-`Report`) around the id token; arbitrary prose words, field values, lists,
-and field-like lines such as `STATUS: ...` do not validate an id-less
-block. A block whose marker/header first id token names another dispatch id
-is not claimed by a later own-id header, and line-start markers with
-id-like tokens are recognized as block boundaries even when the id token has
-an invalid suffix (so following fields do not leak into a previous report).
+block's marker/header region (the marker line including after field values,
+preceding header lines, a dedicated id-only header line, or an attached
+closing marker, case-insensitive and in literal-newline form). A block whose
+marker line or preceding header first id token names another dispatch id is
+not claimed by a later own-id header. For own-id validation, marker-line and
+dedicated-header ids must be in structured header form (allowed wrappers
+`*`, `_`, `#`, `!`, parentheses, optional `Report`, or status-first
+`status: <value> id:<id>`); arbitrary prose notes such as
+`status: done note id:<own>` do not validate. For non-field block lines,
+another id token still blocks the block while an own id mention does not
+validate it (asymmetric by design). Line-start markers with id-like tokens
+are recognized as block boundaries even when the id token has an invalid
+suffix (so following fields do not leak into a previous report).
 Trailing punctuation after an id is tolerated only when it is not followed
 by any non-space continuation, including repeated punctuation such as
 `!!` before whitespace/end; `.0`/`/0`/`:0`, `#note`, `!x`, `..x`, and
@@ -199,7 +202,10 @@ scheduler loop can simply retry on its next cycle.
 
 `flush` rechecks the ledger immediately before sending and appends `sent`
 only if the dispatch is still `queued` after `apply`; a dispatch cancelled
-or abandoned concurrently is not resurrected in the ledger. `flush` and
+or abandoned concurrently is not resurrected in the ledger. It refreshes
+ledger states after already-present records, cancels duplicate queued
+entries, and blocks same-content follow-ups in the same cycle after a
+record-failed apply. `flush` and
 `send` share the same reentrant send lock around preflight/delivery, so
 `max_active` is respected across them; `--wait` temporarily releases that
 lock while waiting (including nested `--save-first` waits), and a
@@ -209,10 +215,14 @@ a save-first wait and lock reacquisition, the outer send re-reads the ledger
 and re-runs duplicate detection; flush also skips a queued dispatch when
 another same-hash/same-mode dispatch is already sent/replied/etc. Before
 sending, flush checks whether the session already contains a matching user
-message (structured header id/hash/type/project/base match for normal
-packages; `/goal Read <path>` + report id + hash for goal packages) and
-records `sent` instead of resending; if session messages cannot be fetched,
-the dispatch is held rather than sent. Goal package validation also requires
+message (exact `[pi-dispatch] ` header with token-bounded id/hash/type/
+project/base for normal packages; exact `/goal Read <goal_path> and complete
+the work exactly as instructed there.` first line plus token-bounded report
+id and hash for goal packages) and records `sent` instead of resending; if
+session messages cannot be fetched or the payload is not a list, the
+dispatch is held rather than sent. `fetch_messages` requires a dict response
+with a list `messages` key. Send fails/queues instead of proceeding when
+session messages cannot be verified. Goal package validation also requires
 the first line `/goal Read <meta goal_path>` plus report id and hash. The already
 applied message cannot be recalled, and when a cancellation races with an
 in-flight apply the delivered message is not recorded as `sent` or collected
