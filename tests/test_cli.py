@@ -3806,3 +3806,230 @@ def test_nonblocking_flush_propagates_inner_blocking_io(env, monkeypatch):
     monkeypatch.setattr(pd, "_cmd_flush_locked_inner", inner)
     with pytest.raises(BlockingIOError):
         pd.cmd_flush(None, nonblocking=True)
+
+
+# ---------------------------------------------------------------- review fixes 16
+def test_flush_holds_on_existing_unknown_same_content(env, monkeypatch):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["demo-app"]["max_active"] = 2
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    content_hash = "a" * 64
+    pd.append_ledger("a" * 16, "demo-app", "sess-1", "unknown",
+                     {"content_hash": content_hash, "base": "b",
+                      "type": "review-fix"})
+    did2 = "b" * 16
+    pd.queue_package(
+        did2, "demo-app", {"session": "sess-1"}, "review-fix", "b",
+        content_hash,
+        pd.build_package(did2, "review-fix", "demo-app", "b",
+                         content_hash, "body"), "max_active")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    states = pd.derive_states(pd.read_ledger())
+    assert states["a" * 16]["state"] == "unknown"
+    assert states[did2]["state"] == "queued"
+    assert list((env["tmp"] / "queue").glob("*.json"))
+
+
+def test_flush_holds_second_queue_when_first_becomes_unknown(env, monkeypatch):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["demo-app"]["max_active"] = 2
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    content_hash = "a" * 64
+    calls = []
+
+    def fake_apply(*a, **kw):
+        calls.append(1)
+        return "unknown"
+
+    monkeypatch.setattr(pd, "apply_message", fake_apply)
+    for did in ("a" * 16, "b" * 16):
+        pd.queue_package(
+            did, "demo-app", {"session": "sess-1"}, "review-fix", "b",
+            content_hash,
+            pd.build_package(did, "review-fix", "demo-app", "b",
+                             content_hash, "body"), "max_active")
+    assert pd.main(["flush"]) == 0
+    assert len(calls) == 1
+    states = pd.derive_states(pd.read_ledger())
+    assert states["a" * 16]["state"] == "unknown"
+    assert states["b" * 16]["state"] == "queued"
+
+
+def test_send_fetch_failure_then_flush_detects_existing_hash(env, monkeypatch):
+    body_text = env["body"].read_text(encoding="utf-8")
+    content_hash = pd.compute_content_hash("demo-app", "abc1234", body_text)
+    existing = "a" * 16
+    env["fake"].messages["sess-1"].append(
+        _msg("user", pd.build_package(existing, "review-fix", "demo-app",
+                                      "abc1234", content_hash, body_text)))
+    fail = [True]
+    real_fetch = pd.fetch_messages
+
+    def flaky_fetch(session, cwd):
+        if fail[0]:
+            raise RuntimeError("messages down")
+        return real_fetch(session, cwd)
+
+    monkeypatch.setattr(pd, "fetch_messages", flaky_fetch)
+    assert pd.main(send_args(env["body"])) == 4
+    queued = [s for s in pd.derive_states(pd.read_ledger()).values()
+              if s["state"] == "queued"]
+    assert len(queued) == 1
+    queued_did = queued[0]["dispatch_id"]
+    fail[0] = False
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    assert pd.derive_states(pd.read_ledger())[queued_did]["state"] == "cancelled"
+
+
+def test_duplicate_cancel_ledger_failure_keeps_queue_and_errors(env, monkeypatch):
+    content_hash = "a" * 64
+    pd.append_ledger("a" * 16, "demo-app", "sess-1", "sent",
+                     {"content_hash": content_hash, "base": "b",
+                      "type": "review-fix"})
+    did2 = "b" * 16
+    pd.queue_package(
+        did2, "demo-app", {"session": "sess-1"}, "review-fix", "b",
+        content_hash,
+        pd.build_package(did2, "review-fix", "demo-app", "b",
+                         content_hash, "body"), "max_active")
+
+    def boom(*a, **kw):
+        raise OSError("ledger full")
+
+    monkeypatch.setattr(pd, "append_ledger_if_current", boom)
+    assert pd.main(["flush"]) == 1
+    assert pd.derive_states(pd.read_ledger())[did2]["state"] == "queued"
+    assert list((env["tmp"] / "queue").glob(f"{did2}.json"))
+
+
+def test_parse_report_preceding_other_blocks_own_marker_internal_closing():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    cases = [
+        f"id:{other}\n[pi-dispatch-report] id:{did}\nstatus: done\n",
+        f"# id:{other}\n[pi-dispatch-report] id:{did}\nstatus: done\n",
+        f"note id:{other}\n[pi-dispatch-report] id:{did}\nstatus: done\n",
+        f"id:{other}\n[pi-dispatch-report]\nid:{did}\nstatus: done\n",
+        f"id:{other}\n[pi-dispatch-report]\nstatus: done\ncommits: x\n"
+        f"[pi-dispatch-report] Report id:{did}\n",
+        f"id:{other}\n[pi-dispatch-report] id:{did}\\nstatus: done\\ncommits: x",
+    ]
+    for text in cases:
+        assert pd.parse_report(text, did) is None, text
+
+
+def test_send_fetch_failure_preflight_missing_or_model_mismatch(env, monkeypatch):
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["demo-app"]["session"] = "sess-missing"
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    monkeypatch.setattr(pd, "fetch_messages",
+                        lambda session, cwd: (_ for _ in ()).throw(
+                            RuntimeError("messages down")))
+    assert pd.main(send_args(env["body"])) == 3
+    assert env["fake"].apply_count == 0
+    reg["projects"]["demo-app"]["session"] = "sess-1"
+    reg["projects"]["demo-app"]["expected_model"] = "provider-a/model-x"
+    env["fake"].statuses["sess-1"]["model"] = {
+        "provider": "provider-b", "id": "model-y"}
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    assert pd.main(send_args(env["body"])) == 3
+
+
+def test_record_failed_duplicate_cancels_instead_of_quarantine(env, monkeypatch):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["demo-app"]["max_active"] = 2
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    content_hash = "a" * 64
+    monkeypatch.setattr(pd, "apply_message", lambda *a, **kw: "applied")
+    real_append = pd.append_ledger_if_current
+    state = {"failed_once": False}
+
+    def flaky_append(*a, **kw):
+        if not state["failed_once"]:
+            state["failed_once"] = True
+            raise OSError("ledger full")
+        return real_append(*a, **kw)
+
+    monkeypatch.setattr(pd, "append_ledger_if_current", flaky_append)
+    for did in ("a" * 16, "b" * 16):
+        pd.queue_package(
+            did, "demo-app", {"session": "sess-1"}, "review-fix", "b",
+            content_hash,
+            pd.build_package(did, "review-fix", "demo-app", "b",
+                             content_hash, "body"), "max_active")
+    assert pd.main(["flush"]) == 1
+    states = pd.derive_states(pd.read_ledger())
+    assert states["a" * 16]["state"] == "cancelled"
+    assert states["b" * 16]["state"] == "cancelled"
+    qdir = env["tmp"] / "queue"
+    assert not list(qdir.glob("*.json"))
+    assert not list(qdir.glob("*.failed"))
+
+
+def test_flush_structural_scattered_goal_and_duplicate_header_fields(env, capsys):
+    did = "a" * 16
+    content_hash = "a" * 64
+    goal_path = "/tmp/real-goal.md"
+    first = (f"/goal Read {goal_path} and complete the work exactly as "
+             "instructed there.")
+    bad_pkg = pd.packages_dir() / f"{did}.txt"
+    bad_pkg.parent.mkdir(parents=True, exist_ok=True)
+    bad_pkg.write_text(
+        f"{first}\n[pi-dispatch-report]\nid:{did}\n(hash:{content_hash[:12]})\n",
+        encoding="utf-8")
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    pd.append_ledger(did, "demo-app", "sess-1", "queued",
+                     {"content_hash": content_hash, "base": "b",
+                      "type": "spec-impl", "mode": "goal",
+                      "goal_path": goal_path})
+    (qdir / f"{did}.json").write_text(json.dumps({
+        "dispatch_id": did, "project": "demo-app", "session": "sess-1",
+        "type": "spec-impl", "base": "b", "content_hash": content_hash,
+        "package_file": str(bad_pkg),
+        "extra": {"mode": "goal", "goal_path": goal_path}}), encoding="utf-8")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    # normal package duplicate header id must be rejected
+    did2 = "b" * 16
+    dup_pkg = pd.packages_dir() / f"{did2}.txt"
+    dup_pkg.write_text(
+        f"[pi-dispatch] id:{'f' * 16} type:review-fix project:demo-app "
+        f"base:b hash:{'b' * 12} id:{did2}\n---\nbody\n", encoding="utf-8")
+    pd.append_ledger(did2, "demo-app", "sess-1", "queued",
+                     {"content_hash": "b" * 64, "base": "b",
+                      "type": "review-fix"})
+    (qdir / f"{did2}.json").write_text(json.dumps({
+        "dispatch_id": did2, "project": "demo-app", "session": "sess-1",
+        "type": "review-fix", "base": "b", "content_hash": "b" * 64,
+        "package_file": str(dup_pkg), "extra": {}}), encoding="utf-8")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    assert "package header does not match" in capsys.readouterr().out
+
+
+def test_parse_report_literal_dedicated_prefixed_lines():
+    did = "0123456789abcdef"
+    for header in [f"# id:{did}", f"**Report** id:{did}",
+                   f"(Report) id:{did}", f"(id:{did})"]:
+        real = f"[pi-dispatch-report]\n{header}\nstatus: done\ncommits: abc\n"
+        lit = f"[pi-dispatch-report]\\n{header}\\nstatus: done\\ncommits: abc"
+        r1 = pd.parse_report(real, did)
+        r2 = pd.parse_report(lit, did)
+        assert r1 and r1["status"] == "done", header
+        assert r2 and r2["status"] == "done", header
+
+
+def test_dedicated_id_token_large_prefix_linear():
+    did = "0123456789abcdef"
+    line = " *" * 40000 + f" id:{did}"
+    text = f"[pi-dispatch-report]\n{line}\nstatus: done\ncommits: abc\n"
+    start = time.monotonic()
+    rep = pd.parse_report(text, did)
+    elapsed = time.monotonic() - start
+    assert rep["status"] == "done"
+    assert elapsed < 1.0

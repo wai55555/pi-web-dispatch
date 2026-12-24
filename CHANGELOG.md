@@ -87,7 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lock (skipped for `--dry-run`, released during `--wait`/nested waits) and
   rechecks duplicates after save-first wait/lock reacquisition; strict
   `fetch_messages` payload validation queues/errors send when session
-  messages cannot be verified;
+  messages cannot be verified and preflights missing/model mismatch first;
   `flush` shares that lock and returns a locked sentinel when nonblocking,
   isolates deliver exceptions and cleanup failures, tolerates post-apply
   package write failures, requires matching package hash markers, validates
@@ -104,12 +104,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   races. Goal packages require the exact `/goal Read <goal_path> and complete the
   work exactly as instructed there.` first line, token-bounded report id and
   hash; normal packages require `[pi-dispatch] ` header and token-bounded
-  fields. Flush rejects duplicate same-hash/same-mode dispatches, refreshes
-  states after already-present records, cancels duplicate queue entries,
-  blocks record-failed same-content follow-ups, and holds on invalid/missing
-  message payloads. The first-id-token ownership rule applies across marker
-  fields, preceding headers and literal forms; statuses/entry deferred
-  collections use the short 60-second throttle; inner
+  fields. Flush holds same-content queues when another dispatch is `unknown`,
+  cancels duplicate entries only after successful ledger cancellation,
+  detects same-hash packages under other dispatch ids, blocks record-failed
+  same-content follow-ups (cancel attempted before quarantine), and holds on
+  invalid/missing message payloads. Goal/report matching is same-line
+  marker/id and standalone hash-line based; duplicate normal header fields
+  are rejected. The first-id-token ownership rule applies across marker
+  fields, preceding headers and literal forms (preceding other ids override
+  later own ids; literal prefixed dedicated lines parse like real newlines;
+  dedicated-id scanning is linear); statuses/entry deferred collections use
+  the short 60-second throttle; inner
   `BlockingIOError`s are no longer confused with send-lock contention; and
   project/base/type `hash:` injection and prefix/dedicated-id parser forms
   are handled consistently. Queue/package cleanup on ledger failure, `register-session`

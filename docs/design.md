@@ -141,7 +141,9 @@ Report contract: ...
 Parser boundaries: ownership is decided by the first id token in the
 block's marker/header region (the marker line including after field values,
 preceding header lines, a dedicated id-only header line, or an attached
-closing marker, case-insensitive and in literal-newline form). A block whose
+closing marker, case-insensitive and in literal-newline form). A preceding
+header first id token naming another dispatch overrides any later own id in
+the marker line, internal dedicated line, or closing marker. A block whose
 marker line or preceding header first id token names another dispatch id is
 not claimed by a later own-id header. For own-id validation, marker-line and
 dedicated-header ids must be in structured header form (allowed wrappers
@@ -149,7 +151,9 @@ dedicated-header ids must be in structured header form (allowed wrappers
 `status: <value> id:<id>`); arbitrary prose notes such as
 `status: done note id:<own>` do not validate. For non-field block lines,
 another id token still blocks the block while an own id mention does not
-validate it (asymmetric by design). Line-start markers with id-like tokens
+validate it (asymmetric by design). Literal-newline forms split dedicated
+prefixed lines (`#`, `**Report**`, `(Report)`, `(id:...)`) the same way as
+real-newline forms. Line-start markers with id-like tokens
 are recognized as block boundaries even when the id token has an invalid
 suffix (so following fields do not leak into a previous report).
 Trailing punctuation after an id is tolerated only when it is not followed
@@ -203,9 +207,13 @@ scheduler loop can simply retry on its next cycle.
 `flush` rechecks the ledger immediately before sending and appends `sent`
 only if the dispatch is still `queued` after `apply`; a dispatch cancelled
 or abandoned concurrently is not resurrected in the ledger. It refreshes
-ledger states after already-present records, cancels duplicate queued
-entries, and blocks same-content follow-ups in the same cycle after a
-record-failed apply. `flush` and
+ledger states after already-present records, holds a same-content queued
+entry while another same-hash/same-mode dispatch is `unknown`, cancels
+duplicate queued entries only when the cancellation ledger append succeeds
+(otherwise keeps/errors), and blocks same-content follow-ups in the same
+cycle after a record-failed apply (trying cancel before quarantine).
+Hash-level session checks also cancel a queued send when the same hash is
+already present under another dispatch id. `flush` and
 `send` share the same reentrant send lock around preflight/delivery, so
 `max_active` is respected across them; `--wait` temporarily releases that
 lock while waiting (including nested `--save-first` waits), and a
@@ -215,14 +223,17 @@ a save-first wait and lock reacquisition, the outer send re-reads the ledger
 and re-runs duplicate detection; flush also skips a queued dispatch when
 another same-hash/same-mode dispatch is already sent/replied/etc. Before
 sending, flush checks whether the session already contains a matching user
-message (exact `[pi-dispatch] ` header with token-bounded id/hash/type/
-project/base for normal packages; exact `/goal Read <goal_path> and complete
-the work exactly as instructed there.` first line plus token-bounded report
-id and hash for goal packages) and records `sent` instead of resending; if
+message (exact `[pi-dispatch] ` header with unique, token-bounded id/hash/
+type/project/base fields for normal packages; exact `/goal Read <goal_path>
+and complete the work exactly as instructed there.` first line plus
+token-bounded report id on the same line as `[pi-dispatch-report]` and a
+standalone `(hash:<12>)` line for goal packages) and records `sent` instead
+of resending; if
 session messages cannot be fetched or the payload is not a list, the
 dispatch is held rather than sent. `fetch_messages` requires a dict response
 with a list `messages` key. Send fails/queues instead of proceeding when
-session messages cannot be verified. Goal package validation also requires
+session messages cannot be verified; a fetch failure preflights missing
+sessions/model mismatches as configuration errors first. Goal package validation also requires
 the first line `/goal Read <meta goal_path>` plus report id and hash. The already
 applied message cannot be recalled, and when a cancellation races with an
 in-flight apply the delivered message is not recorded as `sent` or collected

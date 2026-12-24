@@ -991,7 +991,8 @@ _STATUS_SUFFIX_RE = re.compile(
     r"success|succeeded|in-progress|in_progress)[.!]?$", re.IGNORECASE)
 _LITERAL_SPLIT_RE = re.compile(
     r"\\n(?=(?:status|commits|tests|decisions|unresolved)\s*:|"
-    r"(?i:(?:report\s+)?!?\s*id[:=][A-Za-z0-9_-]+)|\[pi-dispatch-report\])")
+    r"(?i:[#*_()!\s]*(?:report\b[#*_()!\s]*)?id[:=][A-Za-z0-9_-]+)|"
+    r"\[pi-dispatch-report\])")
 
 
 def _report_id_re(dispatch_id):
@@ -1109,12 +1110,31 @@ def _marker_line_header_id(line, dispatch_id):
     return "other"
 
 
+_ID_TOKEN_MATCH_RE = re.compile(r"id[:=]([A-Za-z0-9_-]+)", re.IGNORECASE)
+
+
 def _dedicated_id_token(line):
-    m = re.fullmatch(
-        r"\s*(?:[*_#]*\s*)?(?:!\s*)?(?:\(\s*)?(?:report\b\s*)?"
-        r"(?:\)\s*)?(?:[*_#]*\s*)?id[:=]([A-Za-z0-9_-]+)"
-        r"[.,;:)!?]*\s*", line, re.IGNORECASE)
-    return m.group(1) if m else None
+    s = line.strip()
+    pos = 0
+    n = len(s)
+    wrappers = "*_#()! \t"
+    while pos < n:
+        start = pos
+        while pos < n and s[pos] in wrappers:
+            pos += 1
+        m = _REPORT_WORD_RE.match(s, pos)
+        if m:
+            pos = m.end()
+            continue
+        if pos == start:
+            break
+    m = _ID_TOKEN_MATCH_RE.match(s, pos)
+    if not m:
+        return None
+    rest = s[m.end():].strip()
+    if rest and re.fullmatch(r"[.,;:)!?]*", rest) is None:
+        return None
+    return m.group(1)
 
 
 def _next_nonblank_is_field(lines, idx, end):
@@ -1204,6 +1224,28 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
         header_id = _marker_line_header_id(block_lines[0], dispatch_id)
         id_found = False
         block_other = False
+        preceding_own = False
+        if pos == 0:
+            start = max(0, idx - 5)
+        elif closing_flags[pos - 1]:
+            start = max(marker_indices[pos - 1] + 1, idx - 5)
+        else:
+            start = idx
+        for line in lines[start:idx]:
+            tok = _dedicated_id_token(line)
+            if tok is not None:
+                if tok == dispatch_id:
+                    preceding_own = True
+                else:
+                    block_other = True
+                break
+            token = _first_id_token(line)
+            if token is not None:
+                if token != dispatch_id:
+                    block_other = True
+                break
+        if block_other:
+            continue
         if header_id == "own":
             id_found = True
         elif header_id == "other":
@@ -1227,26 +1269,8 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
                     break
         if block_other:
             continue
-        if not id_found:
-            if pos == 0:
-                start = max(0, idx - 5)
-            elif closing_flags[pos - 1]:
-                start = max(marker_indices[pos - 1] + 1, idx - 5)
-            else:
-                start = idx
-            for line in lines[start:idx]:
-                tok = _dedicated_id_token(line)
-                if tok is not None:
-                    if tok == dispatch_id:
-                        id_found = True
-                    else:
-                        block_other = True
-                    break
-                token = _first_id_token(line)
-                if token is not None:
-                    if token != dispatch_id:
-                        block_other = True
-                    break
+        if not id_found and preceding_own:
+            id_found = True
         if not id_found and pos + 1 < len(marker_indices) \
                 and closing_flags[pos + 1]:
             if _marker_line_has_id(lines[marker_indices[pos + 1]],
@@ -2162,6 +2186,16 @@ def _cmd_send_locked(args):
                   f"{type(e).__name__}: {e}; steer not sent (not queued)",
                   file=sys.stderr)
             return 7
+        try:
+            outcome, reason = preflight(args.project, proj, states)
+        except Exception:
+            outcome, reason = None, None
+        if outcome in ("missing", "model-mismatch"):
+            suffix = ("not recreated automatically"
+                      if outcome == "missing" else "nothing was sent")
+            print(f"ERROR: {reason} (project {args.project}, "
+                  f"session={proj['session']}); {suffix}", file=sys.stderr)
+            return 3
         queue_package(dispatch_id, args.project, proj, args.type, args.base,
                       content_hash, package_text,
                       f"could not verify session messages: {e}", extra)
@@ -2366,9 +2400,26 @@ def _hash_token_search(text, hash12):
 
 
 def _report_id_present(text, dispatch_id):
-    if "[pi-dispatch-report]" not in text:
-        return False
-    return re.search(_report_id_re(dispatch_id), text) is not None
+    id_re = _report_id_re(dispatch_id)
+    for line in text.splitlines():
+        if "[pi-dispatch-report]" in line and re.search(id_re, line):
+            return True
+    return False
+
+
+def _goal_hash_present(text, hash12):
+    target = f"(hash:{hash12})"
+    return any(line.strip() == target for line in text.splitlines())
+
+
+def _parse_header_fields_strict(first_line):
+    fields = {}
+    for key, value in re.findall(
+            r"(?:^|\s)(id|type|project|base|hash):(\S*)", first_line):
+        if key in fields:
+            return None
+        fields[key] = value
+    return fields
 
 
 def _package_matches_meta(package_text, meta):
@@ -2383,18 +2434,17 @@ def _package_matches_meta(package_text, meta):
         if not goal_path or first_line != expected:
             return False
         return (_report_id_present(package_text, did)
-                and _hash_token_search(package_text, hash12) is not None)
+                and _goal_hash_present(package_text, hash12))
     if not first_line.startswith("[pi-dispatch] "):
         return False
-    fields = dict(re.findall(
-        r"(?:^|\s)(id|type|project|base|hash):(\S*)", first_line))
-    return (
-        fields.get("id") == did
-        and fields.get("type") == meta["type"]
-        and fields.get("project") == meta["project"]
-        and fields.get("base") == meta["base"]
-        and fields.get("hash") == hash12
-        and _hash_token_search(package_text, hash12) is not None)
+    fields = _parse_header_fields_strict(first_line)
+    return (fields is not None
+            and fields.get("id") == did
+            and fields.get("type") == meta["type"]
+            and fields.get("project") == meta["project"]
+            and fields.get("base") == meta["base"]
+            and fields.get("hash") == hash12
+            and _hash_token_search(package_text, hash12) is not None)
 
 
 def _session_message_matches_package(text, meta):
@@ -2409,36 +2459,76 @@ def _session_message_matches_package(text, meta):
         if not goal_path or first_line != expected:
             return False
         return (_report_id_present(text, did)
-                and _hash_token_search(text, hash12) is not None)
+                and _goal_hash_present(text, hash12))
     if not first_line.startswith("[pi-dispatch] "):
         return False
-    fields = dict(re.findall(
-        r"(?:^|\s)(id|type|project|base|hash):(\S*)", first_line))
-    return (
-        fields.get("id") == did
-        and fields.get("hash") == hash12
-        and fields.get("type") == meta["type"]
-        and fields.get("project") == meta["project"]
-        and fields.get("base") == meta["base"]
-        and _hash_token_search(text, hash12) is not None)
+    fields = _parse_header_fields_strict(first_line)
+    return (fields is not None
+            and fields.get("id") == did
+            and fields.get("hash") == hash12
+            and fields.get("type") == meta["type"]
+            and fields.get("project") == meta["project"]
+            and fields.get("base") == meta["base"]
+            and _hash_token_search(text, hash12) is not None)
 
 
-def _cancel_duplicate_queue_entry(qf, did, meta):
+def _session_message_hash_matches(text, meta):
+    mode = (meta.get("extra") or {}).get("mode")
+    hash12 = meta["content_hash"][:12]
+    first_line = text.splitlines()[0] if text else ""
+    if mode == "goal":
+        goal_path = (meta.get("extra") or {}).get("goal_path")
+        expected = (f"/goal Read {goal_path} and complete the work exactly "
+                    "as instructed there.")
+        if not goal_path or first_line != expected:
+            return False
+        return ("[pi-dispatch-report]" in text
+                and _goal_hash_present(text, hash12))
+    if not first_line.startswith("[pi-dispatch] "):
+        return False
+    fields = _parse_header_fields_strict(first_line)
+    return (fields is not None
+            and fields.get("hash") == hash12
+            and fields.get("type") == meta["type"]
+            and fields.get("project") == meta["project"]
+            and fields.get("base") == meta["base"])
+
+
+def _cancel_duplicate_queue_entry(qf, did, meta,
+                                  reason="duplicate content already dispatched"):
+    ok = False
     try:
-        append_ledger_if_current(
-            did, meta["project"], meta.get("session"), "cancelled",
-            {"reason": "duplicate content already dispatched",
-             "content_hash": meta["content_hash"],
-             "mode": (meta.get("extra") or {}).get("mode") or "normal"},
-            expected_states=("queued",))
+        cur = derive_states(read_ledger()).get(did, {}).get("state")
+        if cur in ("cancelled", "closed", "abandoned", "steered",
+                   "sent", "replied", "verified", "blocked"):
+            ok = True
+        else:
+            ok = append_ledger_if_current(
+                did, meta["project"], meta.get("session"), "cancelled",
+                {"reason": reason,
+                 "content_hash": meta["content_hash"],
+                 "mode": (meta.get("extra") or {}).get("mode") or "normal"},
+                expected_states=("queued",))
+            if not ok:
+                cur = derive_states(read_ledger()).get(did, {}).get("state")
+                ok = cur in ("cancelled", "closed", "abandoned", "steered",
+                             "sent", "replied", "verified", "blocked")
     except Exception as e:
         print(f"flush: ERROR: could not record duplicate cancellation for "
               f"{did}: {type(e).__name__}: {e}", file=sys.stderr)
+        return False
+    if not ok:
+        print(f"flush: ERROR: could not record duplicate cancellation for "
+              f"{did}: ledger state did not allow cancellation",
+              file=sys.stderr)
+        return False
     try:
         qf.unlink(missing_ok=True)
     except Exception as e:
         print(f"flush: ERROR: could not remove duplicate queue file "
               f"{qf.name}: {type(e).__name__}: {e}", file=sys.stderr)
+        return False
+    return True
 
 def _quarantine_queue_file(qf, dispatch_id):
     """Neutralize a queue file after record-failed; always leave a marker if possible."""
@@ -2618,28 +2708,39 @@ def _cmd_flush_locked_inner(args):
             continue
         mode = (meta.get("extra") or {}).get("mode") or "normal"
         content_key = (meta["content_hash"], mode)
-        if content_key in blocked_content or any(
-                s.get("dispatch_id") != did
-                and s.get("content_hash") == meta["content_hash"]
-                and _dispatch_mode(s) == mode
-                and s.get("state") in ("sent", "replied",
-                                       "verified", "blocked", "closed")
-                for s in states.values()):
+        same_unknown = any(
+            s.get("dispatch_id") != did
+            and s.get("content_hash") == meta["content_hash"]
+            and _dispatch_mode(s) == mode
+            and s.get("state") == "unknown"
+            for s in states.values())
+        if same_unknown:
+            print(f"flush: {did} held (same content dispatch is unknown; "
+                  "not sending)")
+            continue
+        same_sent = any(
+            s.get("dispatch_id") != did
+            and s.get("content_hash") == meta["content_hash"]
+            and _dispatch_mode(s) == mode
+            and s.get("state") in ("sent", "replied", "verified",
+                                   "blocked", "closed")
+            for s in states.values())
+        if content_key in blocked_content or same_sent:
             print(f"flush: skipped {qf.name} (duplicate content already "
                   "dispatched)")
-            if content_key in blocked_content and not any(
-                    s.get("dispatch_id") != did
-                    and s.get("content_hash") == meta["content_hash"]
-                    and _dispatch_mode(s) == mode
-                    and s.get("state") in ("sent", "replied",
-                                           "verified", "blocked", "closed")
-                    for s in states.values()):
-                # The earlier dispatch applied but its ledger record failed;
-                # keep this queue file quarantined/non-sendable.
-                _quarantine_queue_file(qf, did)
+            if same_sent:
+                if _cancel_duplicate_queue_entry(qf, did, meta):
+                    states = derive_states(read_ledger())
+                else:
+                    flush_had_error = True
             else:
-                _cancel_duplicate_queue_entry(qf, did, meta)
+                if not _cancel_duplicate_queue_entry(
+                        qf, did, meta,
+                        reason="apply result could not be recorded; cancelled "
+                               "to avoid resend"):
+                    _quarantine_queue_file(qf, did)
                 states = derive_states(read_ledger())
+                flush_had_error = True
             continue
         try:
             outcome, reason = preflight(meta["project"], proj, states)
@@ -2757,6 +2858,20 @@ def _cmd_flush_locked_inner(args):
                           "recorded sent without resending")
                 states = derive_states(read_ledger())
                 continue
+            same_hash = any(
+                isinstance(m, dict) and m.get("role") == "user"
+                and _session_message_hash_matches(message_text(m), meta)
+                for m in msgs)
+            if same_hash:
+                print(f"flush: skipped {qf.name} (same hash already present "
+                      "in session under another dispatch)")
+                if not _cancel_duplicate_queue_entry(
+                        qf, did, meta,
+                        reason="same content already present in session"):
+                    flush_had_error = True
+                else:
+                    states = derive_states(read_ledger())
+                continue
         try:
             result = deliver(meta["dispatch_id"], meta["project"], proj,
                              meta["type"], meta["base"], meta["content_hash"],
@@ -2769,7 +2884,13 @@ def _cmd_flush_locked_inner(args):
             continue
         if result == "record-failed":
             blocked_content.add(content_key)
-            qname = _quarantine_queue_file(qf, meta["dispatch_id"])
+            if _cancel_duplicate_queue_entry(
+                    qf, meta["dispatch_id"], meta,
+                    reason="apply result could not be recorded; cancelled to "
+                           "avoid resend"):
+                qname = "(cancelled in ledger)"
+            else:
+                qname = _quarantine_queue_file(qf, meta["dispatch_id"])
             if qname is not None:
                 print(f"flush: ERROR: {meta['dispatch_id']} applied but "
                       f"ledger record failed; quarantined queue file {qname}",
