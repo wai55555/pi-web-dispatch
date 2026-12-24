@@ -637,21 +637,37 @@ def queue_package(dispatch_id, project_key, proj, dtype, base, content_hash, pac
 
 
 def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_text,
-            extra=None, streaming_behavior=None, event="sent"):
-    """Actually send, assuming preflight passed. Returns event | "unknown"."""
+            extra=None, streaming_behavior=None, event="sent",
+            expected_states=None):
+    """Actually send, assuming preflight passed. Returns event | "unknown" |
+    "state-changed" (when expected_states no longer matches after apply)."""
     outcome = apply_message(proj["session"], proj["cwd"], package_text,
                             streaming_behavior=streaming_behavior)
     if outcome == "applied":
         _ensure_dirs()
         (packages_dir() / f"{dispatch_id}.txt").write_text(package_text, encoding="utf-8")
-        append_ledger(dispatch_id, project_key, proj["session"], event,
-                      {"content_hash": content_hash, "base": base, "type": dtype,
-                       **(extra or {})})
+        detail = {"content_hash": content_hash, "base": base, "type": dtype,
+                  **(extra or {})}
+        if expected_states is not None:
+            if not append_ledger_if_current(
+                    dispatch_id, project_key, proj["session"], event, detail,
+                    expected_states=expected_states):
+                return "state-changed"
+        else:
+            append_ledger(dispatch_id, project_key, proj["session"], event,
+                          detail)
         return event
-    append_ledger(dispatch_id, project_key, proj["session"], "unknown",
-                  {"content_hash": content_hash, "base": base, "type": dtype,
-                   "reason": "could not confirm the apply result (not resent)",
-                   **(extra or {})})
+    detail = {"content_hash": content_hash, "base": base, "type": dtype,
+              "reason": "could not confirm the apply result (not resent)",
+              **(extra or {})}
+    if expected_states is not None:
+        if not append_ledger_if_current(
+                dispatch_id, project_key, proj["session"], "unknown", detail,
+                expected_states=expected_states):
+            return "state-changed"
+    else:
+        append_ledger(dispatch_id, project_key, proj["session"], "unknown",
+                      detail)
     return "unknown"
 
 
@@ -673,16 +689,16 @@ _REPORT_FIELD_LINE_RE = re.compile(
     r"\s*(status|commits|tests|decisions|unresolved)\s*:\s*(.*)")
 _REPORT_ID_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])id[:=][A-Za-z0-9_-]+")
-_LITERAL_NEWLINE_RE = re.compile(
+_CLOSING_SUFFIX_RE = re.compile(
+    r"^(?:end|close|closed|finish|finished)[.!]?$", re.IGNORECASE)
+_LITERAL_SPLIT_RE = re.compile(
     r"\\n(?=(?:status|commits|tests|decisions|unresolved)\s*:|"
     r"\[pi-dispatch-report\])")
-_LITERAL_FIELD_RE = re.compile(
-    r"(?:\\n|^|[^A-Za-z0-9_])(status|commits|tests|decisions|unresolved)\s*:")
 
 
 def _report_id_re(dispatch_id):
-    return (rf"(?<![A-Za-z0-9_])id[:=]{re.escape(dispatch_id)}"
-            rf"(?![A-Za-z0-9_])")
+    return (rf"(?<![A-Za-z0-9_-])id[:=]{re.escape(dispatch_id)}"
+            rf"(?![A-Za-z0-9_-])")
 
 
 def _marker_rest(line):
@@ -726,14 +742,15 @@ def _marker_is_closing(lines, marker_indices, pos):
         if after and re.match(
                 r"^(?:status|commits|tests|decisions|unresolved)\s*:", after):
             return False
-        if after and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,15}[.!]?", after):
+        if after and _CLOSING_SUFFIX_RE.fullmatch(after):
             return True
         if not after:
             return not any(_REPORT_FIELD_LINE_RE.match(line)
                            for line in lines[idx + 1:end])
+        return False
     if re.match(r"^(?:status|commits|tests|decisions|unresolved)\s*:", rest):
         return False
-    return bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,15}[.!]?", rest))
+    return bool(_CLOSING_SUFFIX_RE.fullmatch(rest))
 
 
 def _parse_report_with_markers(lines, marker_indices, dispatch_id):
@@ -752,8 +769,10 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
         end_idx = (marker_indices[pos + 1]
                    if pos + 1 < len(marker_indices) else len(lines))
         block_lines = lines[idx:end_idx]
-        block_text = "\n".join(block_lines)
-        id_found = bool(re.search(id_re, block_text))
+        header_lines = [block_lines[0]] + [
+            line for line in block_lines[1:]
+            if not _REPORT_FIELD_LINE_RE.match(line)]
+        id_found = bool(re.search(id_re, "\n".join(header_lines)))
         if not id_found:
             if pos == 0:
                 start = max(0, idx - 5)
@@ -776,12 +795,25 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
         report = {}
         marker_at = block_lines[0].find(REPORT_MARKER)
         rest = block_lines[0][marker_at + len(REPORT_MARKER):]
-        rest = _REPORT_ID_TOKEN_RE.sub("", rest).strip()
-        inline = re.match(
-            r"^(status|commits|tests|decisions|unresolved)\s*:\s*(.*)$",
-            rest)
-        if inline:
-            report[inline.group(1)] = inline.group(2).strip()
+        rest = re.sub(id_re, "", rest).strip()
+        while rest:
+            inline = re.match(
+                r"^(status|commits|tests|decisions|unresolved)\s*:\s*(.*)$",
+                rest)
+            if not inline:
+                break
+            name, value = inline.group(1), inline.group(2)
+            if name in ("unresolved", "decisions"):
+                report[name] = value.strip()
+                break
+            nxt = re.search(
+                r"\s+(status|commits|tests|decisions|unresolved)\s*:", value)
+            if nxt:
+                report[name] = value[:nxt.start()].strip()
+                rest = value[nxt.start():].strip()
+            else:
+                report[name] = value.strip()
+                break
         for line in block_lines[1:]:
             m = _REPORT_FIELD_LINE_RE.match(line)
             if m:
@@ -830,36 +862,76 @@ def _parse_report_text(text, dispatch_id):
         lines, sorted(marker_indices + extra), dispatch_id)
 
 
-def _literal_newline_candidate(text):
-    lines = text.splitlines()
-    for idx, line in enumerate(lines):
-        if REPORT_MARKER not in line:
-            continue
-        if re.match(r"\s*(status|commits|tests|decisions|unresolved)\s*:",
-                    line):
-            continue
-        end = next((j for j in range(idx + 1, len(lines))
-                    if REPORT_MARKER in lines[j]), len(lines))
-        if "\\n" not in "\n".join(lines[idx:end]):
-            continue
-        pos = line.find(REPORT_MARKER)
-        rest = _REPORT_ID_TOKEN_RE.sub(
-            "", line[pos + len(REPORT_MARKER):])
-        candidate = rest + "\n" + "\n".join(lines[idx + 1:end])
-        m = _LITERAL_FIELD_RE.search(candidate)
-        if m and m.group(1) == "status":
-            return True
-    return False
+def _line_first_field(line):
+    s = line.strip()
+    if s.startswith(REPORT_MARKER):
+        s = s[len(REPORT_MARKER):].strip()
+        m = re.match(r"^id[:=][A-Za-z0-9_-]+\s*", s)
+        if m:
+            s = s[m.end():].strip()
+    m = re.match(r"^(status|commits|tests|decisions|unresolved)\s*:", s)
+    return m.group(1) if m else None
+
+
+def _normalize_literal_line(line):
+    s = line.lstrip()
+    if not (s.startswith(REPORT_MARKER)
+            or re.match(r"^(status|commits|tests|decisions|unresolved)\s*:",
+                        s)):
+        return line
+    if s.startswith(REPORT_MARKER):
+        prefix = line.split("\\n", 1)[0]
+        rest = _marker_rest(prefix) or ""
+        rest = re.sub(r"^id[:=][A-Za-z0-9_-]+\s*", "", rest).strip()
+        if _CLOSING_SUFFIX_RE.fullmatch(rest):
+            return line
+    out = ""
+    rest = line
+    while True:
+        if rest.lstrip().startswith(REPORT_MARKER):
+            prefix = rest.split("\\n", 1)[0]
+            rest_after_marker = _marker_rest(prefix) or ""
+            rest_after_marker = re.sub(
+                r"^id[:=][A-Za-z0-9_-]+\s*", "",
+                rest_after_marker).strip()
+            if _CLOSING_SUFFIX_RE.fullmatch(rest_after_marker):
+                out += rest.replace("\\n", "\n")
+                break
+        m = _LITERAL_SPLIT_RE.search(rest)
+        if not m:
+            out += rest
+            break
+        first_field = _line_first_field(rest)
+        if first_field in ("unresolved", "decisions"):
+            out += rest
+            break
+        segment = rest[:m.start()]
+        out += segment + "\n"
+        after = rest[m.end():]
+        if segment.lstrip().startswith(REPORT_MARKER):
+            seg_rest = _marker_rest(segment) or ""
+            seg_rest = re.sub(
+                r"^id[:=][A-Za-z0-9_-]+\s*", "", seg_rest).strip()
+            if _CLOSING_SUFFIX_RE.fullmatch(seg_rest):
+                out += after.replace("\\n", "\n")
+                break
+        rest = after
+    return out
+
+
+def _normalize_literal_report(text):
+    return "\n".join(_normalize_literal_line(line)
+                      for line in text.splitlines())
 
 
 def parse_report(text, dispatch_id):
     """Parse the structured report block; None if absent."""
     report = _parse_report_text(text, dispatch_id)
-    if report is None and "\\n" in text and _literal_newline_candidate(text):
-        normalized = _LITERAL_NEWLINE_RE.sub("\n", text)
-        report = _parse_report_text(normalized, dispatch_id)
+    if report is None and "\\n" in text:
+        normalized = _normalize_literal_report(text)
+        if normalized != text:
+            report = _parse_report_text(normalized, dispatch_id)
     return report
-
 
 def parse_goal_report(text, dispatch_id):
     """Parse a report from goal_complete toolResult text.
@@ -1153,9 +1225,14 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
          if msgs[i].get("role") == "assistant"),
         None)
     tail_assistant = msgs[tail_idx] if tail_idx is not None else None
-    user_after_tail = tail_idx is not None and any(
+    non_steer_user_after_tail = tail_idx is not None and any(
         m.get("role") == "user" and not _is_steer_message(m)
         for m in msgs[tail_idx + 1:])
+    substantive_after_tail = [
+        m for m in (msgs[tail_idx + 1:] if tail_idx is not None else [])
+        if m.get("role") == "user" and not _is_steer_message(m)
+        and not _is_goal_injection(m, did, goal_id)]
+    user_after_tail = bool(substantive_after_tail)
     evidence["later_user_turn"] = later_user
     evidence["user_after_tail"] = user_after_tail
     evidence["active_goal_id"] = active_goal_id(msgs)
@@ -1171,7 +1248,7 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
     # Strict segment rule: the dispatch is the last user turn, no user
     # message (including a goal continuation) follows the tail, the tail
     # assistant message was aborted, and the session has nothing pending
-    if (not later_user and not user_after_tail
+    if (not later_user and not non_steer_user_after_tail
             and tail_assistant is not None
             and tail_assistant.get("stopReason") == "aborted"
             and _idle_guards_ok(status_entry, status_absent)):
@@ -1181,10 +1258,6 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
     # followed by later turns): abandon only after the grace period
     if not _idle_guards_ok(status_entry, status_absent):
         return keep("awaiting reply (session not idle)")
-    if user_after_tail:
-        # A new user turn started after the tail assistant message even if
-        # the status snapshot still says idle; never settle it as no-report.
-        return keep("user message after tail assistant; not abandoning")
     if active_goal_id(msgs) is not None:
         return keep("unfinished /goal in session; not abandoning")
     candidates = [parse_ts(status_entry.get("lastActivityAt"))
@@ -1193,6 +1266,8 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
                   parse_ts(tail_assistant.get("timestamp"))
                   if tail_assistant else None,
                   st.get("state_ts")]
+    candidates.extend(parse_ts(m.get("timestamp"))
+                      for m in substantive_after_tail)
     times = [t for t in candidates if t is not None]
     if not times:
         return warn("last activity time unknown; not abandoning")
@@ -1210,7 +1285,8 @@ def _ledger_state(dispatch_id, default):
 
 
 def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
-                       status_entry=None, statuses=None):
+                       status_entry=None, statuses=None,
+                       refetch_statuses=True, allow_abandonment=True):
     """Collect the report / settle one dispatch and advance the ledger.
 
     Returns (state, note). Callers isolate exceptions per dispatch.
@@ -1239,7 +1315,7 @@ def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
     if msgs is None:
         msgs = fetch_messages(session, proj["cwd"])
     status_absent = False
-    if statuses is None:
+    if statuses is None and refetch_statuses:
         try:
             statuses = fetch_statuses()
         except Exception:
@@ -1271,6 +1347,8 @@ def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
             decision = classify_dispatch(
                 st, msgs, status_entry, now, status_absent=status_absent)
             if decision["action"] == "abandoned":
+                if not allow_abandonment:
+                    return cur, decision["note"]
                 if append_ledger_if_current(
                         did, st["project"], session, "abandoned",
                         {"reason_code": decision["reason_code"],
@@ -1295,6 +1373,8 @@ def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
             decision = classify_dispatch(
                 st, msgs, status_entry, now, status_absent=status_absent)
             if decision["action"] == "abandoned":
+                if not allow_abandonment:
+                    return cur, decision["note"]
                 if append_ledger_if_current(
                         did, st["project"], session, "abandoned",
                         {"reason_code": decision["reason_code"],
@@ -1327,6 +1407,8 @@ def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
     decision = classify_dispatch(st, msgs, status_entry, now,
                                  status_absent=status_absent)
     if decision["action"] == "abandoned":
+        if not allow_abandonment:
+            return cur, decision["note"]
         if append_ledger_if_current(
                 did, st["project"], session, "abandoned",
                 {"reason_code": decision["reason_code"],
@@ -1682,7 +1764,10 @@ def _cmd_flush_locked(args):
         print("flush: queue is empty")
         return 0
     for qf in qfiles:
-        meta = json.loads(qf.read_text(encoding="utf-8"))
+        try:
+            meta = json.loads(qf.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
         proj = get_project(registry, meta["project"])
         # Clean up queue leftovers for dispatches that already moved on.
         # A queue file in a terminal state (cancelled/abandoned included)
@@ -1752,11 +1837,17 @@ def _cmd_flush_locked(args):
         package_text = Path(meta["package_file"]).read_text(encoding="utf-8")
         result = deliver(meta["dispatch_id"], meta["project"], proj, meta["type"],
                          meta["base"], meta["content_hash"], package_text,
-                         meta.get("extra") or {})
+                         meta.get("extra") or {},
+                         expected_states=("queued",))
         if result == "sent":
             qf.unlink(missing_ok=True)
             states = derive_states(read_ledger())
             print(f"flush: sent {meta['dispatch_id']}")
+        elif result == "state-changed":
+            qf.unlink(missing_ok=True)
+            states = derive_states(read_ledger())
+            print(f"flush: {meta['dispatch_id']} state changed while sending; "
+                  "not recording sent")
         else:
             qf.unlink(missing_ok=True)
             states = derive_states(read_ledger())

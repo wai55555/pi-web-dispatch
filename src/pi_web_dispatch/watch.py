@@ -25,17 +25,27 @@ frees and replies are collected without an agent polling.
   (existing terminals are seeded as notified), while an unreadable or
   malformed file is reported as an error and left untouched so notifications
   are neither lost nor replayed. Legacy ``last_collect`` activity strings are
-  migrated without changing ``notified``. To recover a corrupt file, edit it
-  into valid JSON with ``notified`` listing already-notified ids (or restore
-  a backup); do not delete it while unnotified terminals exist, because a
-  missing file seeds all current terminals as notified.
+  migrated without changing ``notified``; invalid individual ``last_collect``
+  entries are discarded without suppressing notifications. To recover a
+  corrupt file, edit it into valid JSON with ``notified`` listing
+  already-notified ids (or restore a backup); do not delete it while
+  unnotified terminals exist, and do not reset ``notified`` to ``[]``, because
+  a missing file seeds all current terminals as notified and an empty list
+  replays all terminal history.
 - ``--dry-run`` performs no side effects, including no directory/lock/state
   creation, and is not subject to the watch lock. It reports queued count
-  and a preview of pending terminal transitions; hooks are not run.
+  and a preview of currently terminal unnotified transitions only (it does
+  not simulate collect/abandonment transitions); hooks are not run. With an
+  invalid state file, it reports the error and previews all current terminal
+  entries to help rebuild the notified list.
 - Hook stdin/stdout/stderr use UTF-8 with replacement decoding and a
-  120-second timeout; on timeout the hook's process group is killed.
+  120-second timeout; on timeout the hook's process group is killed and
+  captured stderr is included in the error. Descendants that detach into a
+  new session (e.g. ``setsid``) can survive the process-group kill, and
+  draining pipes after the kill can wait up to 5 seconds.
 """
 import fcntl
+import inspect
 import io
 import json
 import math
@@ -93,21 +103,25 @@ def _load_watch_state(path):
     normalized_lc = {}
     for did, entry in last_collect.items():
         if not isinstance(did, str):
-            return "invalid", "watch state last_collect key must be a string"
+            continue
         if isinstance(entry, dict):
             checked = entry.get("checked_at")
             if not isinstance(checked, (int, float)) \
                     or isinstance(checked, bool):
-                return "invalid", f"watch state last_collect entry invalid: {did!r}"
+                continue
+            try:
+                checked_f = float(checked)
+            except (OverflowError, ValueError):
+                continue
+            if not math.isfinite(checked_f):
+                continue
             normalized_lc[did] = {"activity": entry.get("activity"),
-                                  "checked_at": float(checked)}
+                                  "checked_at": checked_f}
         elif entry is None or isinstance(entry, (str, int, float)):
             # Legacy format stored only the activity value; always re-check
             # once instead of suppressing collection.
             normalized_lc[did] = {"activity": entry, "checked_at": 0.0,
                                   "legacy": True}
-        else:
-            return "invalid", f"watch state last_collect entry invalid: {did!r}"
     return "ok", {"notified": list(notified), "last_collect": normalized_lc}
 
 
@@ -148,6 +162,22 @@ def _run_on_terminal(cmd, payload, timeout=None):
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
 
+def _call_reconcile(reconcile, st, proj, detected_by, statuses,
+                    allow_abandonment=True, refetch_statuses=True):
+    kw = {"statuses": statuses}
+    try:
+        params = inspect.signature(reconcile).parameters
+        accepts_var = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if accepts_var or "refetch_statuses" in params:
+            kw["refetch_statuses"] = refetch_statuses
+        if accepts_var or "allow_abandonment" in params:
+            kw["allow_abandonment"] = allow_abandonment
+    except (TypeError, ValueError):
+        pass
+    return reconcile(st, proj, detected_by, **kw)
+
+
 def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
           statuses_fn=None, reconcile_fn=None, registry_fn=None,
           state_path=None, run_fn=None, now_fn=None):
@@ -161,6 +191,13 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
         load_status, loaded = _load_watch_state(state_path)
         if load_status == "invalid":
             _add_error(result, "watch_state", error=loaded)
+            for did, st in before.items():
+                if st.get("state") in WATCH_TERMINAL:
+                    t = {"dispatch_id": did, "project": st.get("project"),
+                         "state": st.get("state")}
+                    if st.get("report"):
+                        t["report"] = st["report"]
+                    result["transitions"].append(t)
             return result
         if load_status == "missing":
             notified = {d for d, s in before.items()
@@ -280,8 +317,9 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                 # Still collect reports when statuses are unavailable, as
                 # cmd_collect does; abandonment needs statuses and stays off.
                 try:
-                    cur, note = reconcile(st, proj, "watch",
-                                          statuses=None)
+                    cur, note = _call_reconcile(
+                        reconcile, st, proj, "watch", None,
+                        allow_abandonment=False, refetch_statuses=False)
                 except Exception as e:
                     _add_error(result, "reconcile", exc=e, dispatch_id=did)
                     cur, note = state, (
@@ -296,8 +334,30 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                            error="status entry is not an object",
                            dispatch_id=did)
                 continue
-            if entry is not None and pd.session_busy(entry):
-                continue
+            if entry is not None:
+                activity_obj = entry.get("activity")
+                if activity_obj is not None \
+                        and not isinstance(activity_obj, dict):
+                    _add_error(result, "status_entry",
+                               error="status entry activity is not an object",
+                               dispatch_id=did)
+                    continue
+                if isinstance(activity_obj, dict):
+                    phase = activity_obj.get("phase")
+                    if phase is not None and not isinstance(phase, str):
+                        _add_error(
+                            result, "status_entry",
+                            error="status entry activity phase is not a string",
+                            dispatch_id=did)
+                        continue
+                try:
+                    busy = pd.session_busy(entry)
+                except Exception as e:
+                    _add_error(result, "status_entry", exc=e,
+                               dispatch_id=did)
+                    continue
+                if busy:
+                    continue
             # Avoid refetching the whole session every cycle while a
             # report-less dispatch sits in its grace period. Re-evaluate
             # once the grace window could have elapsed, and retry after
@@ -344,11 +404,16 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
         after_ok = False
         _add_error(result, "states", exc=e)
 
+    save_error_reported = False
+
     def persist():
+        nonlocal save_error_reported
         try:
             _save_watch_state(state_path, notified, last_collect, after)
         except Exception as e:
-            _add_error(result, "watch_state_save", exc=e)
+            if not save_error_reported:
+                _add_error(result, "watch_state_save", exc=e)
+                save_error_reported = True
 
     if state_valid and after_ok:
         for did, st in after.items():
@@ -374,8 +439,13 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                             f"on-terminal command exited {rc}"
                             + (f": {stderr}" if stderr else ""))
                 except Exception as e:
-                    t["on_terminal_error"] = f"{type(e).__name__}: {e}"
-                    _add_error(result, "on_terminal", exc=e, dispatch_id=did)
+                    detail = f"{type(e).__name__}: {e}"
+                    stderr = getattr(e, "stderr", None)
+                    if stderr and str(stderr).strip():
+                        detail += f": {str(stderr).strip()[-300:]}"
+                    t["on_terminal_error"] = detail
+                    _add_error(result, "on_terminal", error=detail,
+                               dispatch_id=did)
                 else:
                     notified.add(did)
                     persist()

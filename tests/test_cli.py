@@ -1516,6 +1516,10 @@ def test_parse_report_does_not_borrow_next_block_id():
     rep = pd.parse_report(text, did)
     assert rep["status"] == "blocked"
     assert rep["commits"] == "second"
+    invalid_next = ("[pi-dispatch-report]\nstatus: done\ncommits: first\n"
+                    f"[pi-dispatch-report] id:{did}\n"
+                    "status: done | partial | blocked\n")
+    assert pd.parse_report(invalid_next, did) is None
 
 
 def test_parse_report_template_quote_before_real_report():
@@ -1566,11 +1570,20 @@ def test_parse_report_status_on_marker_line():
     did = "0123456789abcdef"
     rep = pd.parse_report(f"[pi-dispatch-report] status: done id:{did}\n", did)
     assert rep["status"] == "done"
+    old_inline = pd.parse_report(
+        f"[pi-dispatch-report] id:{did} status: done commits: abc\n", did)
+    assert old_inline["status"] == "done"
+    assert old_inline["commits"] == "abc"
     rep2 = pd.parse_report(
         f"[pi-dispatch-report] id:{did}\nstatus: done\n"
         "unresolved: check tests: failing\n", did)
     assert rep2["status"] == "done"
     assert rep2["unresolved"] == "check tests: failing"
+    rep3 = pd.parse_report(
+        f"[pi-dispatch-report] id:{did} unresolved: check tests: failing\n"
+        "status: done\n", did)
+    assert rep3["status"] == "done"
+    assert rep3["unresolved"] == "check tests: failing"
 
 
 def test_parse_report_literal_newline_in_field_values_preserved():
@@ -1760,3 +1773,143 @@ def test_flush_skips_dispatch_terminalized_during_preflight(env, monkeypatch):
 def test_watch_rejects_empty_on_terminal(env, capsys):
     assert pd.main(["watch", "--on-terminal", ""]) == 6
     assert "must not be empty" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- review fixes 6
+def test_classify_user_after_tail_old_is_abandoned():
+    did = "d" * 16
+    msgs = [_msg("user", f"[pi-dispatch] id:{did} type:review-fix", ts=NOW - 1e7),
+            _msg("assistant", "working", ts=NOW - 1e7 + 1, stopReason="stop",
+                 entryId="e-tail"),
+            _msg("user", "new instruction", ts=NOW - 1e7 + 2)]
+    d = pd.classify_dispatch(_state(state_ts=NOW - 1e7), msgs,
+                             _idle_status(NOW - 1e7), NOW)
+    assert d["action"] == "abandoned"
+    assert d["reason_code"] == "no-report"
+
+
+def test_classify_goal_injection_after_tail_consistent():
+    did = "d" * 16
+    gid = "123e4567-e89b-12d3-a456-426614174010"
+    msgs = [_msg("user", f"[pi-dispatch] id:{did} type:review-fix", ts=NOW - 7200),
+            _msg("assistant", "working", ts=NOW - 3600, stopReason="aborted",
+                 entryId="e-tail"),
+            _msg("user", GOAL_INJECTION.format(did=did, gid=gid), ts=NOW - 3500)]
+    d = pd.classify_dispatch(_state(), msgs, _idle_status(NOW - 600), NOW)
+    assert d["action"] != "abandoned"
+    assert d["evidence"]["user_after_tail"] is False
+    assert d["evidence"]["later_user_turn"] is False
+
+
+def test_parse_report_literal_status_not_first():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did}\\ncommits: abc\\n"
+            "status: done\\ntests: ok")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done" and rep["commits"] == "abc"
+
+
+def test_parse_report_word_suffix_opening_marker():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did} report\n"
+            "status: done\ncommits: abc\n")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done" and rep["commits"] == "abc"
+
+
+def test_parse_report_id_boundary_rejects_hyphen_suffix():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did}-0\\n"
+            "status: done\\ncommits: abc\\n")
+    assert pd.parse_report(text, did) is None
+
+
+def test_parse_report_field_value_id_does_not_validate_block():
+    did = "0123456789abcdef"
+    text = ("[pi-dispatch-report]\\nstatus: done\\n"
+            f"commits: see id:{did}\\n")
+    assert pd.parse_report(text, did) is None
+
+
+def test_parse_report_literal_value_and_closing_prose_preserved():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\ncommits: abc\\n"
+            "unresolved: quoted \\nstatus: blocked\\ntests: ok")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done" and rep["commits"] == "abc"
+    assert "\\nstatus: blocked" in rep["unresolved"]
+    text2 = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\ncommits: abc\\n"
+             "[pi-dispatch-report] end\\nprose\\nstatus: blocked")
+    rep2 = pd.parse_report(text2, did)
+    assert rep2["status"] == "done" and rep2["commits"] == "abc"
+
+
+def test_reconcile_no_refetch_no_abandon(env, monkeypatch):
+    did = _seed_sent(env)
+    env["fake"].messages["sess-1"] = _dispatch_msgs(did=did)
+    env["fake"].statuses["sess-1"] = _idle_status()
+
+    def boom():
+        raise AssertionError("fetch_statuses must not be called")
+
+    monkeypatch.setattr(pd, "fetch_statuses", boom)
+    st = pd.derive_states(pd.read_ledger())[did]
+    cur, note = pd.reconcile_dispatch(
+        st, {"session": "sess-1", "cwd": "/home/user/projects/demo-app"},
+        "watch", statuses=None, refetch_statuses=False,
+        allow_abandonment=False)
+    assert cur == "sent"
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "sent"
+
+
+def test_flush_cancel_during_apply_not_overwritten(env, monkeypatch):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    did = _sent_dispatch_id(env)
+    env["fake"].set_idle("sess-1")
+    called = []
+
+    def racing_apply(session, cwd, text, streaming_behavior=None):
+        called.append(1)
+        pd.append_ledger(did, "demo-app", "sess-1", "cancelled", {})
+        return "applied"
+
+    monkeypatch.setattr(pd, "apply_message", racing_apply)
+    assert pd.main(["flush"]) == 0
+    assert called == [1]
+    events = [e["event"] for e in pd.read_ledger()
+              if e["dispatch_id"] == did]
+    assert events[-1] == "cancelled"
+    assert "sent" not in events
+    assert not list((env["tmp"] / "queue").glob("*.json"))
+
+
+def test_flush_skips_queue_file_removed_after_glob(env, monkeypatch):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    other = env["tmp"] / "body2.md"
+    other.write_text("Body of a different finding F-2.", encoding="utf-8")
+    assert pd.main(send_args(other)) == 4
+    env["fake"].set_idle("sess-1")
+    real_qdir = pd.queue_dir()
+
+    class FlakyQueueDir:
+        def glob(self, pattern):
+            files = sorted(real_qdir.glob(pattern))
+            files[0].unlink()
+            return files
+
+        def exists(self):
+            return True
+
+        def mkdir(self, *a, **kw):
+            return real_qdir.mkdir(*a, **kw)
+
+        def __truediv__(self, other):
+            return real_qdir / other
+
+    monkeypatch.setattr(pd, "queue_dir", lambda: FlakyQueueDir())
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 1

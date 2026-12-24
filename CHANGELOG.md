@@ -35,13 +35,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--dry-run` previews pending transitions without side effects, empty
   `--on-terminal` is rejected, and reports are still collected when
   statuses are unavailable. It exits 1 when a cycle records errors.
-- `flush` rechecks the ledger state immediately before sending and treats
-  already-removed queue files as success, so a dispatch terminalized by
-  another process is not resurrected.
+- `flush` rechecks the ledger state immediately before sending, skips
+  queue files removed after listing, and records `sent` only if the
+  dispatch is still `queued` after apply, so a dispatch terminalized or
+  cancelled concurrently is not resurrected.
 - Report parsing keeps ids scoped to their own block or attached closing
-  marker, recognizes short closing-marker suffixes, preserves inline
-  field values containing colons, and restricts literal-newline
-  normalization to literal-format report blocks.
+  marker (ignoring field values and bounded id matches), recognizes
+  closing-marker suffixes without hiding opening markers, supports
+  multiple inline fields while preserving free-text values, and applies
+  literal-newline normalization line-by-line only inside literal report
+  fields. New-user turns after the tail assistant are bounded by the same
+  abandonment grace.
 
 ## [0.3.0] - 2026-12-22
 
