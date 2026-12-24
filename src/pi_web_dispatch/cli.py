@@ -284,10 +284,10 @@ def append_ledger_if_current(dispatch_id, project, session, event, detail,
         return True
 
 
-def read_ledger():
+def read_ledger_with_errors():
     p = ledger_path()
     if not p.exists():
-        return []
+        return [], []
     out = []
     errors = []
     for lineno, line in enumerate(
@@ -322,8 +322,11 @@ def read_ledger():
             print(f"ledger warning: {err}", file=sys.stderr)
     if errors and not out:
         raise ValueError(f"ledger has no valid events ({errors[0]})")
-    return out
+    return out, errors
 
+
+def read_ledger():
+    return read_ledger_with_errors()[0]
 
 def parse_ts(value):
     """Parse a ledger ts / pi-web timestamp / epoch ms into epoch seconds.
@@ -1242,50 +1245,53 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
         else:
             start = idx
         for line in lines[start:idx]:
-            tok = _dedicated_id_token(line)
-            if tok is not None:
-                if tok == dispatch_id:
-                    preceding_own = True
-                else:
-                    block_other = True
+            tokens = re.findall(
+                r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
+                line, re.IGNORECASE)
+            if any(tok != dispatch_id for tok in tokens):
+                block_other = True
                 break
-            token = _first_id_token(line)
-            if token is not None:
-                if token != dispatch_id:
-                    block_other = True
-                break
+            if tokens and _dedicated_id_token(line) == dispatch_id:
+                preceding_own = True
         if block_other:
             continue
         if header_id == "own":
             id_found = True
         elif header_id == "other":
             block_other = True
-        if not block_other and not id_found:
-            for line in block_lines[1:]:
-                if _REPORT_FIELD_LINE_RE.match(line):
-                    continue
-                tok = _dedicated_id_token(line)
-                if tok is not None:
-                    if tok == dispatch_id:
-                        id_found = True
-                    else:
-                        block_other = True
-                    break
-                m = re.search(
-                    r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
-                    line, re.IGNORECASE)
-                if m and m.group(1) != dispatch_id:
+        for line in block_lines[1:]:
+            if _REPORT_FIELD_LINE_RE.match(line):
+                continue
+            tok = _dedicated_id_token(line)
+            if tok is not None:
+                if tok == dispatch_id:
+                    id_found = True
+                else:
                     block_other = True
                     break
+                continue
+            m = re.search(
+                r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
+                line, re.IGNORECASE)
+            if m and m.group(1) != dispatch_id:
+                block_other = True
+                break
         if block_other:
             continue
         if not id_found and preceding_own:
             id_found = True
-        if not id_found and pos + 1 < len(marker_indices) \
-                and closing_flags[pos + 1]:
-            if _marker_line_has_id(lines[marker_indices[pos + 1]],
-                                   dispatch_id):
+        if pos + 1 < len(marker_indices) and closing_flags[pos + 1]:
+            close_line = lines[marker_indices[pos + 1]]
+            close_tokens = re.findall(
+                r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
+                close_line, re.IGNORECASE)
+            if any(tok != dispatch_id for tok in close_tokens):
+                block_other = True
+            elif not id_found and _marker_line_has_id(
+                    close_line, dispatch_id):
                 id_found = True
+        if block_other:
+            continue
         if not id_found:
             continue
         report = {}
@@ -2344,7 +2350,7 @@ def _cmd_send_locked(args):
 
 def cmd_collect(args):
     with _send_lock():
-        recovered = _recover_quarantined_dispatches()
+        recovered, recovery_errors = _recover_quarantined_dispatches()
     for did, event in recovered:
         print(f"collect: recovered quarantined dispatch {did} as {event}")
     registry = load_registry()
@@ -2391,7 +2397,7 @@ def cmd_collect(args):
     print(f"{'dispatch_id':<18} {'project':<16} {'state':<10} {'age':<7} note")
     for did, proj_key, state, age, note in rows:
         print(f"{did:<18} {proj_key:<16} {state:<10} {age:<7} {note}")
-    return 0
+    return 1 if recovery_errors else 0
 
 
 def cmd_status(args):
@@ -2509,6 +2515,7 @@ def _session_message_matching_id(text, meta):
             return None
         if not _goal_hash_present(text, hash12):
             return None
+        ids = []
         for line in text.splitlines():
             s = line.strip()
             if s.startswith("[pi-dispatch-report]"):
@@ -2516,19 +2523,27 @@ def _session_message_matching_id(text, meta):
                     r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
                     s, re.IGNORECASE)
                 if m:
-                    return m.group(1)
-        return None
+                    ids.append(m.group(1))
+        unique = set(ids)
+        return next(iter(unique)) if len(unique) == 1 else ""
     if not first_line.startswith("[pi-dispatch] "):
         return None
-    fields = _parse_header_fields_strict(first_line)
-    if fields is None:
+    matches = re.findall(
+        r"(?:^|\s)(id|type|project|base|hash):(\S*)", first_line)
+    required = {"hash": hash12, "type": meta["type"],
+                "project": meta["project"], "base": meta["base"]}
+    seen = set()
+    for key, value in matches:
+        if key in required:
+            if value != required[key]:
+                return None
+            seen.add(key)
+    if not set(required).issubset(seen):
         return None
-    if not (fields.get("hash") == hash12
-            and fields.get("type") == meta["type"]
-            and fields.get("project") == meta["project"]
-            and fields.get("base") == meta["base"]):
-        return None
-    return fields.get("id") or ""
+    ids = [value for key, value in matches if key == "id"]
+    if len(ids) == 1 and ids[0]:
+        return ids[0]
+    return ""
 
 
 def _cancel_duplicate_queue_entry(qf, did, meta,
@@ -2608,36 +2623,45 @@ def _recover_quarantined_dispatches():
     """Re-record applied/present/cancelled dispatches after ledger IO recovers."""
     qdir = queue_dir()
     if not qdir.exists():
-        return []
+        return [], []
     states = derive_states(read_ledger())
     recovered = []
+    errors = []
     for failed in sorted(qdir.glob("*.json.failed")):
         try:
             data = json.loads(failed.read_text(encoding="utf-8"))
         except Exception as e:
-            print(f"warning: unreadable quarantine marker {failed.name}: "
-                  f"{type(e).__name__}: {e}", file=sys.stderr)
+            msg = (f"unreadable quarantine marker {failed.name}: "
+                   f"{type(e).__name__}: {e}")
+            print(f"warning: {msg}", file=sys.stderr)
+            errors.append(msg)
             continue
         if not isinstance(data, dict):
-            print(f"warning: invalid quarantine marker {failed.name}: "
-                  "not an object", file=sys.stderr)
+            msg = f"invalid quarantine marker {failed.name}: not an object"
+            print(f"warning: {msg}", file=sys.stderr)
+            errors.append(msg)
             continue
         did = data.get("dispatch_id")
         if not isinstance(did, str) or not did:
-            print(f"warning: invalid quarantine marker {failed.name}: "
-                  "missing dispatch_id", file=sys.stderr)
+            msg = f"invalid quarantine marker {failed.name}: missing dispatch_id"
+            print(f"warning: {msg}", file=sys.stderr)
+            errors.append(msg)
             continue
         if failed.name != f"{did}.json.failed":
-            print(f"warning: quarantine marker {failed.name} does not match "
-                  f"dispatch_id {did}; not recovering", file=sys.stderr)
+            msg = (f"quarantine marker {failed.name} does not match "
+                   f"dispatch_id {did}; not recovering")
+            print(f"warning: {msg}", file=sys.stderr)
+            errors.append(msg)
             continue
         st = states.get(did)
         if not st or st.get("state") != "queued":
             continue
         event = data.get("recover_event")
         if event not in ("sent", "unknown", "steered", "cancelled"):
-            print(f"warning: quarantine marker {failed.name} has no valid "
-                  "recover_event; leaving for inspection", file=sys.stderr)
+            msg = (f"quarantine marker {failed.name} has no valid "
+                   "recover_event; leaving for inspection")
+            print(f"warning: {msg}", file=sys.stderr)
+            errors.append(msg)
             continue
         detail = {"content_hash": st.get("content_hash"),
                   "base": st.get("base"), "type": st.get("type"),
@@ -2660,9 +2684,11 @@ def _recover_quarantined_dispatches():
                     pass
                 recovered.append((did, event))
         except Exception as e:
-            print(f"warning: could not recover quarantined dispatch {did}: "
-                  f"{type(e).__name__}: {e}", file=sys.stderr)
-    return recovered
+            msg = (f"could not recover quarantined dispatch {did}: "
+                   f"{type(e).__name__}: {e}")
+            print(f"warning: {msg}", file=sys.stderr)
+            errors.append(msg)
+    return recovered, errors
 
 
 def cmd_flush(args, nonblocking=False):
@@ -2696,15 +2722,17 @@ def _cmd_flush_locked(args, nonblocking=False):
 
 
 def _cmd_flush_locked_inner(args):
-    for did, event in _recover_quarantined_dispatches():
+    recovered, recovery_errors = _recover_quarantined_dispatches()
+    for did, event in recovered:
         print(f"flush: recovered quarantined dispatch {did} as {event}")
     registry = load_registry()
-    states = derive_states(read_ledger())
+    ledger_events, ledger_errors = read_ledger_with_errors()
+    states = derive_states(ledger_events)
     qfiles = sorted(queue_dir().glob("*.json")) if queue_dir().exists() else []
+    flush_had_error = bool(recovery_errors)
     if not qfiles:
         print("flush: queue is empty")
-        return 0
-    flush_had_error = False
+        return 1 if flush_had_error else 0
     blocked_content = set()
     for qf in qfiles:
         try:
@@ -2785,6 +2813,12 @@ def _cmd_flush_locked_inner(args):
         if bad_meta:
             print(f"flush: skipped {qf.name} (invalid queue entry: "
                   f"missing or malformed keys)")
+            try:
+                qf.unlink(missing_ok=True)
+            except Exception as e:
+                print(f"flush: ERROR: could not remove invalid queue file "
+                      f"{qf.name}: {type(e).__name__}: {e}", file=sys.stderr)
+                flush_had_error = True
             continue
         meta["extra"] = _sanitize_queue_extra(extra, strict=True)
         try:
@@ -2792,10 +2826,22 @@ def _cmd_flush_locked_inner(args):
         except Exception as e:
             print(f"flush: skipped {qf.name} (invalid project "
                   f"{meta['project']!r}: {e})")
+            try:
+                qf.unlink(missing_ok=True)
+            except Exception as ue:
+                print(f"flush: ERROR: could not remove orphan project queue "
+                      f"{qf.name}: {type(ue).__name__}: {ue}", file=sys.stderr)
+                flush_had_error = True
             continue
         if not isinstance(proj, dict):
             print(f"flush: skipped {qf.name} (invalid project "
                   f"{meta['project']!r}: project config is not an object)")
+            try:
+                qf.unlink(missing_ok=True)
+            except Exception as ue:
+                print(f"flush: ERROR: could not remove invalid project queue "
+                      f"{qf.name}: {type(ue).__name__}: {ue}", file=sys.stderr)
+                flush_had_error = True
             continue
         # Clean up queue leftovers for dispatches that already moved on.
         # A queue file in a terminal state (cancelled/abandoned included)
@@ -2814,6 +2860,11 @@ def _cmd_flush_locked_inner(args):
                   "(double-send prevention)")
             continue
         if cur is None:
+            if ledger_errors:
+                print(f"flush: {qf.name} held (ledger has read errors; "
+                      "cannot verify orphan)", file=sys.stderr)
+                flush_had_error = True
+                continue
             print(f"flush: skipped {qf.name} (orphan queue entry has no "
                   "ledger record)")
             try:

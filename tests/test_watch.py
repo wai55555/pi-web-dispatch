@@ -813,3 +813,60 @@ def test_watch_state_save_fsyncs(tmp_path, monkeypatch):
     pw.cycle(states_fn=_seq({}), statuses_fn=lambda: {},
              registry_fn=lambda: REG, state_path=state)
     assert len(calls) >= 1
+
+
+def test_hook_timeout_capped_by_remaining_budget(tmp_path, monkeypatch):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": [], "last_collect": {}}')
+    snap = {"a": dict(_st("a", "replied"), report={"status": "done"})}
+    seen = {}
+
+    def fake_run(cmd, payload, timeout=None):
+        seen["timeout"] = timeout
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(pw, "ON_TERMINAL_TOTAL_BUDGET", 5)
+    monkeypatch.setattr(pw, "ON_TERMINAL_TIMEOUT", 120)
+    monkeypatch.setattr(pw, "_run_on_terminal", fake_run)
+    r = pw.cycle(states_fn=_seq(snap), statuses_fn=lambda: {},
+                 registry_fn=lambda: REG, state_path=state,
+                 on_terminal="notify")
+    assert r["transitions"][0]["dispatch_id"] == "a"
+    assert 0 < seen["timeout"] <= 5
+
+
+def test_fsync_failure_does_not_break_state_save(tmp_path, monkeypatch):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": [], "last_collect": {}}')
+    snap = {"a": dict(_st("a", "replied"), report={"status": "done"})}
+    ran = []
+
+    def boom_fsync(fd):
+        raise OSError("fsync failed")
+
+    monkeypatch.setattr(pw.os, "fsync", boom_fsync)
+    kw = dict(states_fn=_seq(snap), statuses_fn=lambda: {},
+              registry_fn=lambda: REG, state_path=state,
+              on_terminal="notify",
+              run_fn=lambda cmd, p: ran.append(json.loads(p)["dispatch_id"]))
+    r1 = pw.cycle(**kw)
+    assert r1["transitions"] and ran == ["a"]
+    assert json.loads(state.read_text())["notified"] == ["a"]
+    r2 = pw.cycle(**kw)
+    assert r2["transitions"] == [] and ran == ["a"]
+
+
+def test_notified_is_not_pruned_when_dispatch_temporarily_missing(tmp_path):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": ["a"], "last_collect": {}}')
+    pw.cycle(states_fn=_seq({}), statuses_fn=lambda: {},
+             registry_fn=lambda: REG, state_path=state)
+    assert json.loads(state.read_text())["notified"] == ["a"]
+    snap = {"a": dict(_st("a", "replied"), report={"status": "done"})}
+    ran = []
+    r = pw.cycle(states_fn=_seq(snap), statuses_fn=lambda: {},
+                 registry_fn=lambda: REG, state_path=state,
+                 on_terminal="notify",
+                 run_fn=lambda cmd, p: ran.append(p))
+    assert r["transitions"] == []
+    assert ran == []

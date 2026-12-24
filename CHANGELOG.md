@@ -122,8 +122,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recovery requires explicit validated `recover_event` markers (un-applied
   duplicates carry cancelled intent), same-marker-line other-id tokens block
   ownership, and watch lock-setup failures are reported as errors. Watch
-  hook cycles enforce a total time budget and fsync state writes when
-  supported. The first-id-token ownership rule applies across marker
+  hook cycles cap subprocess hooks to the remaining total budget and fsync
+  state writes best-effort without failing saves, and notified ids are not
+  pruned on temporarily missing snapshots. Ledger partial-read errors block
+  orphan queue deletion with a non-zero error; recovery marker failures
+  surface as non-zero exits; missing-project/bad-meta queue entries are
+  removed; session same-hash matching treats missing/ambiguous package ids
+  as unknown owners and cancels; and other-id tokens on preceding/internal/
+  closing lines always block ownership. The first-id-token ownership rule applies across marker
   fields, preceding headers and literal forms (preceding other ids override
   later own ids; literal prefixed dedicated lines parse like real newlines;
   dedicated-id scanning is linear); statuses/entry deferred collections use

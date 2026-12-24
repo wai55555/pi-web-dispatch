@@ -43,8 +43,9 @@ frees and replies are collected without an agent polling.
   invalid state file, it reports the error and previews all current terminal
   entries to help rebuild the notified list.
 - Terminal hook processing has a per-cycle total budget
-  (``ON_TERMINAL_TOTAL_BUDGET``, 300s) in addition to each hook timeout;
-  remaining transitions are deferred to the next cycle with an error.
+  (``ON_TERMINAL_TOTAL_BUDGET``, 300s); default subprocess hooks are capped
+  to the remaining budget as well as each hook timeout, and remaining
+  transitions are deferred to the next cycle with an error.
   Watch state writes fsync the temp file and parent directory before/after
   atomic replace when supported.
 - Hooks inherit the full process environment (including
@@ -152,7 +153,7 @@ def _throttle_limit(activity):
 
 def _save_watch_state(path, notified, last_collect, after):
     data = {
-        "notified": sorted(d for d in notified if d in after),
+        "notified": sorted(notified),
         "last_collect": {
             d: v for d, v in last_collect.items()
             if after.get(d, {}).get("state") in ("sent", "unknown")},
@@ -164,7 +165,10 @@ def _save_watch_state(path, notified, last_collect, after):
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(json.dumps(data, ensure_ascii=False))
             f.flush()
-            os.fsync(f.fileno())
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
         tmp.replace(path)
         try:
             dir_fd = os.open(str(path.parent), os.O_RDONLY)
@@ -535,19 +539,28 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
         if hook_invalid:
             pass
         elif on_terminal:
+            default_run = run_fn is None
             run = run_fn or _run_on_terminal
             hook_started = time.monotonic()
             for t in result["transitions"]:
                 did = t["dispatch_id"]
-                if time.monotonic() - hook_started \
-                        >= ON_TERMINAL_TOTAL_BUDGET:
+                remaining = (ON_TERMINAL_TOTAL_BUDGET
+                             - (time.monotonic() - hook_started))
+                if remaining <= 0:
                     detail = ("time budget exceeded; deferred to next cycle")
                     t["on_terminal_error"] = detail
                     _add_error(result, "on_terminal", error=detail,
                                dispatch_id=did)
                     continue
                 try:
-                    res = run(on_terminal, json.dumps(t, ensure_ascii=False))
+                    if default_run:
+                        res = run(on_terminal,
+                                  json.dumps(t, ensure_ascii=False),
+                                  timeout=min(ON_TERMINAL_TIMEOUT,
+                                              remaining))
+                    else:
+                        res = run(on_terminal,
+                                  json.dumps(t, ensure_ascii=False))
                     rc = getattr(res, "returncode",
                                  res if isinstance(res, int) else 0)
                     if rc not in (None, 0):
