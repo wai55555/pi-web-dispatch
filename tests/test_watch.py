@@ -696,3 +696,23 @@ def test_verified_terminal_notified(tmp_path):
     r = pw.cycle(states_fn=_seq(snap), statuses_fn=lambda: {},
                  registry_fn=lambda: REG, state_path=state)
     assert r["transitions"][0]["state"] == "verified"
+
+
+def test_no_activity_uses_short_throttle(tmp_path):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": [], "last_collect": {}}')
+    sent = {"a": _st("a", "sent")}
+    seen = []
+    times = iter([1000.0, 1030.0, 1100.0])
+
+    def reconcile(st, proj, by, statuses=None):
+        seen.append(st["dispatch_id"])
+        return "sent", "grace"
+
+    kw = dict(states_fn=_seq(sent), statuses_fn=lambda: {"sess-1": {}},
+              registry_fn=lambda: REG, reconcile_fn=reconcile,
+              state_path=state, now_fn=lambda: next(times))
+    pw.cycle(**kw)
+    pw.cycle(**kw)
+    pw.cycle(**kw)
+    assert len(seen) == 2

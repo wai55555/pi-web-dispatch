@@ -84,20 +84,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tightens id boundary punctuation, and avoids quadratic legacy marker
   scans.
 - `send` serializes duplicate checks through delivery with a reentrant send
-  lock (skipped for `--dry-run`); `flush` shares that lock, isolates deliver
-  exceptions, tolerates post-apply package write failures, requires matching
-  package hash markers, validates queue filenames/ledger metadata/64-hex
-  content hashes, sanitizes queue extra to validated goal-only metadata,
-  quarantines or invalidates queue files when ledger recording fails after
-  apply, cleans up queue/package on ledger failure, and validates
-  `register-session` responses. `send`/`steer` treat record-failed as a
-  non-zero error, quarantined `.failed` dispatches are not queue-lost
-  abandoned, post-send cleanup errors are isolated, and `verified` is a
-  watch terminal. Watch reports locked flushes via a status code, throttles
-  statuses-failure/entry-error collection, and validates session ids.
-  Report parsing handles prefixed/bang id headers and repeated trailing
-  punctuation and avoids quadratic literal-newline/id stripping scans.
-  Symlink/hardlink/TOCTOU threat-model limits are documented.
+  lock (skipped for `--dry-run`, released during `--wait`/nested waits);
+  `flush` shares that lock and returns a locked sentinel when nonblocking,
+  isolates deliver exceptions and cleanup failures, tolerates post-apply
+  package write failures, requires matching package hash markers, validates
+  queue filenames/ledger project/type/base/session/hash/mode/goal_path,
+  64-hex content hashes, package headers, strict goal-only extra metadata,
+  and whitespace-free fields, quarantines/invalidates queue files with a
+  persistent marker when ledger recording fails after apply, and recovers
+  already-present session messages without resending. Malformed apply
+  responses become recorded `unknown` without resend; quarantined `.failed`
+  dispatches are never queue-lost abandoned and the check tolerates rename
+  races. Queue/package cleanup on ledger failure, `register-session`
+  response/shape validation, `verified` watch terminal, no-activity 60s
+  throttling, malformed apply/lib shape handling, and negative wait
+  validation are covered. Report parsing handles `Report`/markdown/`#`/`!`
+  prefixed headers as a class, multiple trailing punctuation, and linear
+  prefix/literal scans. Symlink/hardlink/TOCTOU threat-model limits are
+  documented.
 
 ## [0.3.0] - 2026-12-22
 

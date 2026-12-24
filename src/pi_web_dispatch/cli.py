@@ -209,7 +209,12 @@ def load_registry():
 
 
 def get_project(registry, key):
-    proj = registry.get("projects", {}).get(key)
+    if not isinstance(registry, dict):
+        raise ConfigError("registry is not a JSON object")
+    projects = registry.get("projects")
+    if not isinstance(projects, dict):
+        raise ConfigError("registry projects must be an object")
+    proj = projects.get(key)
     if proj is None:
         raise ConfigError(f"project not in registry: {key}")
     return proj
@@ -465,7 +470,7 @@ def validate_body(body, dtype, allowed_types):
     if not isinstance(allowed_types, list) \
             or not all(isinstance(t, str) for t in allowed_types):
         raise ValidationError("allowed_types in registry must be a list of strings")
-    if not isinstance(dtype, str) or "\n" in dtype or "\r" in dtype \
+    if not isinstance(dtype, str) or any(c.isspace() for c in dtype) \
             or dtype not in allowed_types:
         raise ValidationError(
             f"type {dtype!r} is not allowed for this project (allowed: {sorted(allowed_types)})")
@@ -717,7 +722,12 @@ def apply_message(session, cwd, text, streaming_behavior=None):
                                })
                 except Exception:
                     return "unknown"
-                results = res.get("results") or [{}]
+                if not isinstance(res, dict):
+                    return "unknown"
+                results = res.get("results")
+                if not isinstance(results, list) or not results \
+                        or not isinstance(results[0], dict):
+                    return "unknown"
                 if results[0].get("status") == "applied":
                     try:
                         with _seq_lock():
@@ -729,10 +739,21 @@ def apply_message(session, cwd, text, streaming_behavior=None):
                         print(f"seq warning: could not save seq state: "
                               f"{type(e).__name__}: {e}", file=sys.stderr)
                     return "applied"
-                standing = (res.get("standing") or {}).get("appliedThrough")
-                if standing is None or int(standing) == seq:
+                standing = res.get("standing")
+                if standing is None:
                     break
-                seq = int(standing)
+                if not isinstance(standing, dict):
+                    return "unknown"
+                standing_val = standing.get("appliedThrough")
+                if standing_val is None:
+                    return "unknown"
+                try:
+                    standing_seq = int(standing_val)
+                except (TypeError, ValueError):
+                    return "unknown"
+                if standing_seq == seq:
+                    break
+                seq = standing_seq
             return "unknown"
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
@@ -1000,13 +1021,31 @@ def _strip_leading_id_tokens(text):
     return s[pos:].lstrip()
 
 
+_HEADER_STOP_RE = re.compile(
+    r"(?:id[:=]|(?:status|commits|tests|decisions|unresolved)\s*:)",
+    re.IGNORECASE)
+_HEADER_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+
+
 def _strip_marker_header_prefix(rest):
     s = rest.strip()
-    while True:
-        m = re.match(r"^(?:report\b\s*|[!.,;:)\-\s]+)", s, re.IGNORECASE)
-        if not m:
-            return s
-        s = s[m.end():].strip()
+    pos = 0
+    n = len(s)
+    while pos < n:
+        while pos < n and (s[pos].isspace()
+                           or s[pos] in "!.,;:)-(*#[]_`\"'~>|"):
+            pos += 1
+        if pos >= n:
+            return ""
+        if _HEADER_STOP_RE.match(s, pos):
+            return s[pos:]
+        m = _HEADER_WORD_RE.match(s, pos)
+        if m:
+            pos = m.end()
+        else:
+            pos += 1
+    return ""
+
 
 
 def _marker_line_has_id(line, dispatch_id):
@@ -1019,9 +1058,7 @@ def _marker_line_has_id(line, dispatch_id):
     if re.match(rf"^{id_re}", normalized, re.IGNORECASE):
         return True
     return bool(re.match(rf"^status\s*:\s*\S+\s+{id_re}",
-                         rest, re.IGNORECASE))
-
-
+                         normalized, re.IGNORECASE))
 def _marker_line_header_id(line, dispatch_id):
     pos = line.find(REPORT_MARKER)
     if pos < 0:
@@ -1043,8 +1080,9 @@ def _marker_line_header_id(line, dispatch_id):
 
 def _dedicated_id_token(line):
     m = re.fullmatch(
-        r"\s*(?:report\s+)?id[:=]([A-Za-z0-9_-]+)[.,;:)!?]*\s*",
-        line, re.IGNORECASE)
+        r"\s*(?:[*_]*\s*)?(?:!\s*)?(?:\(\s*)?(?:report\b\s*)?"
+        r"(?:\)\s*)?(?:[*_]*\s*)?id[:=]([A-Za-z0-9_-]+)"
+        r"[.,;:)!?]*\s*", line, re.IGNORECASE)
     return m.group(1) if m else None
 
 
@@ -1064,8 +1102,11 @@ def _is_report_marker_line(line):
     rest = _marker_rest(line) or ""
     if not rest:
         return True
-    if re.match(r"^id[:=][A-Za-z0-9_-]+",
-                _strip_marker_header_prefix(rest), re.IGNORECASE):
+    normalized = _strip_marker_header_prefix(rest)
+    if re.match(r"^id[:=][A-Za-z0-9_-]+", normalized, re.IGNORECASE):
+        return True
+    if re.match(r"^(?:status|commits|tests|decisions|unresolved)\s*:",
+                normalized, re.IGNORECASE):
         return True
     after = _strip_leading_id_tokens(rest)
     if after != rest.strip():
@@ -1091,7 +1132,8 @@ def _marker_is_closing(lines, marker_indices, pos):
     next_is_field = _next_nonblank_is_field(lines, idx, end)
     if not rest:
         return not next_is_field
-    stripped = _strip_leading_id_tokens(rest).lstrip(".,;:)!? \t").strip()
+    stripped = _strip_leading_id_tokens(
+        _strip_marker_header_prefix(rest)).lstrip(".,;:)!? \t").strip()
     if re.match(r"^(?:status|commits|tests|decisions|unresolved)\s*:",
                 stripped):
         return False
@@ -1104,7 +1146,8 @@ def _marker_is_closing(lines, marker_indices, pos):
 
 def _marker_ctx_suffix(line):
     stripped = _strip_leading_id_tokens(
-        _marker_rest(line) or "").lstrip(".,;:)!? \t").strip()
+        _strip_marker_header_prefix(_marker_rest(line) or "")
+    ).lstrip(".,;:)!? \t").strip()
     return bool(_STATUS_SUFFIX_RE.fullmatch(stripped)
                 or _CLOSING_SUFFIX_RE.fullmatch(stripped))
 
@@ -1168,6 +1211,7 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
         report = {}
         marker_at = block_lines[0].find(REPORT_MARKER)
         rest = block_lines[0][marker_at + len(REPORT_MARKER):]
+        rest = _strip_marker_header_prefix(rest)
         rest = re.sub(rf"{id_re}[.,;:)!?]*", "", rest,
                       flags=re.IGNORECASE).strip().lstrip(".,;:)!? \t").strip()
         while rest:
@@ -1239,7 +1283,8 @@ def _line_first_field(line):
     s = line[:300].strip()
     pos = s.find(REPORT_MARKER)
     if pos >= 0:
-        s = s[pos + len(REPORT_MARKER):].strip()
+        s = _strip_marker_header_prefix(
+            s[pos + len(REPORT_MARKER):].strip())
         s = _strip_leading_id_tokens(s)
     m = re.match(r"^(status|commits|tests|decisions|unresolved)\s*:", s)
     return m.group(1) if m else None
@@ -1679,10 +1724,15 @@ def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
     if cur == "queued":
         qfile = queue_dir() / f"{did}.json"
         failed_file = qfile.with_name(qfile.name + ".failed")
-        if not qfile.exists() and failed_file.exists():
+        for _ in range(3):
+            if failed_file.exists():
+                return cur, "queue file is quarantined after apply; not abandoning"
+            if qfile.exists():
+                return cur, "queued"
+        if failed_file.exists():
             return cur, "queue file is quarantined after apply; not abandoning"
         decision = classify_dispatch(st, [], None, now,
-                                     queue_file_exists=qfile.exists())
+                                     queue_file_exists=False)
         if decision["action"] == "abandoned":
             if append_ledger_if_current(
                     did, st["project"], session, "abandoned",
@@ -1838,7 +1888,7 @@ _send_lock_state = threading.local()
 
 
 @contextlib.contextmanager
-def _send_lock():
+def _send_lock(nonblocking=False):
     depth = getattr(_send_lock_state, "depth", 0)
     if depth:
         _send_lock_state.depth = depth + 1
@@ -1848,14 +1898,43 @@ def _send_lock():
             _send_lock_state.depth = depth
         return
     _ensure_dirs()
-    with open(locks_dir() / "send.lock", "a+") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
-        _send_lock_state.depth = 1
-        try:
-            yield
-        finally:
-            _send_lock_state.depth = 0
-            fcntl.flock(lf, fcntl.LOCK_UN)
+    lf = open(locks_dir() / "send.lock", "a+")
+    flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+    try:
+        fcntl.flock(lf, flags)
+    except Exception:
+        lf.close()
+        raise
+    _send_lock_state.depth = 1
+    _send_lock_state.lf = lf
+    try:
+        yield
+    finally:
+        cur = getattr(_send_lock_state, "lf", None)
+        if cur is not None:
+            try:
+                fcntl.flock(cur, fcntl.LOCK_UN)
+            finally:
+                cur.close()
+        _send_lock_state.lf = None
+        _send_lock_state.depth = 0
+
+
+@contextlib.contextmanager
+def _send_lock_suspended():
+    lf = getattr(_send_lock_state, "lf", None)
+    if lf is None:
+        yield
+        return
+    fcntl.flock(lf, fcntl.LOCK_UN)
+    _send_lock_state.lf = None
+    try:
+        yield
+    finally:
+        _ensure_dirs()
+        newlf = open(locks_dir() / "send.lock", "a+")
+        fcntl.flock(newlf, fcntl.LOCK_EX)
+        _send_lock_state.lf = newlf
 
 
 def cmd_send(args):
@@ -1866,6 +1945,14 @@ def cmd_send(args):
 
 
 def _cmd_send_locked(args):
+    if any(c.isspace() for c in args.project):
+        raise ValidationError("project must not contain whitespace")
+    if any(c.isspace() for c in (args.base or "")):
+        raise ValidationError("--base must not contain whitespace")
+    if getattr(args, "wait", 0) < 0:
+        raise ValidationError("--wait must be non-negative")
+    if getattr(args, "save_wait", 600) < 0:
+        raise ValidationError("--save-wait must be non-negative")
     registry = load_registry()
     proj = get_project(registry, args.project)
     if not isinstance(proj, dict):
@@ -1874,10 +1961,6 @@ def _cmd_send_locked(args):
         runtime_error = _project_runtime_error(proj)
         if runtime_error:
             raise ConfigError(runtime_error)
-    if any(c in args.project for c in "\r\n"):
-        raise ValidationError("project must not contain newlines")
-    if any(c in (args.base or "") for c in "\r\n"):
-        raise ValidationError("--base must not contain newlines")
     body = Path(args.body_file).read_text(encoding="utf-8")
     validate_body(body, args.type, proj.get("allowed_types", []))
     steer = getattr(args, "steer", False)
@@ -2117,7 +2200,9 @@ def _cmd_send_locked(args):
           f"session={proj['session']}, hash={content_hash[:12]})")
 
     if args.wait:
-        reply = wait_for_reply(proj["session"], proj["cwd"], dispatch_id, args.wait)
+        with _send_lock_suspended():
+            reply = wait_for_reply(proj["session"], proj["cwd"],
+                                   dispatch_id, args.wait)
         if reply is None:
             print("TIMEOUT: reply wait limit reached (state remains sent)", file=sys.stderr)
             return 2
@@ -2191,6 +2276,36 @@ def cmd_status(args):
     return 0
 
 
+def _quarantine_queue_file(qf, dispatch_id):
+    """Neutralize a queue file after record-failed; always leave a marker if possible."""
+    failed = qf.with_name(qf.name + ".failed")
+    marker_ok = False
+    try:
+        if not failed.exists():
+            _atomic_write_text(
+                failed,
+                json.dumps({"dispatch_id": dispatch_id,
+                            "quarantined": True}) + "\n")
+        marker_ok = True
+    except Exception:
+        pass
+    try:
+        qf.replace(failed)
+        return failed.name
+    except Exception:
+        pass
+    try:
+        qf.unlink()
+        return (failed.name + " (marker kept)") if marker_ok else "(removed)"
+    except Exception:
+        pass
+    try:
+        _atomic_write_text(qf, "{not valid json\n")
+        return f"{qf.name} (invalidated)"
+    except Exception:
+        return None
+
+
 def cmd_flush(args, nonblocking=False):
     """Serialize queue sends across watch and manual flush runs."""
     _ensure_dirs()
@@ -2203,14 +2318,18 @@ def cmd_flush(args, nonblocking=False):
             print("flush: another flush is running; skipped")
             return FLUSH_LOCKED_RC
         try:
-            return _cmd_flush_locked(args)
+            return _cmd_flush_locked(args, nonblocking=nonblocking)
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
 
 
-def _cmd_flush_locked(args):
-    with _send_lock():
-        return _cmd_flush_locked_inner(args)
+def _cmd_flush_locked(args, nonblocking=False):
+    try:
+        with _send_lock(nonblocking=nonblocking):
+            return _cmd_flush_locked_inner(args)
+    except BlockingIOError:
+        print("flush: another flush is running; skipped")
+        return FLUSH_LOCKED_RC
 
 
 def _cmd_flush_locked_inner(args):
@@ -2256,6 +2375,7 @@ def _cmd_flush_locked_inner(args):
                     bad_meta = True
                 else:
                     st = states.get(did) or {}
+                    extra_mode = extra.get("mode") if isinstance(extra, dict) else None
                     if st:
                         if st.get("content_hash") not in (None, meta["content_hash"]):
                             bad_meta = True
@@ -2263,8 +2383,15 @@ def _cmd_flush_locked_inner(args):
                             bad_meta = True
                         elif st.get("type") not in (None, meta["type"]):
                             bad_meta = True
+                        elif st.get("project") not in (None, meta["project"]):
+                            bad_meta = True
                         elif meta.get("session") is not None \
                                 and st.get("session") not in (None, meta.get("session")):
+                            bad_meta = True
+                        elif (st.get("mode") or None) != extra_mode:
+                            bad_meta = True
+                        elif extra_mode == "goal" \
+                                and st.get("goal_path") != extra.get("goal_path"):
                             bad_meta = True
             except Exception:
                 bad_meta = True
@@ -2308,7 +2435,12 @@ def _cmd_flush_locked_inner(args):
         # must never be sent.
         cur = states.get(meta["dispatch_id"], {}).get("state")
         if cur in ("sent", "replied", "verified", "blocked") + TERMINAL_STATES:
-            qf.unlink(missing_ok=True)
+            try:
+                qf.unlink(missing_ok=True)
+            except Exception as e:
+                print(f"flush: ERROR: could not remove queue file {qf.name}: "
+                      f"{type(e).__name__}: {e}", file=sys.stderr)
+                flush_had_error = True
             continue
         if cur == "unknown":
             print(f"flush: {meta['dispatch_id']} is unknown; not sending "
@@ -2366,7 +2498,12 @@ def _cmd_flush_locked_inner(args):
             print(f"flush: {meta['dispatch_id']} state changed to {latest}; "
                   "not sending")
             if latest in ("sent", "replied", "verified", "blocked") + TERMINAL_STATES:
-                qf.unlink(missing_ok=True)
+                try:
+                    qf.unlink(missing_ok=True)
+                except Exception as e:
+                    print(f"flush: ERROR: could not remove queue file {qf.name}: "
+                          f"{type(e).__name__}: {e}", file=sys.stderr)
+                    flush_had_error = True
             continue
         try:
             package_text = Path(meta["package_file"]).read_text(encoding="utf-8")
@@ -2380,6 +2517,60 @@ def _cmd_flush_locked_inner(args):
             print(f"flush: skipped {qf.name} (invalid queue entry: "
                   "content_hash does not match package)")
             continue
+        mode = (meta.get("extra") or {}).get("mode")
+        if mode == "goal":
+            header_ok = f"[pi-dispatch-report] id:{did}" in package_text
+        else:
+            first_line = package_text.splitlines()[0] if package_text else ""
+            if not first_line.startswith("[pi-dispatch]"):
+                header_ok = False
+            else:
+                fields = dict(re.findall(
+                    r"(?:^|\s)(id|type|project|base|hash):(\S*)",
+                    first_line))
+                header_ok = (
+                    fields.get("id") == did
+                    and fields.get("type") == meta["type"]
+                    and fields.get("project") == meta["project"]
+                    and fields.get("base") == meta["base"]
+                    and fields.get("hash") == meta["content_hash"][:12])
+        if not header_ok:
+            print(f"flush: skipped {qf.name} (invalid queue entry: "
+                  "package header does not match metadata)")
+            continue
+        try:
+            msgs = fetch_messages(proj["session"], proj["cwd"])
+        except Exception:
+            msgs = None
+        if isinstance(msgs, list):
+            hash_marker = f"hash:{meta['content_hash'][:12]}"
+            already = any(
+                isinstance(m, dict) and m.get("role") == "user"
+                and hash_marker in message_text(m)
+                and did in message_text(m) for m in msgs)
+            if already:
+                try:
+                    appended = append_ledger_if_current(
+                        did, meta["project"], proj["session"], "sent",
+                        {**(meta.get("extra") or {}),
+                         "content_hash": meta["content_hash"],
+                         "base": meta["base"], "type": meta["type"]},
+                        expected_states=("queued",))
+                except Exception as e:
+                    print(f"flush: ERROR: {did} already in session but ledger "
+                          f"record failed: {type(e).__name__}: {e}",
+                          file=sys.stderr)
+                    _quarantine_queue_file(qf, did)
+                    flush_had_error = True
+                    continue
+                if appended:
+                    try:
+                        qf.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    print(f"flush: {did} already present in session; "
+                          "recorded sent without resending")
+                continue
         try:
             result = deliver(meta["dispatch_id"], meta["project"], proj,
                              meta["type"], meta["base"], meta["content_hash"],
@@ -2391,25 +2582,8 @@ def _cmd_flush_locked_inner(args):
             flush_had_error = True
             continue
         if result == "record-failed":
-            failed = qf.with_name(qf.name + ".failed")
-            quarantined = False
-            try:
-                qf.replace(failed)
-                quarantined = True
-                qname = failed.name
-            except Exception:
-                try:
-                    qf.unlink()
-                    quarantined = True
-                    qname = "(removed)"
-                except Exception:
-                    try:
-                        qf.write_text("{not valid json\n", encoding="utf-8")
-                        quarantined = True
-                        qname = f"{qf.name} (invalidated)"
-                    except Exception:
-                        qname = None
-            if quarantined:
+            qname = _quarantine_queue_file(qf, meta["dispatch_id"])
+            if qname is not None:
                 print(f"flush: ERROR: {meta['dispatch_id']} applied but "
                       f"ledger record failed; quarantined queue file {qname}",
                       file=sys.stderr)
@@ -2458,6 +2632,8 @@ def cmd_register_session(args):
             if not isinstance(proj.get("cwd"), str) or not proj["cwd"]:
                 raise ConfigError("project cwd is malformed")
             if proj.get("session"):
+                if not _valid_session_id(proj["session"]):
+                    raise ConfigError("registered session id is malformed")
                 print(f"session already registered: {proj['session']}")
                 return 0
             created = call("POST", f"/api/machines/{MACHINE}/sessions",

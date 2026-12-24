@@ -152,8 +152,11 @@ Trailing punctuation after an id is tolerated only when it is not followed
 by any non-space continuation, including repeated punctuation such as
 `!!` before whitespace/end; `.0`/`/0`/`:0`, `#note`, `!x`, `..x`, and
 hyphen/alphanumeric continuations are rejected. Marker header ids may be
-prefixed by `Report` or `!`, and status-first inline ids with trailing
-punctuation are accepted. Free-text
+prefixed by wrappers such as `Report`, `**Report**`, `(Report)`, `#`, or `!`;
+the first id token in the header region determines ownership regardless of
+an arbitrary prefix, and prefixed forms behave the same for opening,
+closing, dedicated id lines, status-first inline, and literal-newline
+reports. Status-first inline ids with trailing punctuation are accepted. Free-text
 `unresolved`/`decisions` values consume the rest of an inline line; placing
 them before `status` in inline or literal form is not supported because a
 literal `\nstatus:` inside a free-text value is intentionally not promoted
@@ -198,7 +201,11 @@ scheduler loop can simply retry on its next cycle.
 only if the dispatch is still `queued` after `apply`; a dispatch cancelled
 or abandoned concurrently is not resurrected in the ledger. `flush` and
 `send` share the same reentrant send lock around preflight/delivery, so
-`max_active` is respected across them. The already
+`max_active` is respected across them; `--wait` temporarily releases that
+lock while waiting, and a nonblocking flush returns the locked sentinel when
+the send lock is held. Before sending, flush also checks whether the
+session already contains a user message with the dispatch id and hash
+marker and records `sent` instead of resending. The already
 applied message cannot be recalled, and when a cancellation races with an
 in-flight apply the delivered message is not recorded as `sent` or collected
 as a report. Malformed queue files are isolated per entry (skipped with an
@@ -207,14 +214,20 @@ paths must be non-symlink `packages/<dispatch_id>.txt`, and a missing package
 file holds that entry without blocking later ones. If a package copy write
 fails after `apply`, it is only a warning and the ledger record continues;
 if the ledger append itself fails after `apply`, the queue file is
-quarantined (`*.failed`, or removed/invalidated if rename fails) and not
-resent, with a non-zero flush exit; collect/watch do not settle a
-quarantined `.failed` dispatch as queue-lost. `send` holds the process-wide
+quarantined (`*.failed`, with a marker created even when rename falls back
+to unlink or invalidation) and not resent, with a non-zero flush exit;
+collect/watch do not settle a quarantined `.failed` dispatch as queue-lost,
+and the failed-marker/queue checks are repeated to tolerate rename races.
+Malformed `operations/apply` responses are treated as `unknown`, recorded,
+and their queue files removed rather than retried. `send` holds the process-wide
 send lock from duplicate/idempotency checks through delivery (reentrant for
 `--save-first`); network/`--wait` waits hold the lock and can delay other
 sends, but `--dry-run` skips the send lock. Queue metadata is validated
-against its filename, ledger type/base/session/hash, 64-hex content hash,
-all package hash markers, and strict goal-only extra metadata.
+against its filename, ledger project/type/base/session/hash/mode/goal_path,
+64-hex content hash, all package hash markers, strict goal-only extra
+metadata, and the package header's id/type/project/base/hash. Project/base/
+type fields reject whitespace, `--wait`/`--save-wait` must be non-negative,
+and registry/project shapes plus existing session ids are validated.
 
 ## State machine and ledger
 

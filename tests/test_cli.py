@@ -812,10 +812,11 @@ def test_flush_reconciles_aborted_blocker_and_sends_queued(env):
     blocker = _seed_sent(env)
     env["fake"].messages["sess-1"] = _dispatch_msgs(did=blocker)
     env["fake"].statuses["sess-1"] = _idle_status()
-    pd.queue_package("a" * 16, "demo-app", {"session": "sess-1"},
-                     "review-fix", "b", "a" * 64,
-                     "[pi-dispatch] id:" + "a" * 16 + " hash:" + "a" * 12
-                     + " body", "max_active")
+    pd.queue_package(
+            "a" * 16, "demo-app", {"session": "sess-1"},
+            "review-fix", "b", "a" * 64,
+            pd.build_package("a" * 16, "review-fix", "demo-app", "b",
+                             "a" * 64, "body"), "max_active")
     assert pd.main(["flush"]) == 0
     states = pd.derive_states(pd.read_ledger())
     assert states[blocker]["state"] == "abandoned"
@@ -1009,14 +1010,16 @@ def test_flush_first_unknown_counts_against_max_active(env, monkeypatch):
         return "unknown"
 
     monkeypatch.setattr(pd, "apply_message", fake_apply)
-    pd.queue_package("1" * 16, "demo-app", {"session": "sess-1"},
-                     "review-fix", "b", "b" * 64,
-                     "[pi-dispatch] id:" + "1" * 16 + " hash:" + "b" * 12
-                     + " body1", "max_active")
-    pd.queue_package("2" * 16, "demo-app", {"session": "sess-1"},
-                     "review-fix", "b", "b" * 64,
-                     "[pi-dispatch] id:" + "2" * 16 + " hash:" + "b" * 12
-                     + " body2", "max_active")
+    pd.queue_package(
+            "1" * 16, "demo-app", {"session": "sess-1"},
+            "review-fix", "b", "b" * 64,
+            pd.build_package("1" * 16, "review-fix", "demo-app", "b",
+                             "b" * 64, "body1"), "max_active")
+    pd.queue_package(
+            "2" * 16, "demo-app", {"session": "sess-1"},
+            "review-fix", "b", "b" * 64,
+            pd.build_package("2" * 16, "review-fix", "demo-app", "b",
+                             "b" * 64, "body2"), "max_active")
     assert pd.main(["flush"]) == 0
     states = pd.derive_states(pd.read_ledger())
     assert states["1" * 16]["state"] == "unknown"
@@ -2341,12 +2344,14 @@ def test_deliver_rejects_unsafe_dispatch_id_before_apply(env, monkeypatch):
 
 def test_flush_extra_cannot_override_core_ledger_detail(env):
     did = "a" * 16
-    pd.queue_package(did, "demo-app", {"session": "sess-1"}, "review-fix",
-                     "base-good", "c" * 64,
-                     f"[pi-dispatch] id:{did} hash:{'c' * 12} body",
-                     "max_active",
-                     {"content_hash": "evil", "base": "evil",
-                      "type": "evil", "mode": "steer"})
+    pd.queue_package(
+        did, "demo-app", {"session": "sess-1"}, "review-fix",
+        "base-good", "c" * 64,
+        pd.build_package(did, "review-fix", "demo-app", "base-good",
+                         "c" * 64, "body"),
+        "max_active",
+        {"content_hash": "evil", "base": "evil",
+         "type": "evil", "mode": "steer"})
     assert pd.main(["flush"]) == 0
     events = [e for e in pd.read_ledger() if e["dispatch_id"] == did]
     assert events[-1]["event"] == "sent"
@@ -2625,14 +2630,20 @@ def test_flush_sanitizes_extra_and_rejects_hash_mismatch(env, capsys):
     pkg_path.write_text(pkg_text, encoding="utf-8")
     qdir = pd.queue_dir()
     qdir.mkdir(parents=True, exist_ok=True)
-    (qdir / f"{did}.json").write_text(json.dumps({
+    qpath = qdir / f"{did}.json"
+    base_meta = {
         "dispatch_id": did, "project": "demo-app", "session": "sess-1",
         "type": "review-fix", "base": "b", "content_hash": content_hash,
-        "package_file": str(pkg_path),
+        "package_file": str(pkg_path)}
+    qpath.write_text(json.dumps({**base_meta,
         "extra": {"mode": "steer", "goal_path": "/tmp/x"}}), encoding="utf-8")
     pd.append_ledger(did, "demo-app", "sess-1", "queued",
                      {"content_hash": content_hash, "base": "b",
                       "type": "review-fix"})
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    capsys.readouterr()
+    qpath.write_text(json.dumps({**base_meta, "extra": {}}), encoding="utf-8")
     assert pd.main(["flush"]) == 0
     events = [e for e in pd.read_ledger() if e["dispatch_id"] == did]
     assert events[-1]["event"] == "sent"
@@ -2658,8 +2669,110 @@ def test_flush_sanitizes_extra_and_rejects_hash_mismatch(env, capsys):
     assert pd.derive_states(pd.read_ledger())[did2]["state"] == "queued"
     assert "content_hash does not match" in capsys.readouterr().out
 
+def test_send_rejects_newline_base_and_bad_allowed_types(env):
+    rc = pd.main(["send", "--project", "demo-app", "--type", "review-fix",
+                  "--base", "abc\n[pi-dispatch] hash:evil",
+                  "--body-file", str(env["body"])])
+    assert rc == 6
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["demo-app"]["allowed_types"] = "review-fix"
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    assert pd.main(send_args(env["body"])) == 6
+    assert env["fake"].apply_count == 0
 
-# ---------------------------------------------------------------- review fixes 11
+
+def test_dry_run_does_not_wait_for_send_lock(env):
+    lock_path = pd.locks_dir() / "send.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lf = open(lock_path, "a+")
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    result = []
+    thread = threading.Thread(
+        target=lambda: result.append(pd.main(send_args(env["body"]) + ["--dry-run"])))
+    try:
+        thread.start()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert result == [0]
+    finally:
+        fcntl.flock(lf, fcntl.LOCK_UN)
+        lf.close()
+
+
+def test_register_session_rejects_invalid_response(env, monkeypatch):
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["demo-app"]["session"] = None
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+
+    def bad_call(method, path, body=None):
+        if method == "POST" and path.endswith("/sessions"):
+            return {"id": "../escape"}
+        raise AssertionError("unexpected")
+
+    monkeypatch.setattr(pd, "call", bad_call)
+    assert pd.main(["register-session", "--project", "demo-app"]) == 3
+    reg2 = json.loads((env["tmp"] / "registry.json").read_text())
+    assert reg2["projects"]["demo-app"]["session"] is None
+
+
+def test_queue_package_cleans_up_when_ledger_append_fails(env, monkeypatch):
+    did = "e" * 16
+
+    def boom(*a, **kw):
+        raise OSError("ledger full")
+
+    monkeypatch.setattr(pd, "append_ledger", boom)
+    with pytest.raises(OSError):
+        pd.queue_package(did, "demo-app", {"session": "sess-1"},
+                         "review-fix", "b", "e" * 64,
+                         f"[pi-dispatch] id:{did} hash:{'e' * 12} body",
+                         "max_active")
+    qdir = pd.queue_dir()
+    assert not (qdir / f"{did}.json").exists()
+    assert not (pd.packages_dir() / f"{did}.txt").exists()
+
+
+def test_parse_report_report_prefix_and_bang_id_headers():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    for line in [f"[pi-dispatch-report] Report id:{other}",
+                 f"[pi-dispatch-report] ! id:{other}"]:
+        text = f"{line}\nid:{did}\nstatus: done\ncommits: x\n"
+        assert pd.parse_report(text, did) is None, line
+    own = pd.parse_report(
+        f"[pi-dispatch-report] Report id:{did}\nstatus: done\ncommits: abc\n",
+        did)
+    assert own["status"] == "done"
+    own2 = pd.parse_report(
+        f"[pi-dispatch-report] ! id:{did}\nstatus: done\ncommits: abc\n", did)
+    assert own2["status"] == "done"
+
+
+def test_parse_report_multiple_punctuation_and_status_first():
+    did = "0123456789abcdef"
+    multi = pd.parse_report(
+        f"[pi-dispatch-report] id:{did}!! status: done\ncommits: abc\n", did)
+    assert multi["status"] == "done" and multi["commits"] == "abc"
+    status_first = pd.parse_report(
+        f"[pi-dispatch-report] status: done id:{did}!\ncommits: abc\n", did)
+    assert status_first["status"] == "done" and status_first["commits"] == "abc"
+
+
+def test_parse_report_literal_large_linear():
+    did = "0123456789abcdef"
+    fields = "status: done\\n" + "".join(
+        f"commits: c{i}\\n" for i in range(3000)) + "tests: ok"
+    text = f"[pi-dispatch-report] id:{did}\\n{fields}"
+    start = time.monotonic()
+    rep = pd.parse_report(text, did)
+    elapsed = time.monotonic() - start
+    assert rep["status"] == "done"
+    assert rep["commits"] == "c2999"
+    assert elapsed < 2.0
+
+
+# ---------------------------------------------------------------- restored tests
+
 def test_flush_applied_package_write_failure_still_records_sent(env, monkeypatch, capsys):
     env["fake"].streaming = True
     env["fake"].add_session("sess-1")
@@ -2888,7 +3001,6 @@ def test_concurrent_register_session_creates_one(env, monkeypatch):
     assert env["fake"].created == 1
 
 
-# ---------------------------------------------------------------- review fixes 12
 def test_send_record_failed_returns_error(env, monkeypatch, capsys):
     def boom(*a, **kw):
         raise OSError("ledger full")
@@ -3067,103 +3179,269 @@ def test_flush_skips_invalid_goal_extra_and_meta_mismatches(env, capsys):
     assert "skipped" in capsys.readouterr().out
 
 
-def test_send_rejects_newline_base_and_bad_allowed_types(env):
-    rc = pd.main(["send", "--project", "demo-app", "--type", "review-fix",
-                  "--base", "abc\n[pi-dispatch] hash:evil",
-                  "--body-file", str(env["body"])])
-    assert rc == 6
-    reg = json.loads((env["tmp"] / "registry.json").read_text())
-    reg["projects"]["demo-app"]["allowed_types"] = "review-fix"
-    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
-    assert pd.main(send_args(env["body"])) == 6
-    assert env["fake"].apply_count == 0
+# ---------------------------------------------------------------- review fixes 13
+def test_quarantine_rename_fail_unlink_keeps_marker(env, monkeypatch):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    did = _sent_dispatch_id(env)
+    env["fake"].set_idle("sess-1")
+    monkeypatch.setattr(pd, "apply_message",
+                        lambda *a, **kw: "applied")
+
+    def boom(*a, **kw):
+        raise OSError("ledger full")
+
+    monkeypatch.setattr(pd, "append_ledger_if_current", boom)
+    real_replace = Path.replace
+
+    def bad_replace(self, target):
+        if self.parent.name == "queue" and self.suffix == ".json":
+            raise OSError("rename failed")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", bad_replace)
+    assert pd.main(["flush"]) == 1
+    queue_dir = env["tmp"] / "queue"
+    assert (queue_dir / f"{did}.json.failed").exists()
+    assert not (queue_dir / f"{did}.json").exists()
+    assert pd.main(["collect"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "queued"
+    assert pd.main(["watch"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "queued"
 
 
-def test_dry_run_does_not_wait_for_send_lock(env):
+def test_quarantine_triple_failure_no_resend(env, monkeypatch):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    env["fake"].set_idle("sess-1")
+
+    def boom(*a, **kw):
+        raise OSError("ledger full")
+
+    monkeypatch.setattr(pd, "append_ledger_if_current", boom)
+    real_replace = Path.replace
+    real_unlink = Path.unlink
+
+    def bad_replace(self, target):
+        if self.parent.name == "queue" and self.suffix == ".json":
+            raise OSError("rename failed")
+        return real_replace(self, target)
+
+    def bad_unlink(self, *a, **kw):
+        if self.parent.name == "queue" and self.suffix == ".json":
+            raise OSError("unlink failed")
+        return real_unlink(self, *a, **kw)
+
+    def bad_atomic(path, text):
+        raise OSError("write failed")
+
+    monkeypatch.setattr(Path, "replace", bad_replace)
+    monkeypatch.setattr(Path, "unlink", bad_unlink)
+    monkeypatch.setattr(pd, "_atomic_write_text", bad_atomic)
+    assert pd.main(["flush"]) == 1
+    assert env["fake"].apply_count == 1
+    assert pd.main(["flush"]) == 1
+    assert env["fake"].apply_count == 1
+
+
+def test_quarantine_check_survives_rename_interleaving(env, monkeypatch):
+    did = "a" * 16
+    qdir = pd.queue_dir()
+    qdir.mkdir(parents=True, exist_ok=True)
+    failed = qdir / f"{did}.json.failed"
+    failed.write_text("{}", encoding="utf-8")
+    qfile = qdir / f"{did}.json"
+    real_exists = Path.exists
+    failed_calls = [0]
+
+    def fake_exists(self):
+        if self == failed:
+            failed_calls[0] += 1
+            if failed_calls[0] == 1:
+                return False
+            return True
+        if self == qfile:
+            return False
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", fake_exists)
+    st = {"dispatch_id": did, "project": "demo-app", "session": "sess-1",
+          "state": "queued", "state_ts": 1}
+    proj = {"session": "sess-1", "cwd": "/tmp"}
+    cur, note = pd.reconcile_dispatch(st, proj, "collect", now=1000)
+    assert cur == "queued"
+    assert "quarantined" in note
+
+
+def test_wait_releases_send_lock_for_steer(env, monkeypatch):
+    other = env["tmp"] / "body2.md"
+    other.write_text("Body of a different finding F-2.", encoding="utf-8")
+    steer_results = []
+
+    def fake_wait(session, cwd, did, wait):
+        steer_results.append(
+            pd.main(send_args(other) + ["--steer"]))
+        return "reply"
+
+    monkeypatch.setattr(pd, "wait_for_reply", fake_wait)
+    rc = pd.main(send_args(env["body"]) + ["--wait", "10"])
+    assert rc == 0
+    assert steer_results == [0]
+    assert env["fake"].apply_count == 2
+
+
+def test_nonblocking_flush_returns_locked_when_send_lock_held(env):
     lock_path = pd.locks_dir() / "send.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lf = open(lock_path, "a+")
     fcntl.flock(lf, fcntl.LOCK_EX)
-    result = []
-    thread = threading.Thread(
-        target=lambda: result.append(pd.main(send_args(env["body"]) + ["--dry-run"])))
     try:
-        thread.start()
-        thread.join(timeout=2)
-        assert not thread.is_alive()
-        assert result == [0]
+        assert pd.cmd_flush(None, nonblocking=True) == pd.FLUSH_LOCKED_RC
     finally:
         fcntl.flock(lf, fcntl.LOCK_UN)
         lf.close()
 
 
-def test_register_session_rejects_invalid_response(env, monkeypatch):
-    reg = json.loads((env["tmp"] / "registry.json").read_text())
-    reg["projects"]["demo-app"]["session"] = None
-    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+def test_flush_malformed_apply_response_no_resend(env, monkeypatch):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    did = _sent_dispatch_id(env)
+    env["fake"].set_idle("sess-1")
+    real_call = env["fake"].__call__
+    malformed = [True]
 
-    def bad_call(method, path, body=None):
-        if method == "POST" and path.endswith("/sessions"):
-            return {"id": "../escape"}
-        raise AssertionError("unexpected")
+    def wrapped(method, path, body=None):
+        res = real_call(method, path, body)
+        if path.endswith("/operations/apply") and malformed[0]:
+            malformed[0] = False
+            return ["not", "a", "dict"]
+        return res
 
-    monkeypatch.setattr(pd, "call", bad_call)
-    assert pd.main(["register-session", "--project", "demo-app"]) == 3
-    reg2 = json.loads((env["tmp"] / "registry.json").read_text())
-    assert reg2["projects"]["demo-app"]["session"] is None
+    monkeypatch.setattr(pd, "call", wrapped)
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 1
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "unknown"
+    assert not list((env["tmp"] / "queue").glob("*.json"))
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 1
 
 
-def test_queue_package_cleans_up_when_ledger_append_fails(env, monkeypatch):
-    did = "e" * 16
-
-    def boom(*a, **kw):
-        raise OSError("ledger full")
-
-    monkeypatch.setattr(pd, "append_ledger", boom)
-    with pytest.raises(OSError):
-        pd.queue_package(did, "demo-app", {"session": "sess-1"},
-                         "review-fix", "b", "e" * 64,
-                         f"[pi-dispatch] id:{did} hash:{'e' * 12} body",
-                         "max_active")
+def test_flush_skips_meta_project_mode_and_header_mismatches(env, capsys):
+    did = "a" * 16
+    content_hash = "a" * 64
+    pkg_text = pd.build_package(did, "review-fix", "demo-app", "b",
+                                content_hash, "body")
+    pkg_path = pd.packages_dir() / f"{did}.txt"
+    pkg_path.parent.mkdir(parents=True, exist_ok=True)
+    pkg_path.write_text(pkg_text, encoding="utf-8")
     qdir = pd.queue_dir()
-    assert not (qdir / f"{did}.json").exists()
-    assert not (pd.packages_dir() / f"{did}.txt").exists()
+    qdir.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "dispatch_id": did, "project": "demo-app", "session": "sess-1",
+        "type": "review-fix", "base": "b", "content_hash": content_hash,
+        "package_file": str(pkg_path), "extra": {}}
+    # project mismatch
+    pd.append_ledger(did, "demo-app", "sess-1", "queued",
+                     {"content_hash": content_hash, "base": "b",
+                      "type": "review-fix"})
+    (qdir / f"{did}.json").write_text(
+        json.dumps({**meta, "project": "other"}), encoding="utf-8")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    # goal extra dropped mismatch
+    did_goal = "b" * 16
+    pkg_goal = pd.packages_dir() / f"{did_goal}.txt"
+    pkg_goal.write_text(pd.build_package(did_goal, "review-fix", "demo-app",
+                                         "b", "b" * 64, "body"),
+                        encoding="utf-8")
+    pd.append_ledger(did_goal, "demo-app", "sess-1", "queued",
+                     {"content_hash": "b" * 64, "base": "b",
+                      "type": "review-fix", "mode": "goal",
+                      "goal_path": "/tmp/goal.md"})
+    (qdir / f"{did_goal}.json").write_text(json.dumps({
+        "dispatch_id": did_goal, "project": "demo-app", "session": "sess-1",
+        "type": "review-fix", "base": "b", "content_hash": "b" * 64,
+        "package_file": str(pkg_goal), "extra": {}}), encoding="utf-8")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    # package header id mismatch
+    did2 = "c" * 16
+    bad_pkg = pd.packages_dir() / f"{did2}.txt"
+    bad_pkg.write_text(pd.build_package("f" * 16, "review-fix", "demo-app",
+                                        "b", "c" * 64, "body"),
+                       encoding="utf-8")
+    pd.append_ledger(did2, "demo-app", "sess-1", "queued",
+                     {"content_hash": "c" * 64, "base": "b",
+                      "type": "review-fix"})
+    (qdir / f"{did2}.json").write_text(json.dumps({
+        "dispatch_id": did2, "project": "demo-app", "session": "sess-1",
+        "type": "review-fix", "base": "b", "content_hash": "c" * 64,
+        "package_file": str(bad_pkg), "extra": {}}), encoding="utf-8")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    assert "package header does not match" in capsys.readouterr().out
 
 
-def test_parse_report_report_prefix_and_bang_id_headers():
+def test_parse_report_prefixed_closing_dedicated_and_status_forms():
+    did = "0123456789abcdef"
+    base = f"[pi-dispatch-report] id:{did}\nstatus: done\ncommits: abc\n"
+    for line in [f"[pi-dispatch-report] Report id:{did}",
+                 f"[pi-dispatch-report] ! id:{did}"]:
+        rep = pd.parse_report(base + line + "\n", did)
+        assert rep["status"] == "done", line
+    literal = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+               f"commits: abc\\n[pi-dispatch-report] Report id:{did}")
+    assert pd.parse_report(literal, did)["status"] == "done"
+    dedicated = pd.parse_report(
+        f"[pi-dispatch-report]\n! id:{did}\nstatus: done\ncommits: abc\n", did)
+    assert dedicated["status"] == "done"
+    status_prefixed = pd.parse_report(
+        f"[pi-dispatch-report] Report status: done\nid:{did}\ncommits: abc\n",
+        did)
+    assert status_prefixed["status"] == "done"
+    assert status_prefixed["commits"] == "abc"
+
+
+def test_parse_report_unknown_header_prefix_other_id_rejected():
     did = "0123456789abcdef"
     other = "fedcba9876543210"
-    for line in [f"[pi-dispatch-report] Report id:{other}",
-                 f"[pi-dispatch-report] ! id:{other}"]:
-        text = f"{line}\nid:{did}\nstatus: done\ncommits: x\n"
-        assert pd.parse_report(text, did) is None, line
-    own = pd.parse_report(
-        f"[pi-dispatch-report] Report id:{did}\nstatus: done\ncommits: abc\n",
-        did)
-    assert own["status"] == "done"
-    own2 = pd.parse_report(
-        f"[pi-dispatch-report] ! id:{did}\nstatus: done\ncommits: abc\n", did)
-    assert own2["status"] == "done"
+    for prefix in [f"**Report** id:{other}", f"(Report) id:{other}",
+                   f"# id:{other}"]:
+        text = (f"[pi-dispatch-report] {prefix}\nid:{did}\n"
+                "status: done\ncommits: x\n")
+        assert pd.parse_report(text, did) is None, prefix
 
 
-def test_parse_report_multiple_punctuation_and_status_first():
+def test_register_session_projects_list_and_invalid_existing(env):
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    good = dict(reg)
+    reg["projects"] = []
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    assert pd.main(["register-session", "--project", "demo-app"]) == 3
+    good["projects"]["demo-app"]["session"] = "../escape"
+    (env["tmp"] / "registry.json").write_text(json.dumps(good), encoding="utf-8")
+    assert pd.main(["register-session", "--project", "demo-app"]) == 3
+
+
+def test_send_rejects_whitespace_fields_and_negative_waits(env):
+    assert pd.main(send_args(env["body"], base="abc hash:000000000000")) == 6
+    assert pd.main(["send", "--project", "demo app", "--type", "review-fix",
+                    "--base", "abc", "--body-file", str(env["body"])]) == 6
+    assert pd.main(send_args(env["body"]) + ["--wait", "-1"]) == 6
+    assert pd.main(goal_args(env["body"]) + ["--save-first",
+                                              "--save-wait", "-1"]) == 6
+    assert env["fake"].apply_count == 0
+
+
+def test_parse_report_prefix_scan_linear():
     did = "0123456789abcdef"
-    multi = pd.parse_report(
-        f"[pi-dispatch-report] id:{did}!! status: done\ncommits: abc\n", did)
-    assert multi["status"] == "done" and multi["commits"] == "abc"
-    status_first = pd.parse_report(
-        f"[pi-dispatch-report] status: done id:{did}!\ncommits: abc\n", did)
-    assert status_first["status"] == "done" and status_first["commits"] == "abc"
-
-
-def test_parse_report_literal_large_linear():
-    did = "0123456789abcdef"
-    fields = "status: done\\n" + "".join(
-        f"commits: c{i}\\n" for i in range(3000)) + "tests: ok"
-    text = f"[pi-dispatch-report] id:{did}\\n{fields}"
+    text = (f"[pi-dispatch-report] {'report ' * 5000}id:{did}\n"
+            "status: done\ncommits: abc\n")
     start = time.monotonic()
     rep = pd.parse_report(text, did)
     elapsed = time.monotonic() - start
     assert rep["status"] == "done"
-    assert rep["commits"] == "c2999"
     assert elapsed < 2.0

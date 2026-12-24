@@ -12,6 +12,9 @@ frees and replies are collected without an agent polling.
   messages is expensive. Unchanged activity skips refetching only during
   the abandonment grace period, so grace expiry and failed collects are
   retried.
+- Sessions whose status entry has no lastActivityAt use a shorter
+  no-activity throttle (60 seconds) so newly arriving reports are detected
+  sooner while still avoiding per-cycle refetching.
 - Dispatches that reached a terminal state and have not been notified
   yet are reported as transitions in the JSON result, including ones
   terminalized by another process between cycles. With
@@ -68,6 +71,7 @@ from . import cli as pd
 WATCH_TERMINAL = tuple(pd.TERMINAL_STATES) + ("replied", "blocked",
                                               "verified")
 ON_TERMINAL_TIMEOUT = 120
+NO_ACTIVITY_THROTTLE_SECONDS = 60
 
 
 def _states():
@@ -444,6 +448,7 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
             # once the grace window could have elapsed, and retry after
             # failures. Invalid/future checked_at values never suppress.
             activity = entry.get("lastActivityAt") if entry else None
+            no_activity = activity is None
             if activity is None:
                 activity = "__no_activity__"
             prev = last_collect.get(did)
@@ -455,7 +460,9 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                         and not isinstance(checked, bool) \
                         and math.isfinite(checked):
                     delta = now - checked
-                    if 0 <= delta < pd.GRACE_SECONDS:
+                    limit = (NO_ACTIVITY_THROTTLE_SECONDS if no_activity
+                             else pd.GRACE_SECONDS)
+                    if 0 <= delta < limit:
                         continue
             try:
                 cur, note = reconcile(st, proj, "watch",
