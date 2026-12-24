@@ -24,13 +24,23 @@ frees and replies are collected without an agent polling.
 - The state file is validated: a missing file is treated as the first run
   (existing terminals are seeded as notified), while an unreadable or
   malformed file is reported as an error and left untouched so notifications
-  are neither lost nor replayed.
+  are neither lost nor replayed. Legacy ``last_collect`` activity strings are
+  migrated without changing ``notified``. To recover a corrupt file, edit it
+  into valid JSON with ``notified`` listing already-notified ids (or restore
+  a backup); do not delete it while unnotified terminals exist, because a
+  missing file seeds all current terminals as notified.
 - ``--dry-run`` performs no side effects, including no directory/lock/state
-  creation, and is not subject to the watch lock.
+  creation, and is not subject to the watch lock. It reports queued count
+  and a preview of pending terminal transitions; hooks are not run.
+- Hook stdin/stdout/stderr use UTF-8 with replacement decoding and a
+  120-second timeout; on timeout the hook's process group is killed.
 """
 import fcntl
 import io
 import json
+import math
+import os
+import signal
 import subprocess
 import time
 from contextlib import redirect_stdout
@@ -41,6 +51,7 @@ from . import cli as pd
 # Terminal for monitoring purposes. replied/blocked are not in
 # TERMINAL_STATES (resend semantics) but are terminal here.
 WATCH_TERMINAL = tuple(pd.TERMINAL_STATES) + ("replied", "blocked")
+ON_TERMINAL_TIMEOUT = 120
 
 
 def _states():
@@ -79,11 +90,25 @@ def _load_watch_state(path):
         return "invalid", "watch state notified must be a list of dispatch ids"
     if not isinstance(last_collect, dict):
         return "invalid", "watch state last_collect must be an object"
+    normalized_lc = {}
     for did, entry in last_collect.items():
-        if not isinstance(did, str) or not isinstance(entry, dict) \
-                or not isinstance(entry.get("checked_at"), (int, float)):
+        if not isinstance(did, str):
+            return "invalid", "watch state last_collect key must be a string"
+        if isinstance(entry, dict):
+            checked = entry.get("checked_at")
+            if not isinstance(checked, (int, float)) \
+                    or isinstance(checked, bool):
+                return "invalid", f"watch state last_collect entry invalid: {did!r}"
+            normalized_lc[did] = {"activity": entry.get("activity"),
+                                  "checked_at": float(checked)}
+        elif entry is None or isinstance(entry, (str, int, float)):
+            # Legacy format stored only the activity value; always re-check
+            # once instead of suppressing collection.
+            normalized_lc[did] = {"activity": entry, "checked_at": 0.0,
+                                  "legacy": True}
+        else:
             return "invalid", f"watch state last_collect entry invalid: {did!r}"
-    return "ok", {"notified": list(notified), "last_collect": last_collect}
+    return "ok", {"notified": list(notified), "last_collect": normalized_lc}
 
 
 def _save_watch_state(path, notified, last_collect, after):
@@ -99,10 +124,28 @@ def _save_watch_state(path, notified, last_collect, after):
     tmp.replace(path)
 
 
-def _run_on_terminal(cmd, payload):
-    return subprocess.run(
-        cmd, shell=True, input=payload, text=True, timeout=120,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def _run_on_terminal(cmd, payload, timeout=None):
+    timeout = ON_TERMINAL_TIMEOUT if timeout is None else timeout
+    proc = subprocess.Popen(
+        cmd, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+        start_new_session=True)
+    try:
+        out, err = proc.communicate(input=payload, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            out, err = proc.communicate(timeout=5)
+        except Exception:
+            out, err = "", ""
+        raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
 
 def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
@@ -113,9 +156,25 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
     queued = sum(1 for s in before.values() if s.get("state") == "queued")
     result = {"queued": queued, "flushed": False, "collected": [],
               "transitions": [], "dry_run": dry_run, "errors": []}
-    if dry_run:
-        return result
     state_path = Path(state_path or _state_path())
+    if dry_run:
+        load_status, loaded = _load_watch_state(state_path)
+        if load_status == "invalid":
+            _add_error(result, "watch_state", error=loaded)
+            return result
+        if load_status == "missing":
+            notified = {d for d, s in before.items()
+                        if s.get("state") in WATCH_TERMINAL}
+        else:
+            notified = set(loaded.get("notified") or [])
+        for did, st in before.items():
+            if st.get("state") in WATCH_TERMINAL and did not in notified:
+                t = {"dispatch_id": did, "project": st.get("project"),
+                     "state": st.get("state")}
+                if st.get("report"):
+                    t["report"] = st["report"]
+                result["transitions"].append(t)
+        return result
     load_status, loaded = _load_watch_state(state_path)
     state_valid = load_status != "invalid"
     if load_status == "invalid":
@@ -131,6 +190,11 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
         wstate = loaded
     notified = set(wstate.get("notified") or [])
     last_collect = dict(wstate.get("last_collect") or {})
+    hook_invalid = on_terminal is not None and (
+        not isinstance(on_terminal, str) or not on_terminal.strip())
+    if hook_invalid:
+        _add_error(result, "on_terminal",
+                   error="on-terminal command must not be empty")
 
     if queued:
         buf = io.StringIO()
@@ -149,18 +213,31 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
     except Exception as e:
         statuses = None
         _add_error(result, "statuses", exc=e)
+    else:
+        if not isinstance(statuses, dict):
+            _add_error(result, "statuses",
+                       error="statuses response is not a JSON object")
+            statuses = None
 
     registry = None
-    if statuses is not None or queued:
+    if statuses is not None or queued or any(
+            s.get("state") in ("sent", "unknown") for s in before.values()):
         try:
             registry = (registry_fn or pd.load_registry)()
         except Exception as e:
             _add_error(result, "registry", exc=e)
+        else:
+            if not isinstance(registry, dict):
+                _add_error(result, "registry",
+                           error="registry is not a JSON object")
+                registry = None
 
     if registry is not None:
         reconcile = reconcile_fn or pd.reconcile_dispatch
         try:
             current = states_fn()
+            if not isinstance(current, dict):
+                raise TypeError("states response is not an object")
         except Exception as e:
             current = {}
             _add_error(result, "states", exc=e)
@@ -177,6 +254,16 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                 _add_error(result, "get_project", exc=e, dispatch_id=did,
                            project=st.get("project"))
                 continue
+            if not isinstance(proj, dict):
+                _add_error(result, "get_project",
+                           error="project config is not an object",
+                           dispatch_id=did, project=st.get("project"))
+                continue
+            session = st.get("session") or proj.get("session")
+            if session is not None and not isinstance(session, str):
+                _add_error(result, "session", error="session is not a string",
+                           dispatch_id=did)
+                continue
             if state == "queued":
                 try:
                     cur, note = reconcile(st, proj, "watch",
@@ -190,23 +277,43 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                      "state": cur, "note": note})
                 continue
             if statuses is None:
+                # Still collect reports when statuses are unavailable, as
+                # cmd_collect does; abandonment needs statuses and stays off.
+                try:
+                    cur, note = reconcile(st, proj, "watch",
+                                          statuses=None)
+                except Exception as e:
+                    _add_error(result, "reconcile", exc=e, dispatch_id=did)
+                    cur, note = state, (
+                        f"warning: {type(e).__name__}: {e}")
+                result["collected"].append(
+                    {"dispatch_id": did, "project": st.get("project"),
+                     "state": cur, "note": note})
                 continue
-            session = st.get("session") or proj.get("session")
             entry = statuses.get(session)
+            if entry is not None and not isinstance(entry, dict):
+                _add_error(result, "status_entry",
+                           error="status entry is not an object",
+                           dispatch_id=did)
+                continue
             if entry is not None and pd.session_busy(entry):
                 continue
             # Avoid refetching the whole session every cycle while a
             # report-less dispatch sits in its grace period. Re-evaluate
             # once the grace window could have elapsed, and retry after
-            # failures.
-            activity = (entry or {}).get("lastActivityAt")
+            # failures. Invalid/future checked_at values never suppress.
+            activity = entry.get("lastActivityAt") if entry else None
             prev = last_collect.get(did)
             if activity is not None and isinstance(prev, dict) \
+                    and not prev.get("legacy") \
                     and prev.get("activity") == activity:
                 checked = prev.get("checked_at")
                 if isinstance(checked, (int, float)) \
-                        and now - checked < pd.GRACE_SECONDS:
-                    continue
+                        and not isinstance(checked, bool) \
+                        and math.isfinite(checked):
+                    delta = now - checked
+                    if 0 <= delta < pd.GRACE_SECONDS:
+                        continue
             try:
                 cur, note = reconcile(st, proj, "watch",
                                       statuses=statuses)
@@ -230,10 +337,18 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
     after_ok = True
     try:
         after = states_fn()
+        if not isinstance(after, dict):
+            raise TypeError("states response is not an object")
     except Exception as e:
         after = {}
         after_ok = False
         _add_error(result, "states", exc=e)
+
+    def persist():
+        try:
+            _save_watch_state(state_path, notified, last_collect, after)
+        except Exception as e:
+            _add_error(result, "watch_state_save", exc=e)
 
     if state_valid and after_ok:
         for did, st in after.items():
@@ -243,7 +358,9 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                 if st.get("report"):
                     t["report"] = st["report"]
                 result["transitions"].append(t)
-        if on_terminal:
+        if hook_invalid:
+            pass
+        elif on_terminal:
             run = run_fn or _run_on_terminal
             for t in result["transitions"]:
                 did = t["dispatch_id"]
@@ -261,13 +378,12 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                     _add_error(result, "on_terminal", exc=e, dispatch_id=did)
                 else:
                     notified.add(did)
-                    _save_watch_state(state_path, notified, last_collect, after)
+                    persist()
         else:
             for t in result["transitions"]:
                 notified.add(t["dispatch_id"])
-        _save_watch_state(state_path, notified, last_collect, after)
+        persist()
     return result
-
 
 def run_cycle(dry_run=False, on_terminal=None):
     """One locked cycle; never raises, monitoring must not jam."""

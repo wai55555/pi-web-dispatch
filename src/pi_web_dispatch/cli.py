@@ -668,40 +668,122 @@ STATUS_SYNONYMS = {
 }
 
 
+_REPORT_FIELD_NAMES = ("status", "commits", "tests", "decisions", "unresolved")
+_REPORT_FIELD_LINE_RE = re.compile(
+    r"\s*(status|commits|tests|decisions|unresolved)\s*:\s*(.*)")
+_REPORT_ID_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])id[:=][A-Za-z0-9_-]+")
+_LITERAL_NEWLINE_RE = re.compile(
+    r"\\n(?=(?:status|commits|tests|decisions|unresolved)\s*:|"
+    r"\[pi-dispatch-report\])")
+_LITERAL_FIELD_RE = re.compile(
+    r"(?:\\n|^|[^A-Za-z0-9_])(status|commits|tests|decisions|unresolved)\s*:")
+
+
+def _report_id_re(dispatch_id):
+    return (rf"(?<![A-Za-z0-9_])id[:=]{re.escape(dispatch_id)}"
+            rf"(?![A-Za-z0-9_])")
+
+
+def _marker_rest(line):
+    pos = line.find(REPORT_MARKER)
+    if pos < 0:
+        return None
+    return line[pos + len(REPORT_MARKER):].strip()
+
+
+def _is_report_marker_line(line):
+    if not line.lstrip().startswith(REPORT_MARKER):
+        return False
+    rest = _marker_rest(line) or ""
+    if not rest:
+        return True
+    m = re.match(r"^id[:=][A-Za-z0-9_-]+", rest)
+    if m:
+        after = rest[m.end():].strip()
+        if not after or re.match(
+                r"^(?:status|commits|tests|decisions|unresolved)\s*:", after) \
+                or after.startswith("\\n") \
+                or re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,15}[.!]?", after):
+            return True
+    if re.match(r"^(?:status|commits|tests|decisions|unresolved)\s*:", rest):
+        return True
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,15}[.!]?", rest):
+        return True
+    return False
+
+
+def _marker_is_closing(lines, marker_indices, pos):
+    idx = marker_indices[pos]
+    rest = _marker_rest(lines[idx]) or ""
+    end = marker_indices[pos + 1] if pos + 1 < len(marker_indices) else len(lines)
+    if not rest:
+        return not any(_REPORT_FIELD_LINE_RE.match(line)
+                       for line in lines[idx + 1:end])
+    m = re.match(r"^id[:=][A-Za-z0-9_-]+", rest)
+    if m:
+        after = rest[m.end():].strip()
+        if after and re.match(
+                r"^(?:status|commits|tests|decisions|unresolved)\s*:", after):
+            return False
+        if after and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,15}[.!]?", after):
+            return True
+        if not after:
+            return not any(_REPORT_FIELD_LINE_RE.match(line)
+                           for line in lines[idx + 1:end])
+    if re.match(r"^(?:status|commits|tests|decisions|unresolved)\s*:", rest):
+        return False
+    return bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,15}[.!]?", rest))
+
+
 def _parse_report_with_markers(lines, marker_indices, dispatch_id):
-    id_re = rf"id[:=]{re.escape(dispatch_id)}"
+    id_re = _report_id_re(dispatch_id)
+    closing_flags = [_marker_is_closing(lines, marker_indices, pos)
+                     for pos in range(len(marker_indices))]
     # Reports may end with a closing [pi-dispatch-report] marker (which
     # may itself carry the id), and the contract template may be quoted
-    # before the real report. Try markers from last to first so the last
-    # valid report wins, and only accept an id that belongs to the block.
-    for idx in reversed(marker_indices):
-        end_idx = next((j for j in marker_indices if j > idx), len(lines))
+    # before the real report. Try opening markers from last to first so the
+    # last valid report wins, and only accept an id that belongs to the
+    # block itself (or its immediately attached closing marker).
+    for pos in range(len(marker_indices) - 1, -1, -1):
+        if closing_flags[pos]:
+            continue
+        idx = marker_indices[pos]
+        end_idx = (marker_indices[pos + 1]
+                   if pos + 1 < len(marker_indices) else len(lines))
         block_lines = lines[idx:end_idx]
         block_text = "\n".join(block_lines)
         id_found = bool(re.search(id_re, block_text))
-        if not id_found and idx == marker_indices[0]:
-            # Legacy shape: the id may appear before the first marker.
-            id_found = bool(re.search(id_re, "\n".join(lines[:idx])))
-        if not id_found and idx > 0:
-            prev = lines[idx - 1]
-            if REPORT_MARKER not in prev and re.fullmatch(
-                    rf"\s*(?:report\s+)?id[:=]{re.escape(dispatch_id)}\s*",
-                    prev, re.IGNORECASE):
+        if not id_found:
+            if pos == 0:
+                start = max(0, idx - 5)
+            elif closing_flags[pos - 1]:
+                start = max(marker_indices[pos - 1] + 1, idx - 5)
+            else:
+                start = idx
+            for line in lines[start:idx]:
+                if re.fullmatch(
+                        rf"\s*(?:report\s+)?{id_re}\s*", line,
+                        re.IGNORECASE):
+                    id_found = True
+                    break
+        if not id_found and pos + 1 < len(marker_indices) \
+                and closing_flags[pos + 1]:
+            if re.search(id_re, lines[marker_indices[pos + 1]]):
                 id_found = True
         if not id_found:
             continue
         report = {}
         marker_at = block_lines[0].find(REPORT_MARKER)
         rest = block_lines[0][marker_at + len(REPORT_MARKER):]
-        inline = re.compile(
-            r"(?:^|\s)(status|commits|tests|decisions|unresolved)\s*:\s*"
-            r"(.*?)(?=\s+(?:status|commits|tests|decisions|unresolved)\s*:|$)")
-        for m in inline.finditer(rest):
-            report[m.group(1)] = m.group(2).strip()
+        rest = _REPORT_ID_TOKEN_RE.sub("", rest).strip()
+        inline = re.match(
+            r"^(status|commits|tests|decisions|unresolved)\s*:\s*(.*)$",
+            rest)
+        if inline:
+            report[inline.group(1)] = inline.group(2).strip()
         for line in block_lines[1:]:
-            m = re.match(
-                r"\s*(status|commits|tests|decisions|unresolved)\s*:\s*(.*)",
-                line)
+            m = _REPORT_FIELD_LINE_RE.match(line)
             if m:
                 report[m.group(1)] = m.group(2).strip()
         # The contract template itself (choice notation copied verbatim)
@@ -727,21 +809,6 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
     return None
 
 
-def _is_report_marker_line(line):
-    stripped = line.lstrip()
-    if not stripped.startswith(REPORT_MARKER):
-        return False
-    rest = stripped[len(REPORT_MARKER):].strip()
-    if not rest:
-        return True
-    if re.match(r"^(?:id[:=]\S+)(?:\s+(?:status|commits|tests|decisions|"
-                r"unresolved)\s*:|$)", rest):
-        return True
-    if re.match(r"^(?:status|commits|tests|decisions|unresolved)\s*:", rest):
-        return True
-    return False
-
-
 def _parse_report_text(text, dispatch_id):
     lines = text.splitlines()
     marker_indices = [i for i, line in enumerate(lines)
@@ -762,18 +829,37 @@ def _parse_report_text(text, dispatch_id):
     return _parse_report_with_markers(
         lines, sorted(marker_indices + extra), dispatch_id)
 
+
+def _literal_newline_candidate(text):
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if REPORT_MARKER not in line:
+            continue
+        if re.match(r"\s*(status|commits|tests|decisions|unresolved)\s*:",
+                    line):
+            continue
+        end = next((j for j in range(idx + 1, len(lines))
+                    if REPORT_MARKER in lines[j]), len(lines))
+        if "\\n" not in "\n".join(lines[idx:end]):
+            continue
+        pos = line.find(REPORT_MARKER)
+        rest = _REPORT_ID_TOKEN_RE.sub(
+            "", line[pos + len(REPORT_MARKER):])
+        candidate = rest + "\n" + "\n".join(lines[idx + 1:end])
+        m = _LITERAL_FIELD_RE.search(candidate)
+        if m and m.group(1) == "status":
+            return True
+    return False
+
+
 def parse_report(text, dispatch_id):
     """Parse the structured report block; None if absent."""
     report = _parse_report_text(text, dispatch_id)
-    if report is None and "\\n" in text and any(
-            REPORT_MARKER in line and "\\n" in line
-            for line in text.splitlines()):
-        # Some reports write the whole block with literal \n instead of
-        # newlines on the marker line. Only fall back to normalizing in that
-        # literal format so a real report's field values containing \n are
-        # never rewritten into fields.
-        report = _parse_report_text(text.replace("\\n", "\n"), dispatch_id)
+    if report is None and "\\n" in text and _literal_newline_candidate(text):
+        normalized = _LITERAL_NEWLINE_RE.sub("\n", text)
+        report = _parse_report_text(normalized, dispatch_id)
     return report
+
 
 def parse_goal_report(text, dispatch_id):
     """Parse a report from goal_complete toolResult text.
@@ -785,10 +871,10 @@ def parse_goal_report(text, dispatch_id):
     report = parse_report(text, dispatch_id)
     if report:
         return report
-    if "Goal complete" in text and re.search(rf"id[:=]{re.escape(dispatch_id)}", text):
+    if "Goal complete" in text \
+            and re.search(_report_id_re(dispatch_id), text):
         return {"status": "done", "summary": text.strip()[:2000]}
     return None
-
 
 GOAL_ID_RE = re.compile(r"<goal_id>\s*([0-9a-fA-F-]{36})\s*</goal_id>")
 
@@ -1095,6 +1181,10 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
     # followed by later turns): abandon only after the grace period
     if not _idle_guards_ok(status_entry, status_absent):
         return keep("awaiting reply (session not idle)")
+    if user_after_tail:
+        # A new user turn started after the tail assistant message even if
+        # the status snapshot still says idle; never settle it as no-report.
+        return keep("user message after tail assistant; not abandoning")
     if active_goal_id(msgs) is not None:
         return keep("unfinished /goal in session; not abandoning")
     candidates = [parse_ts(status_entry.get("lastActivityAt"))
@@ -1599,7 +1689,7 @@ def _cmd_flush_locked(args):
         # must never be sent.
         cur = states.get(meta["dispatch_id"], {}).get("state")
         if cur in ("sent", "replied", "verified", "blocked") + TERMINAL_STATES:
-            qf.unlink()
+            qf.unlink(missing_ok=True)
             continue
         if cur == "unknown":
             print(f"flush: {meta['dispatch_id']} is unknown; not sending "
@@ -1648,16 +1738,27 @@ def _cmd_flush_locked(args):
             if active:
                 print(f"flush: {meta['dispatch_id']} held (unfinished /goal in session)")
                 continue
+        # Another process (collect/abandon/cancel) may have settled this
+        # dispatch while preflight was running. Re-read immediately before
+        # sending and never resurrect a non-queued dispatch.
+        latest = derive_states(read_ledger()).get(
+            meta["dispatch_id"], {}).get("state")
+        if latest != "queued":
+            print(f"flush: {meta['dispatch_id']} state changed to {latest}; "
+                  "not sending")
+            if latest in ("sent", "replied", "verified", "blocked") + TERMINAL_STATES:
+                qf.unlink(missing_ok=True)
+            continue
         package_text = Path(meta["package_file"]).read_text(encoding="utf-8")
         result = deliver(meta["dispatch_id"], meta["project"], proj, meta["type"],
                          meta["base"], meta["content_hash"], package_text,
                          meta.get("extra") or {})
         if result == "sent":
-            qf.unlink()
+            qf.unlink(missing_ok=True)
             states = derive_states(read_ledger())
             print(f"flush: sent {meta['dispatch_id']}")
         else:
-            qf.unlink()
+            qf.unlink(missing_ok=True)
             states = derive_states(read_ledger())
             print(f"flush: {meta['dispatch_id']} became unknown (not resent)")
     return 0
@@ -1756,10 +1857,11 @@ def build_parser():
     p = sub.add_parser("watch", help="one monitor cycle: flush, collect, "
                        "and run a command on terminal transitions")
     p.add_argument("--on-terminal", default=None,
-                   help="command run once per terminal transition; the "
-                        "transition JSON is passed on stdin")
+                   help="command run per terminal transition (at-least-once; "
+                        "transition JSON on stdin, 120s timeout)")
     p.add_argument("--dry-run", action="store_true",
-                   help="report queue state without side effects")
+                   help="report queued count and pending transitions without "
+                        "side effects or running hooks")
     p.set_defaults(func=cmd_watch)
 
     p = sub.add_parser("register-session",
@@ -1775,6 +1877,8 @@ def build_parser():
 
 def cmd_watch(args):
     from . import watch
+    if args.on_terminal is not None and not args.on_terminal.strip():
+        raise ValidationError("--on-terminal must not be empty")
     result = watch.run_cycle(dry_run=args.dry_run,
                          on_terminal=args.on_terminal)
     print(json.dumps(result, ensure_ascii=False))

@@ -210,9 +210,19 @@ recorded and retried next cycle, state is saved after each successful
 notification, and hook output is captured rather than mixed into the JSON.
 A missing state file seeds existing terminals; a corrupt or malformed state
 file is reported and left untouched instead of replaying or dropping
-notifications. Cycle errors (statuses fetch failure, bad queue/registry
-entries, failed hooks) appear in the JSON `errors` array (or a top-level
-`error`) and make `watch` exit 1.
+notifications. To recover a corrupt file, repair it to valid JSON with
+`notified` listing already-notified dispatch ids (and `last_collect` as an
+object); do not delete it while unnotified terminals exist, because a
+missing file seeds all current terminals as notified. Legacy state files
+whose `last_collect` values are activity strings are migrated without
+changing `notified`. Hooks use UTF-8 (replacement decoding for output) and a
+120-second timeout that kills the hook's process group. `--dry-run` reports
+the queued count and a preview of pending terminal transitions without side
+effects, state writes, or running hooks; `--on-terminal` must not be empty.
+When statuses cannot be fetched, reports are still collected without
+abandonment checks and the failure is recorded. Cycle errors (statuses fetch
+failure, bad queue/registry entries, failed hooks) appear in the JSON
+`errors` array (or a top-level `error`) and make `watch` exit 1.
 
 ### `/goal` mode
 

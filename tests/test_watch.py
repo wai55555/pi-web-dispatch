@@ -1,4 +1,6 @@
 import json
+import shlex
+import sys
 from types import SimpleNamespace
 
 from pi_web_dispatch import cli as pd
@@ -271,3 +273,223 @@ def test_dry_run_creates_no_directories_or_lock(tmp_path, monkeypatch):
     r = pw.run_cycle(dry_run=True)
     assert r["dry_run"] is True and "skipped" not in r
     assert not (tmp_path / "data").exists()
+
+
+# ---------------------------------------------------------------- review fixes 5
+def test_poison_project_string_isolated(tmp_path):
+    (tmp_path / "s.json").write_text('{"notified": [], "last_collect": {}}')
+    bad = dict(_st("bad", "sent"), project="badp", session=None)
+    good = _st("good", "sent", )
+    good = dict(_st("good", "sent"), project="goodp", session="sess-good")
+    before = {"bad": bad, "good": good}
+    after = {"bad": bad,
+             "good": dict(good, state="replied",
+                          report={"status": "done"})}
+    reg = {"projects": {"badp": "not-a-dict",
+                        "goodp": {"session": "sess-good"}}}
+    seen = []
+
+    def reconcile(st, proj, by, statuses=None):
+        seen.append(st["dispatch_id"])
+        return "replied", "ok"
+
+    r = pw.cycle(states_fn=_seq(before, before, after),
+                 statuses_fn=lambda: {"sess-good": {}},
+                 registry_fn=lambda: reg, reconcile_fn=reconcile,
+                 state_path=tmp_path / "s.json")
+    assert seen == ["good"]
+    assert any(e["stage"] == "get_project" and e["dispatch_id"] == "bad"
+               for e in r["errors"])
+    assert [t["dispatch_id"] for t in r["transitions"]] == ["good"]
+
+
+def test_poison_status_entry_string_isolated(tmp_path):
+    (tmp_path / "s.json").write_text('{"notified": [], "last_collect": {}}')
+    bad = dict(_st("bad", "sent"), project="badp", session="sess-bad")
+    good = dict(_st("good", "sent"), project="goodp", session="sess-good")
+    before = {"bad": bad, "good": good}
+    after = {"bad": bad,
+             "good": dict(good, state="replied",
+                          report={"status": "done"})}
+    reg = {"projects": {"badp": {"session": "sess-bad"},
+                        "goodp": {"session": "sess-good"}}}
+    seen = []
+
+    def reconcile(st, proj, by, statuses=None):
+        seen.append(st["dispatch_id"])
+        return "replied", "ok"
+
+    r = pw.cycle(states_fn=_seq(before, before, after),
+                 statuses_fn=lambda: {"sess-bad": "oops",
+                                      "sess-good": {}},
+                 registry_fn=lambda: reg, reconcile_fn=reconcile,
+                 state_path=tmp_path / "s.json")
+    assert seen == ["good"]
+    assert any(e["stage"] == "status_entry" and e["dispatch_id"] == "bad"
+               for e in r["errors"])
+    assert [t["dispatch_id"] for t in r["transitions"]] == ["good"]
+
+
+def test_poison_session_list_isolated(tmp_path):
+    (tmp_path / "s.json").write_text('{"notified": [], "last_collect": {}}')
+    bad = dict(_st("bad", "sent"), project="badp", session=["sess-1"])
+    good = dict(_st("good", "sent"), project="goodp", session="sess-good")
+    before = {"bad": bad, "good": good}
+    after = {"bad": bad,
+             "good": dict(good, state="replied",
+                          report={"status": "done"})}
+    reg = {"projects": {"badp": {"session": "sess-1"},
+                        "goodp": {"session": "sess-good"}}}
+    seen = []
+
+    def reconcile(st, proj, by, statuses=None):
+        seen.append(st["dispatch_id"])
+        return "replied", "ok"
+
+    r = pw.cycle(states_fn=_seq(before, before, after),
+                 statuses_fn=lambda: {"sess-good": {}},
+                 registry_fn=lambda: reg, reconcile_fn=reconcile,
+                 state_path=tmp_path / "s.json")
+    assert seen == ["good"]
+    assert any(e["stage"] == "session" and e["dispatch_id"] == "bad"
+               for e in r["errors"])
+    assert [t["dispatch_id"] for t in r["transitions"]] == ["good"]
+
+
+def test_poison_statuses_list_isolated(tmp_path):
+    (tmp_path / "s.json").write_text('{"notified": [], "last_collect": {}}')
+    sent = {"a": _st("a", "sent")}
+    after = {"a": dict(_st("a", "replied"), report={"status": "done"})}
+
+    def reconcile(st, proj, by, statuses=None):
+        assert statuses is None
+        return "replied", "ok"
+
+    r = pw.cycle(states_fn=_seq(sent, sent, after),
+                 statuses_fn=lambda: ["not", "a", "dict"],
+                 registry_fn=lambda: REG, reconcile_fn=reconcile,
+                 state_path=tmp_path / "s.json")
+    assert any(e["stage"] == "statuses" for e in r["errors"])
+    assert [t["dispatch_id"] for t in r["transitions"]] == ["a"]
+
+
+def test_state_save_failure_does_not_stop_transitions(tmp_path):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": [], "last_collect": {}}')
+    (tmp_path / "s.tmp").mkdir()
+    snap = {"a": dict(_st("a", "replied"), report={"status": "done"}),
+            "b": _st("b", "blocked")}
+    ran = []
+    r = pw.cycle(states_fn=_seq(snap), statuses_fn=lambda: {},
+                 registry_fn=lambda: REG, state_path=state,
+                 on_terminal="notify",
+                 run_fn=lambda cmd, p: ran.append(json.loads(p)["dispatch_id"]))
+    assert ran == ["a", "b"]
+    assert [t["dispatch_id"] for t in r["transitions"]] == ["a", "b"]
+    assert any(e["stage"] == "watch_state_save" for e in r["errors"])
+
+
+def test_legacy_state_migrates_notified(tmp_path):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": ["old"], "last_collect": {"a": "T1"}}')
+    before = {"old": dict(_st("old", "replied"), report={"status": "done"}),
+              "a": _st("a", "sent")}
+    seen = []
+
+    def reconcile(st, proj, by, statuses=None):
+        seen.append(st["dispatch_id"])
+        return "sent", "grace"
+
+    r = pw.cycle(states_fn=_seq(before, before, before),
+                 statuses_fn=lambda: {"sess-1": {"lastActivityAt": "T1"}},
+                 registry_fn=lambda: REG, reconcile_fn=reconcile,
+                 state_path=state, now_fn=lambda: 1000.0)
+    assert r["errors"] == []
+    assert seen == ["a"]
+    assert r["transitions"] == []
+    saved = json.loads(state.read_text())
+    assert saved["notified"] == ["old"]
+    assert saved["last_collect"]["a"]["checked_at"] == 1000.0
+
+
+def test_run_on_terminal_handles_utf8_payload_and_non_utf8_output(tmp_path):
+    script = tmp_path / "hook.py"
+    script.write_text(
+        "import sys\n"
+        "data = sys.stdin.read()\n"
+        "assert '日本語' in data\n"
+        "sys.stdout.buffer.write(b'\\xff\\xfe')\n"
+        "sys.stderr.buffer.write(b'\\xff')\n",
+        encoding="utf-8")
+    cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
+    res = pw._run_on_terminal(
+        cmd, json.dumps({"text": "日本語"}, ensure_ascii=False))
+    assert res.returncode == 0
+
+
+@pytest.mark.parametrize("checked", ["Infinity", "1e18"])
+def test_nonfinite_or_future_checked_at_does_not_suppress(tmp_path, checked):
+    state = tmp_path / "s.json"
+    state.write_text(
+        '{"notified": [], "last_collect": '
+        f'{{"a": {{"activity": "T1", "checked_at": {checked}}}}}}}')
+    sent = {"a": _st("a", "sent")}
+    seen = []
+
+    def reconcile(st, proj, by, statuses=None):
+        seen.append(st["dispatch_id"])
+        return "sent", "grace"
+
+    kw = dict(states_fn=_seq(sent), registry_fn=lambda: REG,
+              statuses_fn=lambda: {"sess-1": {"lastActivityAt": "T1"}},
+              reconcile_fn=reconcile, state_path=state,
+              now_fn=lambda: 1000.0)
+    pw.cycle(**kw)
+    assert len(seen) == 1
+    pw.cycle(**kw)
+    assert len(seen) == 1
+
+
+def test_statuses_failure_still_collects_reports(tmp_path):
+    sent = {"a": _st("a", "sent")}
+    replied = {"a": dict(_st("a", "replied"), report={"status": "done"})}
+    seen = []
+
+    def failing_statuses():
+        raise RuntimeError("statuses unavailable")
+
+    def reconcile(st, proj, by, statuses=None):
+        seen.append(statuses)
+        return "replied", "ok"
+
+    r = pw.cycle(states_fn=_seq(sent, sent, replied),
+                 statuses_fn=failing_statuses,
+                 registry_fn=lambda: REG, reconcile_fn=reconcile,
+                 state_path=tmp_path / "s.json")
+    assert seen == [None]
+    assert any(e["stage"] == "statuses" for e in r["errors"])
+    assert r["collected"][0]["state"] == "replied"
+    assert r["transitions"][0]["dispatch_id"] == "a"
+
+
+def test_dry_run_previews_transitions_without_running_hook(tmp_path):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": [], "last_collect": {}}')
+    snap = {"a": dict(_st("a", "replied"), report={"status": "done"})}
+    ran = []
+    r = pw.cycle(dry_run=True, states_fn=_seq(snap), state_path=state,
+                 on_terminal="notify",
+                 run_fn=lambda cmd, p: ran.append(p))
+    assert r["transitions"][0]["dispatch_id"] == "a"
+    assert ran == []
+    assert state.read_text() == '{"notified": [], "last_collect": {}}'
+
+
+def test_empty_on_terminal_recorded_and_not_marked_notified(tmp_path):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": [], "last_collect": {}}')
+    snap = {"a": dict(_st("a", "replied"), report={"status": "done"})}
+    r = pw.cycle(states_fn=_seq(snap), statuses_fn=lambda: {},
+                 registry_fn=lambda: REG, state_path=state, on_terminal="")
+    assert any(e["stage"] == "on_terminal" for e in r["errors"])
+    assert json.loads(state.read_text())["notified"] == []

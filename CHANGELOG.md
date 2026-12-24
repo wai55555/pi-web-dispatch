@@ -26,11 +26,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   borrowing an id from another block, instead of settling finished work
   as report-less.
 - `watch` now retries failed or grace-expired collections, isolates
-  flush/registry/project errors so terminal notifications continue,
-  settles queue-lost queued dispatches, validates its state file instead
-  of replaying or dropping history, serializes flush with manual runs,
-  and treats terminal hook delivery as at-least-once. It exits 1 when a
-  cycle records errors.
+  flush/registry/project/statuses errors (including malformed entries) so
+  terminal notifications continue, settles queue-lost queued dispatches,
+  validates its state file instead of replaying or dropping history
+  (migrating legacy activity-only `last_collect` values), serializes
+  flush with manual runs, and treats terminal hook delivery as
+  at-least-once. Hooks use UTF-8 with a 120-second process-group timeout,
+  `--dry-run` previews pending transitions without side effects, empty
+  `--on-terminal` is rejected, and reports are still collected when
+  statuses are unavailable. It exits 1 when a cycle records errors.
+- `flush` rechecks the ledger state immediately before sending and treats
+  already-removed queue files as success, so a dispatch terminalized by
+  another process is not resurrected.
+- Report parsing keeps ids scoped to their own block or attached closing
+  marker, recognizes short closing-marker suffixes, preserves inline
+  field values containing colons, and restricts literal-newline
+  normalization to literal-format report blocks.
 
 ## [0.3.0] - 2026-12-22
 

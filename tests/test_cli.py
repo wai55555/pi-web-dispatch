@@ -1564,9 +1564,13 @@ def test_parse_report_marker_mention_in_field_does_not_drop_fields():
 
 def test_parse_report_status_on_marker_line():
     did = "0123456789abcdef"
-    text = f"[pi-dispatch-report] id:{did} status: done commits: abc\n"
-    rep = pd.parse_report(text, did)
-    assert rep["status"] == "done" and rep["commits"] == "abc"
+    rep = pd.parse_report(f"[pi-dispatch-report] status: done id:{did}\n", did)
+    assert rep["status"] == "done"
+    rep2 = pd.parse_report(
+        f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+        "unresolved: check tests: failing\n", did)
+    assert rep2["status"] == "done"
+    assert rep2["unresolved"] == "check tests: failing"
 
 
 def test_parse_report_literal_newline_in_field_values_preserved():
@@ -1640,3 +1644,119 @@ def test_manual_flush_waits_for_flush_lock(env):
     assert not thread.is_alive()
     assert result == [0]
     assert env["fake"].apply_count == 1
+
+
+# ---------------------------------------------------------------- review fixes 5
+def test_parse_report_prev_line_id_does_not_leak_to_next_block():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did}\n"
+            "status: done | partial | blocked\n"
+            "commits: <sha, ...> | none\n"
+            f"id:{did}\n"
+            "[pi-dispatch-report]\nstatus: done\ncommits: second\n")
+    assert pd.parse_report(text, did) is None
+
+
+def test_parse_report_distant_id_does_not_validate_idless_block():
+    did = "0123456789abcdef"
+    text = (f"Instructions quote id:{did}\n"
+            + "context line\n" * 20
+            + "[pi-dispatch-report]\nstatus: done\ncommits: x\n")
+    assert pd.parse_report(text, did) is None
+
+
+def test_parse_report_closing_suffix_ends_block():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did}\nstatus: done\ncommits: abc\n"
+            "[pi-dispatch-report] end\n"
+            "Some prose\nstatus: blocked\n")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done" and rep["commits"] == "abc"
+
+
+def test_parse_report_closing_marker_id_belongs_to_previous_block():
+    did = "0123456789abcdef"
+    text = ("[pi-dispatch-report]\nstatus: done\ncommits: abc\n"
+            f"[pi-dispatch-report] id:{did}\n")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done" and rep["commits"] == "abc"
+
+
+def test_parse_report_marker_line_then_literal_newline_line():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did}\n"
+            "status: done\\ncommits: abc\\ntests: ok")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done" and rep["commits"] == "abc"
+
+
+def test_parse_report_inline_literal_newline_value_not_fieldized():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did} "
+            "unresolved: quoted \\nstatus: blocked\n")
+    assert pd.parse_report(text, did) is None
+
+
+def test_parse_report_inline_status_with_id_and_value_with_colons():
+    did = "0123456789abcdef"
+    rep = pd.parse_report(f"[pi-dispatch-report] status: done id:{did}\n", did)
+    assert rep["status"] == "done"
+    rep2 = pd.parse_report(
+        f"[pi-dispatch-report] id:{did} unresolved: check tests: failing\n"
+        "status: done\n", did)
+    assert rep2["status"] == "done"
+    assert rep2["unresolved"] == "check tests: failing"
+
+
+def test_parse_report_id_boundaries():
+    did = "0123456789abcdef"
+    prefixed = (f"[pi-dispatch-report] valid:{did}\n"
+                "status: done\ncommits: abc\n")
+    assert pd.parse_report(prefixed, did) is None
+    longer = (f"[pi-dispatch-report] id:{did}0\n"
+              "status: done\ncommits: abc\n")
+    assert pd.parse_report(longer, did) is None
+
+
+def test_classify_no_report_keeps_new_user_after_tail():
+    did = "d" * 16
+    msgs = [_msg("user", f"[pi-dispatch] id:{did} type:review-fix", ts=NOW - 7200),
+            _msg("assistant", "working", ts=NOW - 7000, stopReason="stop",
+                 entryId="e-tail"),
+            _msg("user", "new instruction", ts=NOW - 600)]
+    d = pd.classify_dispatch(_state(state_ts=NOW - 7200), msgs,
+                             _idle_status(NOW - 7200), NOW)
+    assert d["action"] != "abandoned"
+    assert d["reason_code"] is None
+
+
+def test_flush_skips_dispatch_terminalized_during_preflight(env, monkeypatch):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    did = _sent_dispatch_id(env)
+    env["fake"].set_idle("sess-1")
+    qfile = env["tmp"] / "queue" / f"{did}.json"
+    assert qfile.exists()
+    real_preflight = pd.preflight
+    fired = []
+
+    def racing_preflight(project_key, proj, states, *a, **kw):
+        res = real_preflight(project_key, proj, states, *a, **kw)
+        if not fired:
+            fired.append(1)
+            pd.append_ledger(did, "demo-app", "sess-1", "abandoned",
+                             {"reason_code": "queue-lost"})
+            qfile.unlink()
+        return res
+
+    monkeypatch.setattr(pd, "preflight", racing_preflight)
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "abandoned"
+    assert not qfile.exists()
+
+
+def test_watch_rejects_empty_on_terminal(env, capsys):
+    assert pd.main(["watch", "--on-terminal", ""]) == 6
+    assert "must not be empty" in capsys.readouterr().err
