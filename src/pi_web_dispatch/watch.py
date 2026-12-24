@@ -42,6 +42,11 @@ frees and replies are collected without an agent polling.
   not simulate collect/abandonment transitions); hooks are not run. With an
   invalid state file, it reports the error and previews all current terminal
   entries to help rebuild the notified list.
+- Terminal hook processing has a per-cycle total budget
+  (``ON_TERMINAL_TOTAL_BUDGET``, 300s) in addition to each hook timeout;
+  remaining transitions are deferred to the next cycle with an error.
+  Watch state writes fsync the temp file and parent directory before/after
+  atomic replace when supported.
 - Hooks inherit the full process environment (including
   ``PI_WEB_ACCESS_TOKEN`` if set), capture stdout/stderr in memory without a
   size limit, and use UTF-8 with replacement decoding plus a 120-second
@@ -72,6 +77,7 @@ from . import cli as pd
 WATCH_TERMINAL = tuple(pd.TERMINAL_STATES) + ("replied", "blocked",
                                               "verified")
 ON_TERMINAL_TIMEOUT = 120
+ON_TERMINAL_TOTAL_BUDGET = 300
 NO_ACTIVITY_THROTTLE_SECONDS = 60
 SHORT_THROTTLE_SENTINELS = (
     "__no_activity__", "__statuses_unavailable__", "__status_entry_invalid__")
@@ -155,8 +161,19 @@ def _save_watch_state(path, notified, last_collect, after):
     tmp = path.with_name(
         f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, ensure_ascii=False))
+            f.flush()
+            os.fsync(f.fileno())
         tmp.replace(path)
+        try:
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except Exception:
+            pass
     except Exception:
         try:
             tmp.unlink(missing_ok=True)
@@ -519,8 +536,16 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
             pass
         elif on_terminal:
             run = run_fn or _run_on_terminal
+            hook_started = time.monotonic()
             for t in result["transitions"]:
                 did = t["dispatch_id"]
+                if time.monotonic() - hook_started \
+                        >= ON_TERMINAL_TOTAL_BUDGET:
+                    detail = ("time budget exceeded; deferred to next cycle")
+                    t["on_terminal_error"] = detail
+                    _add_error(result, "on_terminal", error=detail,
+                               dispatch_id=did)
+                    continue
                 try:
                     res = run(on_terminal, json.dumps(t, ensure_ascii=False))
                     rc = getattr(res, "returncode",

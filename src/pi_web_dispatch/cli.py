@@ -1226,10 +1226,10 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
         if _marker_ctx_suffix(block_lines[0]) and prior_valid:
             continue
         marker_line = block_lines[0]
-        marker_pos = marker_line.find(REPORT_MARKER)
-        prefix_token = _first_id_token(
-            marker_line[:marker_pos] if marker_pos >= 0 else "")
-        if prefix_token is not None and prefix_token != dispatch_id:
+        marker_tokens = re.findall(
+            r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
+            marker_line, re.IGNORECASE)
+        if any(tok != dispatch_id for tok in marker_tokens):
             continue
         header_id = _marker_line_header_id(block_lines[0], dispatch_id)
         id_found = False
@@ -2343,7 +2343,9 @@ def _cmd_send_locked(args):
 
 
 def cmd_collect(args):
-    for did, event in _recover_quarantined_dispatches():
+    with _send_lock():
+        recovered = _recover_quarantined_dispatches()
+    for did, event in recovered:
         print(f"collect: recovered quarantined dispatch {did} as {event}")
     registry = load_registry()
     states = derive_states(read_ledger())
@@ -2495,7 +2497,7 @@ def _session_message_matches_package(text, meta):
             and _hash_token_search(text, hash12) is not None)
 
 
-def _session_message_hash_matches(text, meta):
+def _session_message_matching_id(text, meta):
     mode = (meta.get("extra") or {}).get("mode")
     hash12 = meta["content_hash"][:12]
     first_line = text.splitlines()[0] if text else ""
@@ -2504,17 +2506,29 @@ def _session_message_hash_matches(text, meta):
         expected = (f"/goal Read {goal_path} and complete the work exactly "
                     "as instructed there.")
         if not goal_path or first_line != expected:
-            return False
-        return (_has_report_marker_line(text)
-                and _goal_hash_present(text, hash12))
+            return None
+        if not _goal_hash_present(text, hash12):
+            return None
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith("[pi-dispatch-report]"):
+                m = re.search(
+                    r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
+                    s, re.IGNORECASE)
+                if m:
+                    return m.group(1)
+        return None
     if not first_line.startswith("[pi-dispatch] "):
-        return False
+        return None
     fields = _parse_header_fields_strict(first_line)
-    return (fields is not None
-            and fields.get("hash") == hash12
+    if fields is None:
+        return None
+    if not (fields.get("hash") == hash12
             and fields.get("type") == meta["type"]
             and fields.get("project") == meta["project"]
-            and fields.get("base") == meta["base"])
+            and fields.get("base") == meta["base"]):
+        return None
+    return fields.get("id") or ""
 
 
 def _cancel_duplicate_queue_entry(qf, did, meta,
@@ -2591,7 +2605,7 @@ def _quarantine_queue_file(qf, dispatch_id, recover_event=None):
 
 
 def _recover_quarantined_dispatches():
-    """Re-record applied/present dispatches after ledger IO recovers."""
+    """Re-record applied/present/cancelled dispatches after ledger IO recovers."""
     qdir = queue_dir()
     if not qdir.exists():
         return []
@@ -2600,19 +2614,31 @@ def _recover_quarantined_dispatches():
     for failed in sorted(qdir.glob("*.json.failed")):
         try:
             data = json.loads(failed.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as e:
+            print(f"warning: unreadable quarantine marker {failed.name}: "
+                  f"{type(e).__name__}: {e}", file=sys.stderr)
             continue
         if not isinstance(data, dict):
+            print(f"warning: invalid quarantine marker {failed.name}: "
+                  "not an object", file=sys.stderr)
             continue
         did = data.get("dispatch_id")
-        if not isinstance(did, str):
+        if not isinstance(did, str) or not did:
+            print(f"warning: invalid quarantine marker {failed.name}: "
+                  "missing dispatch_id", file=sys.stderr)
+            continue
+        if failed.name != f"{did}.json.failed":
+            print(f"warning: quarantine marker {failed.name} does not match "
+                  f"dispatch_id {did}; not recovering", file=sys.stderr)
             continue
         st = states.get(did)
         if not st or st.get("state") != "queued":
             continue
         event = data.get("recover_event")
-        if event not in ("sent", "unknown", "steered"):
-            event = "sent"
+        if event not in ("sent", "unknown", "steered", "cancelled"):
+            print(f"warning: quarantine marker {failed.name} has no valid "
+                  "recover_event; leaving for inspection", file=sys.stderr)
+            continue
         detail = {"content_hash": st.get("content_hash"),
                   "base": st.get("base"), "type": st.get("type"),
                   "recovered_from_quarantine": True}
@@ -2620,6 +2646,8 @@ def _recover_quarantined_dispatches():
             detail["mode"] = st.get("mode")
         if st.get("goal_path"):
             detail["goal_path"] = st.get("goal_path")
+        if event == "cancelled":
+            detail["reason"] = "duplicate content already dispatched"
         try:
             if append_ledger_if_current(
                     did, st.get("project"), st.get("session"), event,
@@ -2785,6 +2813,16 @@ def _cmd_flush_locked_inner(args):
             print(f"flush: {meta['dispatch_id']} is unknown; not sending "
                   "(double-send prevention)")
             continue
+        if cur is None:
+            print(f"flush: skipped {qf.name} (orphan queue entry has no "
+                  "ledger record)")
+            try:
+                qf.unlink(missing_ok=True)
+            except Exception as e:
+                print(f"flush: ERROR: could not remove orphan queue file "
+                      f"{qf.name}: {type(e).__name__}: {e}", file=sys.stderr)
+                flush_had_error = True
+            continue
         mode = (meta.get("extra") or {}).get("mode") or "normal"
         content_key = (meta["content_hash"], mode)
         def has_same_unknown():
@@ -2825,7 +2863,8 @@ def _cmd_flush_locked_inner(args):
                         qf, did, meta,
                         reason="apply result could not be recorded; cancelled "
                                "to avoid resend"):
-                    _quarantine_queue_file(qf, did)
+                    _quarantine_queue_file(qf, did,
+                                           recover_event="cancelled")
                 states = derive_states(read_ledger())
                 flush_had_error = True
             continue
@@ -2956,19 +2995,22 @@ def _cmd_flush_locked_inner(args):
                           "recorded sent without resending")
                 states = derive_states(read_ledger())
                 continue
-            same_hash = any(
-                isinstance(m, dict) and m.get("role") == "user"
-                and _session_message_hash_matches(message_text(m), meta)
-                for m in msgs)
-            if same_hash:
-                same_ledger = [
-                    s for s in states.values()
-                    if s.get("dispatch_id") != did
-                    and s.get("content_hash") == meta["content_hash"]
-                    and _dispatch_mode(s) == mode]
-                resendable = bool(same_ledger) and all(
-                    s.get("state") in ("abandoned", "cancelled")
-                    for s in same_ledger)
+            matching_ids = set()
+            for m in msgs:
+                if isinstance(m, dict) and m.get("role") == "user":
+                    pid = _session_message_matching_id(
+                        message_text(m), meta)
+                    if pid is not None:
+                        matching_ids.add(pid)
+            if matching_ids:
+                resendable = all(
+                    pid != did
+                    and pid in states
+                    and states[pid].get("content_hash")
+                    == meta["content_hash"]
+                    and _dispatch_mode(states[pid]) == mode
+                    and states[pid].get("state") in ("abandoned", "cancelled")
+                    for pid in matching_ids)
                 if not resendable:
                     print(f"flush: skipped {qf.name} (same hash already "
                           "present in session under another dispatch)")

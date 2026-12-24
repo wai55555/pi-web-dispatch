@@ -4262,3 +4262,187 @@ def test_parse_report_repeated_report_dedicated_line_rejected():
            "status: done\\ncommits: abc")
     assert pd.parse_report(real, did) is None
     assert pd.parse_report(lit, did) is None
+
+
+# ---------------------------------------------------------------- review fixes 18
+def test_flush_removes_orphan_queue_without_ledger(env, capsys):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    did = "a" * 16
+    content_hash = "a" * 64
+    pkg_path = pd.packages_dir() / f"{did}.txt"
+    pkg_path.parent.mkdir(parents=True, exist_ok=True)
+    pkg_path.write_text(pd.build_package(did, "review-fix", "demo-app", "b",
+                                         content_hash, "body"),
+                        encoding="utf-8")
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    qfile = qdir / f"{did}.json"
+    qfile.write_text(json.dumps({
+        "dispatch_id": did, "project": "demo-app", "session": "sess-1",
+        "type": "review-fix", "base": "b", "content_hash": content_hash,
+        "package_file": str(pkg_path), "extra": {}}), encoding="utf-8")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    assert not qfile.exists()
+    assert "orphan" in capsys.readouterr().out
+    # already-present orphan is also removed
+    env["fake"].messages["sess-1"].append(
+        _msg("user", pd.build_package(did, "review-fix", "demo-app", "b",
+                                      content_hash, "body")))
+    qfile.write_text(json.dumps({
+        "dispatch_id": did, "project": "demo-app", "session": "sess-1",
+        "type": "review-fix", "base": "b", "content_hash": content_hash,
+        "package_file": str(pkg_path), "extra": {}}), encoding="utf-8")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    assert not qfile.exists()
+
+
+def test_recovery_requires_explicit_recover_event(env, monkeypatch, capsys):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    did = "a" * 16
+    content_hash = "a" * 64
+    pd.append_ledger(did, "demo-app", "sess-1", "queued",
+                     {"content_hash": content_hash, "base": "b",
+                      "type": "review-fix"})
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    failed = qdir / f"{did}.json.failed"
+    failed.write_text(json.dumps({"dispatch_id": did,
+                                  "quarantined": True}), encoding="utf-8")
+    (qdir / f"{did}.json").write_text("{}", encoding="utf-8")
+    assert pd.main(["collect"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "queued"
+    assert failed.exists()
+    assert "no valid recover_event" in capsys.readouterr().err
+
+
+def test_unapplied_duplicate_quarantine_recovers_cancelled(env, monkeypatch):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["demo-app"]["max_active"] = 2
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    content_hash = "a" * 64
+    monkeypatch.setattr(pd, "apply_message", lambda *a, **kw: "applied")
+    real_append = pd.append_ledger_if_current
+    fail = {"on": True}
+
+    def flaky_append(*a, **kw):
+        if fail["on"]:
+            raise OSError("ledger full")
+        return real_append(*a, **kw)
+
+    monkeypatch.setattr(pd, "append_ledger_if_current", flaky_append)
+    for did in ("a" * 16, "b" * 16):
+        pd.queue_package(
+            did, "demo-app", {"session": "sess-1"}, "review-fix", "b",
+            content_hash,
+            pd.build_package(did, "review-fix", "demo-app", "b",
+                             content_hash, "body"), "max_active")
+    assert pd.main(["flush"]) == 1
+    fail["on"] = False
+    assert pd.main(["collect"]) == 0
+    states = pd.derive_states(pd.read_ledger())
+    assert states["a" * 16]["state"] == "sent"
+    assert states["b" * 16]["state"] == "cancelled"
+
+
+def test_unknown_recovery_marker_rewrite_failure_not_sent(env, monkeypatch, capsys):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    did = _sent_dispatch_id(env)
+    env["fake"].set_idle("sess-1")
+    monkeypatch.setattr(pd, "apply_message", lambda *a, **kw: "unknown")
+    real_append = pd.append_ledger_if_current
+    fail = {"on": True}
+
+    def flaky_append(*a, **kw):
+        if fail["on"]:
+            raise OSError("ledger full")
+        return real_append(*a, **kw)
+
+    monkeypatch.setattr(pd, "append_ledger_if_current", flaky_append)
+    real_atomic = pd._atomic_write_text
+
+    def fail_failed_marker(path, text):
+        if str(path).endswith(".failed"):
+            raise OSError("marker rewrite failed")
+        return real_atomic(path, text)
+
+    monkeypatch.setattr(pd, "_atomic_write_text", fail_failed_marker)
+    assert pd.main(["flush"]) == 1
+    fail["on"] = False
+    assert pd.main(["collect"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "queued"
+    assert "no valid recover_event" in capsys.readouterr().err
+
+
+def test_flush_cancels_resend_when_session_package_id_is_orphan(env):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    content_hash = "a" * 64
+    orphan = "c" * 16
+    env["fake"].messages["sess-1"].append(
+        _msg("user", pd.build_package(orphan, "review-fix", "demo-app",
+                                      "b", content_hash, "body")))
+    pd.append_ledger("a" * 16, "demo-app", "sess-1", "abandoned",
+                     {"content_hash": content_hash, "base": "b",
+                      "type": "review-fix"})
+    did = "b" * 16
+    pd.queue_package(
+        did, "demo-app", {"session": "sess-1"}, "review-fix", "b",
+        content_hash,
+        pd.build_package(did, "review-fix", "demo-app", "b",
+                         content_hash, "body"), "max_active")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "cancelled"
+
+
+def test_parse_report_marker_line_own_other_tokens_ambiguous():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    cases = [
+        f"id:{did} id:{other} [pi-dispatch-report] id:{did}\n"
+        "status: done\n",
+        f"[pi-dispatch-report] id:{did} id:{other}\nstatus: done\n",
+        f"[pi-dispatch-report] id:{did} id:{other}\\nstatus: done\\n"
+        "commits: x",
+    ]
+    for text in cases:
+        assert pd.parse_report(text, did) is None, text
+
+
+def test_recovery_ignores_mismatched_marker_filename(env, capsys):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    did = "a" * 16
+    content_hash = "a" * 64
+    pd.append_ledger(did, "demo-app", "sess-1", "queued",
+                     {"content_hash": content_hash, "base": "b",
+                      "type": "review-fix"})
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{did}.json").write_text("{}", encoding="utf-8")
+    other_q = qdir / "wrong.json"
+    other_q.write_text("{}", encoding="utf-8")
+    failed = qdir / "wrong.json.failed"
+    failed.write_text(json.dumps({"dispatch_id": did,
+                                  "recover_event": "sent"}), encoding="utf-8")
+    assert pd.main(["collect"]) == 0
+    assert other_q.exists()
+    assert failed.exists()
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "queued"
+    assert "does not match dispatch_id" in capsys.readouterr().err
+
+
+def test_corrupted_quarantine_marker_surfaces_error(env, capsys):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    did = "a" * 16
+    content_hash = "a" * 64
+    pd.append_ledger(did, "demo-app", "sess-1", "queued",
+                     {"content_hash": content_hash, "base": "b",
+                      "type": "review-fix"})
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{did}.json").write_text("{}", encoding="utf-8")
+    failed = qdir / f"{did}.json.failed"
+    failed.write_text("{not json", encoding="utf-8")
+    assert pd.main(["collect"]) == 0
+    assert failed.exists()
+    assert "unreadable quarantine marker" in capsys.readouterr().err

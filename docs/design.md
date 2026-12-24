@@ -141,9 +141,9 @@ Report contract: ...
 Parser boundaries: ownership is decided by the first id token in the
 block's marker/header region (the marker line including after field values,
 preceding header lines, a dedicated id-only header line, or an attached
-closing marker, case-insensitive and in literal-newline form). A preceding id token (either on an earlier line or before the marker on the
-same line) naming another dispatch overrides any later own id in the marker
-line, internal dedicated line, or closing marker; prose-prefixed marker
+closing marker, case-insensitive and in literal-newline form). An id token naming another dispatch anywhere on the marker line (before or
+after the marker) or on a preceding line overrides any later own id in the
+marker line, internal dedicated line, or closing marker; prose-prefixed marker
 lines without an id token still work. A `goal_complete` fallback to
 `done` is used only when all id tokens in the summary are the target id. A block whose
 marker line or preceding header first id token names another dispatch id is
@@ -216,12 +216,18 @@ duplicate queued entries only when the cancellation ledger append succeeds
 (otherwise keeps/errors), and treats orphan queue entries without a ledger
 record as removable when cancelled. Hash-level session checks cancel a
 queued send when the same hash is already present under another dispatch
-id, unless every same-hash/same-mode ledger record is abandoned/cancelled
-(legitimate resend). Applied dispatches whose ledger record failed are never
+id, unless every matching session package id has a same-hash/same-mode
+ledger record that is abandoned/cancelled (legitimate resend); orphan or
+unknown package ids still cancel. Applied dispatches whose ledger record failed are never
 cancelled: flush retries recording `sent`/`unknown` immediately, otherwise
-quarantines with a `recover_event` marker, and collect/flush recover the
-marker to `sent`/`unknown` once ledger IO works again so reports can be
-collected. `flush` and
+quarantines with an explicit `recover_event` marker, and collect/flush
+(collect recovery under the send lock) recover it once ledger IO works again
+so reports can be collected. Recovery only accepts explicit `recover_event`
+values (`sent`, `unknown`, `steered`, `cancelled`), validates that the marker
+filename matches its dispatch id, and surfaces corrupt/mismatched markers as
+errors; un-applied duplicate quarantines carry `cancelled` intent. Orphan
+queue files with no ledger record are removed without applying, including
+already-present orphans. `flush` and
 `send` share the same reentrant send lock around preflight/delivery, so
 `max_active` is respected across them; `--wait` temporarily releases that
 lock while waiting (including nested `--save-first` waits), and a
@@ -269,7 +275,10 @@ whitespace and `hash:`, `--wait`/`--save-wait` must be non-negative, and
 registry/project shapes plus existing session ids are validated. Watch uses
 a short 60-second throttle for no-activity and statuses/entry-error deferred
 collections, catches lock-setup failures in `run_cycle` without raising,
-and records quarantined `.failed` markers even when rename falls back; if marker creation fails, the queue file is invalidated instead
+enforces a per-cycle 300-second total hook budget (deferring remaining
+transitions to the next cycle), fsyncs watch state temp file/directory when
+supported, and records quarantined `.failed` markers even when rename falls
+back; if marker creation fails, the queue file is invalidated instead
 of unlinked so it cannot be settled as queue-lost.
 
 ## State machine and ledger

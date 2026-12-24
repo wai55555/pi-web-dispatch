@@ -116,9 +116,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prefixed lines match real-newline forms and `Report` is singular.
   Applied dispatches with failed ledger records are retried/recovered as
   sent/unknown instead of cancelled, abandoned same-hash resends are
-  allowed in flush, unknown blockers are reconciled before holding, orphan
-  duplicate queue entries are removable, and watch lock-setup failures are
-  reported as errors. The first-id-token ownership rule applies across marker
+  allowed in flush only when session package ids map to abandoned/cancelled
+  ledger records, unknown blockers are reconciled before holding, orphan
+  queue entries without ledger records are removed without applying,
+  recovery requires explicit validated `recover_event` markers (un-applied
+  duplicates carry cancelled intent), same-marker-line other-id tokens block
+  ownership, and watch lock-setup failures are reported as errors. Watch
+  hook cycles enforce a total time budget and fsync state writes when
+  supported. The first-id-token ownership rule applies across marker
   fields, preceding headers and literal forms (preceding other ids override
   later own ids; literal prefixed dedicated lines parse like real newlines;
   dedicated-id scanning is linear); statuses/entry deferred collections use

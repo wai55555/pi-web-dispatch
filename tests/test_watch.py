@@ -1,6 +1,7 @@
 import json
 import shlex
 import sys
+import time
 from types import SimpleNamespace
 
 from pi_web_dispatch import cli as pd
@@ -770,3 +771,45 @@ def test_run_cycle_lock_setup_failure_returns_error(monkeypatch):
     r = pw.run_cycle()
     assert "error" in r
     assert r["transitions"] == []
+
+
+def test_hook_total_budget_defers_remaining(tmp_path, monkeypatch):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": [], "last_collect": {}}')
+    snap = {"a": dict(_st("a", "replied"), report={"status": "done"}),
+            "b": _st("b", "blocked")}
+    ran = []
+
+    def run(cmd, payload):
+        ran.append(json.loads(payload)["dispatch_id"])
+        time.sleep(0.08)
+
+    monkeypatch.setattr(pw, "ON_TERMINAL_TOTAL_BUDGET", 0.05)
+    r1 = pw.cycle(states_fn=_seq(snap), statuses_fn=lambda: {},
+                  registry_fn=lambda: REG, state_path=state,
+                  on_terminal="notify", run_fn=run)
+    assert ran == ["a"]
+    assert r1["transitions"][1]["on_terminal_error"].startswith(
+        "time budget exceeded")
+    monkeypatch.setattr(pw, "ON_TERMINAL_TOTAL_BUDGET", 300)
+    r2 = pw.cycle(states_fn=_seq(snap), statuses_fn=lambda: {},
+                  registry_fn=lambda: REG, state_path=state,
+                  on_terminal="notify", run_fn=run)
+    assert ran == ["a", "b"]
+    assert json.loads(state.read_text())["notified"] == ["a", "b"]
+
+
+def test_watch_state_save_fsyncs(tmp_path, monkeypatch):
+    import os
+    calls = []
+    real_fsync = os.fsync
+
+    def spy(fd):
+        calls.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy)
+    state = tmp_path / "s.json"
+    pw.cycle(states_fn=_seq({}), statuses_fn=lambda: {},
+             registry_fn=lambda: REG, state_path=state)
+    assert len(calls) >= 1
