@@ -12,9 +12,10 @@ frees and replies are collected without an agent polling.
   messages is expensive. Unchanged activity skips refetching only during
   the abandonment grace period, so grace expiry and failed collects are
   retried.
-- Sessions whose status entry has no lastActivityAt use a shorter
-  no-activity throttle (60 seconds) so newly arriving reports are detected
-  sooner while still avoiding per-cycle refetching.
+- Sessions whose status entry has no lastActivityAt, or collections
+  deferred by statuses/entry errors, use a shorter 60-second throttle so
+  newly arriving reports are detected sooner while still avoiding
+  per-cycle refetching.
 - Dispatches that reached a terminal state and have not been notified
   yet are reported as transitions in the JSON result, including ones
   terminalized by another process between cycles. With
@@ -72,6 +73,8 @@ WATCH_TERMINAL = tuple(pd.TERMINAL_STATES) + ("replied", "blocked",
                                               "verified")
 ON_TERMINAL_TIMEOUT = 120
 NO_ACTIVITY_THROTTLE_SECONDS = 60
+SHORT_THROTTLE_SENTINELS = (
+    "__no_activity__", "__statuses_unavailable__", "__status_entry_invalid__")
 
 
 def _states():
@@ -133,6 +136,12 @@ def _load_watch_state(path):
             normalized_lc[did] = {"activity": entry, "checked_at": 0.0,
                                   "legacy": True}
     return "ok", {"notified": list(notified), "last_collect": normalized_lc}
+
+
+def _throttle_limit(activity):
+    if activity in SHORT_THROTTLE_SENTINELS:
+        return NO_ACTIVITY_THROTTLE_SECONDS
+    return pd.GRACE_SECONDS
 
 
 def _save_watch_state(path, notified, last_collect, after):
@@ -367,7 +376,7 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                             and not isinstance(checked, bool) \
                             and math.isfinite(checked):
                         delta = now - checked
-                        if 0 <= delta < pd.GRACE_SECONDS:
+                        if 0 <= delta < _throttle_limit(activity):
                             continue
                 try:
                     cur, note = _call_reconcile(
@@ -414,7 +423,7 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                             and not isinstance(checked, bool) \
                             and math.isfinite(checked):
                         delta = now - checked
-                        if 0 <= delta < pd.GRACE_SECONDS:
+                        if 0 <= delta < _throttle_limit(activity):
                             continue
                 try:
                     cur, note = _call_reconcile(
@@ -460,9 +469,7 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                         and not isinstance(checked, bool) \
                         and math.isfinite(checked):
                     delta = now - checked
-                    limit = (NO_ACTIVITY_THROTTLE_SECONDS if no_activity
-                             else pd.GRACE_SECONDS)
-                    if 0 <= delta < limit:
+                    if 0 <= delta < _throttle_limit(activity):
                         continue
             try:
                 cur, note = reconcile(st, proj, "watch",

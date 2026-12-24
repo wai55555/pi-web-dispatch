@@ -471,7 +471,7 @@ def validate_body(body, dtype, allowed_types):
             or not all(isinstance(t, str) for t in allowed_types):
         raise ValidationError("allowed_types in registry must be a list of strings")
     if not isinstance(dtype, str) or any(c.isspace() for c in dtype) \
-            or dtype not in allowed_types:
+            or "hash:" in dtype or dtype not in allowed_types:
         raise ValidationError(
             f"type {dtype!r} is not allowed for this project (allowed: {sorted(allowed_types)})")
     if not body or not body.strip():
@@ -745,12 +745,11 @@ def apply_message(session, cwd, text, streaming_behavior=None):
                 if not isinstance(standing, dict):
                     return "unknown"
                 standing_val = standing.get("appliedThrough")
-                if standing_val is None:
+                if isinstance(standing_val, bool) \
+                        or not isinstance(standing_val, int) \
+                        or standing_val < 0:
                     return "unknown"
-                try:
-                    standing_seq = int(standing_val)
-                except (TypeError, ValueError):
-                    return "unknown"
+                standing_seq = standing_val
                 if standing_seq == seq:
                     break
                 seq = standing_seq
@@ -1069,7 +1068,7 @@ def _marker_line_header_id(line, dispatch_id):
     if not m:
         m = re.match(
             r"^status\s*:\s*\S+\s+id[:=]([A-Za-z0-9_-]+)",
-            rest, re.IGNORECASE)
+            normalized, re.IGNORECASE)
     if not m:
         return None
     token = m.group(1)
@@ -1080,8 +1079,8 @@ def _marker_line_header_id(line, dispatch_id):
 
 def _dedicated_id_token(line):
     m = re.fullmatch(
-        r"\s*(?:[*_]*\s*)?(?:!\s*)?(?:\(\s*)?(?:report\b\s*)?"
-        r"(?:\)\s*)?(?:[*_]*\s*)?id[:=]([A-Za-z0-9_-]+)"
+        r"\s*(?:[*_#]*\s*)?(?:!\s*)?(?:\(\s*)?(?:report\b\s*)?"
+        r"(?:\)\s*)?(?:[*_#]*\s*)?id[:=]([A-Za-z0-9_-]+)"
         r"[.,;:)!?]*\s*", line, re.IGNORECASE)
     return m.group(1) if m else None
 
@@ -1187,6 +1186,12 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id):
                         id_found = True
                     else:
                         block_other = True
+                    break
+                m = re.search(
+                    r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
+                    line, re.IGNORECASE)
+                if m and m.group(1) != dispatch_id:
+                    block_other = True
                     break
         if block_other:
             continue
@@ -1947,8 +1952,11 @@ def cmd_send(args):
 def _cmd_send_locked(args):
     if any(c.isspace() for c in args.project):
         raise ValidationError("project must not contain whitespace")
-    if any(c.isspace() for c in (args.base or "")):
-        raise ValidationError("--base must not contain whitespace")
+    for label, value in (("project", args.project),
+                         ("--base", args.base or ""),
+                         ("--type", args.type or "")):
+        if "hash:" in value:
+            raise ValidationError(f"{label} must not contain 'hash:'")
     if getattr(args, "wait", 0) < 0:
         raise ValidationError("--wait must be non-negative")
     if getattr(args, "save_wait", 600) < 0:
@@ -2042,6 +2050,12 @@ def _cmd_send_locked(args):
                   "Run collect and retry", file=sys.stderr)
             return 2
         print(f"SAVED: confirmed save to {args.goal_path}")
+        states = derive_states(read_ledger())
+        dup = find_duplicate(states, content_hash, send_mode)
+        if dup:
+            print(f"DUPLICATE: identical to existing dispatch "
+                  f"{dup['dispatch_id']} (state={dup['state']}); not sending")
+            return 0
 
     dispatch_id = uuid.uuid4().hex[:16]
     extra = {"mode": "goal", "goal_path": args.goal_path} if args.goal else {}
@@ -2276,6 +2290,52 @@ def cmd_status(args):
     return 0
 
 
+def _package_matches_meta(package_text, meta):
+    did = meta["dispatch_id"]
+    mode = (meta.get("extra") or {}).get("mode")
+    first_line = package_text.splitlines()[0] if package_text else ""
+    if mode == "goal":
+        goal_path = (meta.get("extra") or {}).get("goal_path")
+        if not goal_path \
+                or not first_line.startswith(f"/goal Read {goal_path}"):
+            return False
+        return f"[pi-dispatch-report] id:{did}" in package_text
+    if not first_line.startswith("[pi-dispatch]"):
+        return False
+    fields = dict(re.findall(
+        r"(?:^|\s)(id|type|project|base|hash):(\S*)", first_line))
+    return (
+        fields.get("id") == did
+        and fields.get("type") == meta["type"]
+        and fields.get("project") == meta["project"]
+        and fields.get("base") == meta["base"]
+        and fields.get("hash") == meta["content_hash"][:12])
+
+
+def _session_message_matches_package(text, meta):
+    did = meta["dispatch_id"]
+    mode = (meta.get("extra") or {}).get("mode")
+    hash_marker = f"hash:{meta['content_hash'][:12]}"
+    first_line = text.splitlines()[0] if text else ""
+    if mode == "goal":
+        goal_path = (meta.get("extra") or {}).get("goal_path")
+        if not goal_path \
+                or not first_line.startswith(f"/goal Read {goal_path}"):
+            return False
+        return (f"[pi-dispatch-report] id:{did}" in text
+                and hash_marker in text)
+    if not first_line.startswith("[pi-dispatch]"):
+        return False
+    fields = dict(re.findall(
+        r"(?:^|\s)(id|type|project|base|hash):(\S*)", first_line))
+    return (
+        fields.get("id") == did
+        and fields.get("hash") == meta["content_hash"][:12]
+        and fields.get("type") == meta["type"]
+        and fields.get("project") == meta["project"]
+        and fields.get("base") == meta["base"])
+
+
 def _quarantine_queue_file(qf, dispatch_id):
     """Neutralize a queue file after record-failed; always leave a marker if possible."""
     failed = qf.with_name(qf.name + ".failed")
@@ -2294,11 +2354,12 @@ def _quarantine_queue_file(qf, dispatch_id):
         return failed.name
     except Exception:
         pass
-    try:
-        qf.unlink()
-        return (failed.name + " (marker kept)") if marker_ok else "(removed)"
-    except Exception:
-        pass
+    if marker_ok:
+        try:
+            qf.unlink()
+            return failed.name + " (marker kept)"
+        except Exception:
+            pass
     try:
         _atomic_write_text(qf, "{not valid json\n")
         return f"{qf.name} (invalidated)"
@@ -2324,12 +2385,16 @@ def cmd_flush(args, nonblocking=False):
 
 
 def _cmd_flush_locked(args, nonblocking=False):
+    ctx = _send_lock(nonblocking=nonblocking)
     try:
-        with _send_lock(nonblocking=nonblocking):
-            return _cmd_flush_locked_inner(args)
+        ctx.__enter__()
     except BlockingIOError:
         print("flush: another flush is running; skipped")
         return FLUSH_LOCKED_RC
+    try:
+        return _cmd_flush_locked_inner(args)
+    finally:
+        ctx.__exit__(None, None, None)
 
 
 def _cmd_flush_locked_inner(args):
@@ -2446,6 +2511,22 @@ def _cmd_flush_locked_inner(args):
             print(f"flush: {meta['dispatch_id']} is unknown; not sending "
                   "(double-send prevention)")
             continue
+        mode = (meta.get("extra") or {}).get("mode") or "normal"
+        if any(s.get("dispatch_id") != did
+               and s.get("content_hash") == meta["content_hash"]
+               and _dispatch_mode(s) == mode
+               and s.get("state") in ("sent", "unknown", "replied",
+                                      "verified", "blocked", "closed")
+               for s in states.values()):
+            print(f"flush: skipped {qf.name} (duplicate content already "
+                  "dispatched)")
+            try:
+                qf.unlink(missing_ok=True)
+            except Exception as e:
+                print(f"flush: ERROR: could not remove queue file {qf.name}: "
+                      f"{type(e).__name__}: {e}", file=sys.stderr)
+                flush_had_error = True
+            continue
         try:
             outcome, reason = preflight(meta["project"], proj, states)
         except Exception as e:
@@ -2517,37 +2598,21 @@ def _cmd_flush_locked_inner(args):
             print(f"flush: skipped {qf.name} (invalid queue entry: "
                   "content_hash does not match package)")
             continue
-        mode = (meta.get("extra") or {}).get("mode")
-        if mode == "goal":
-            header_ok = f"[pi-dispatch-report] id:{did}" in package_text
-        else:
-            first_line = package_text.splitlines()[0] if package_text else ""
-            if not first_line.startswith("[pi-dispatch]"):
-                header_ok = False
-            else:
-                fields = dict(re.findall(
-                    r"(?:^|\s)(id|type|project|base|hash):(\S*)",
-                    first_line))
-                header_ok = (
-                    fields.get("id") == did
-                    and fields.get("type") == meta["type"]
-                    and fields.get("project") == meta["project"]
-                    and fields.get("base") == meta["base"]
-                    and fields.get("hash") == meta["content_hash"][:12])
-        if not header_ok:
+        if not _package_matches_meta(package_text, meta):
             print(f"flush: skipped {qf.name} (invalid queue entry: "
                   "package header does not match metadata)")
             continue
         try:
             msgs = fetch_messages(proj["session"], proj["cwd"])
-        except Exception:
-            msgs = None
+        except Exception as e:
+            print(f"flush: {did} held (could not verify session messages: "
+                  f"{type(e).__name__}: {e})")
+            continue
         if isinstance(msgs, list):
-            hash_marker = f"hash:{meta['content_hash'][:12]}"
             already = any(
                 isinstance(m, dict) and m.get("role") == "user"
-                and hash_marker in message_text(m)
-                and did in message_text(m) for m in msgs)
+                and _session_message_matches_package(message_text(m), meta)
+                for m in msgs)
             if already:
                 try:
                     appended = append_ledger_if_current(

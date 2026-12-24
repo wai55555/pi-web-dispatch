@@ -84,7 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tightens id boundary punctuation, and avoids quadratic legacy marker
   scans.
 - `send` serializes duplicate checks through delivery with a reentrant send
-  lock (skipped for `--dry-run`, released during `--wait`/nested waits);
+  lock (skipped for `--dry-run`, released during `--wait`/nested waits) and
+  rechecks duplicates after save-first wait/lock reacquisition;
   `flush` shares that lock and returns a locked sentinel when nonblocking,
   isolates deliver exceptions and cleanup failures, tolerates post-apply
   package write failures, requires matching package hash markers, validates
@@ -92,10 +93,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   64-hex content hashes, package headers, strict goal-only extra metadata,
   and whitespace-free fields, quarantines/invalidates queue files with a
   persistent marker when ledger recording fails after apply, and recovers
-  already-present session messages without resending. Malformed apply
-  responses become recorded `unknown` without resend; quarantined `.failed`
-  dispatches are never queue-lost abandoned and the check tolerates rename
-  races. Queue/package cleanup on ledger failure, `register-session`
+  already-present session messages with structured header/goal matching
+  without resending (and holds if session messages cannot be fetched).
+  Quarantine marker failures keep or invalidate the queue file instead of
+  unlinking it; malformed apply responses and non-integer `appliedThrough`
+  become recorded `unknown` without resend; quarantined `.failed`
+  dispatches are never queue-lost abandoned and checks tolerate rename
+  races. Goal packages require `/goal Read <goal_path>`, report id and hash;
+  flush rejects duplicate same-hash/same-mode dispatches. Statuses/entry
+  deferred collections use the short 60-second throttle; inner
+  `BlockingIOError`s are no longer confused with send-lock contention; and
+  project/base/type `hash:` injection and prefix/dedicated-id parser forms
+  are handled consistently. Queue/package cleanup on ledger failure, `register-session`
   response/shape validation, `verified` watch terminal, no-activity 60s
   throttling, malformed apply/lib shape handling, and negative wait
   validation are covered. Report parsing handles `Report`/markdown/`#`/`!`

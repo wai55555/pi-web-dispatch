@@ -138,25 +138,25 @@ Report contract: ...
 - Bodies containing secret-like patterns (common token/key shapes) are
   rejected before sending. Credentials do not belong in packages.
 
-Parser boundaries: an id is accepted only from the block's marker line,
-dedicated `id:`/`Report id:` header line (case-insensitive, including
-inside the block and in literal-newline form; the first such header in the
-block is authoritative even if it appears after fields), or attached closing
-marker, not from field values, prose, lists, quotes, or field-like lines
-such as `STATUS: ...`. A block whose marker line or first id header
-explicitly names another dispatch id is not claimed by a later own-id
-header, and line-start markers with id-like tokens are recognized as block
-boundaries even when the id token has an invalid suffix (so following
-fields do not leak into a previous report).
+Parser boundaries: ownership is decided by the first id token in the
+block's marker/header region (the marker line, a dedicated id-only header
+line, or an attached closing marker, case-insensitive and in literal-newline
+form, even if it appears after fields). Dedicated id lines accept only
+wrapper/marker punctuation (`*`, `_`, `#`, `!`, parentheses, optional
+`Report`) around the id token; arbitrary prose words, field values, lists,
+and field-like lines such as `STATUS: ...` do not validate an id-less
+block. A block whose marker/header first id token names another dispatch id
+is not claimed by a later own-id header, and line-start markers with
+id-like tokens are recognized as block boundaries even when the id token has
+an invalid suffix (so following fields do not leak into a previous report).
 Trailing punctuation after an id is tolerated only when it is not followed
 by any non-space continuation, including repeated punctuation such as
 `!!` before whitespace/end; `.0`/`/0`/`:0`, `#note`, `!x`, `..x`, and
 hyphen/alphanumeric continuations are rejected. Marker header ids may be
 prefixed by wrappers such as `Report`, `**Report**`, `(Report)`, `#`, or `!`;
-the first id token in the header region determines ownership regardless of
-an arbitrary prefix, and prefixed forms behave the same for opening,
-closing, dedicated id lines, status-first inline, and literal-newline
-reports. Status-first inline ids with trailing punctuation are accepted. Free-text
+prefixed forms behave the same for opening, closing, dedicated id lines,
+status-first inline, and literal-newline reports. Status-first inline ids
+with trailing punctuation are accepted. Free-text
 `unresolved`/`decisions` values consume the rest of an inline line; placing
 them before `status` in inline or literal form is not supported because a
 literal `\nstatus:` inside a free-text value is intentionally not promoted
@@ -202,10 +202,18 @@ only if the dispatch is still `queued` after `apply`; a dispatch cancelled
 or abandoned concurrently is not resurrected in the ledger. `flush` and
 `send` share the same reentrant send lock around preflight/delivery, so
 `max_active` is respected across them; `--wait` temporarily releases that
-lock while waiting, and a nonblocking flush returns the locked sentinel when
-the send lock is held. Before sending, flush also checks whether the
-session already contains a user message with the dispatch id and hash
-marker and records `sent` instead of resending. The already
+lock while waiting (including nested `--save-first` waits), and a
+nonblocking flush catches only send-lock acquisition contention to return
+the locked sentinel (inner `BlockingIOError`s are not misclassified). After
+a save-first wait and lock reacquisition, the outer send re-reads the ledger
+and re-runs duplicate detection; flush also skips a queued dispatch when
+another same-hash/same-mode dispatch is already sent/replied/etc. Before
+sending, flush checks whether the session already contains a matching user
+message (structured header id/hash/type/project/base match for normal
+packages; `/goal Read <path>` + report id + hash for goal packages) and
+records `sent` instead of resending; if session messages cannot be fetched,
+the dispatch is held rather than sent. Goal package validation also requires
+the first line `/goal Read <meta goal_path>` plus report id and hash. The already
 applied message cannot be recalled, and when a cancellation races with an
 in-flight apply the delivered message is not recorded as `sent` or collected
 as a report. Malformed queue files are isolated per entry (skipped with an
@@ -218,16 +226,22 @@ quarantined (`*.failed`, with a marker created even when rename falls back
 to unlink or invalidation) and not resent, with a non-zero flush exit;
 collect/watch do not settle a quarantined `.failed` dispatch as queue-lost,
 and the failed-marker/queue checks are repeated to tolerate rename races.
-Malformed `operations/apply` responses are treated as `unknown`, recorded,
-and their queue files removed rather than retried. `send` holds the process-wide
-send lock from duplicate/idempotency checks through delivery (reentrant for
-`--save-first`); network/`--wait` waits hold the lock and can delay other
-sends, but `--dry-run` skips the send lock. Queue metadata is validated
-against its filename, ledger project/type/base/session/hash/mode/goal_path,
-64-hex content hash, all package hash markers, strict goal-only extra
-metadata, and the package header's id/type/project/base/hash. Project/base/
-type fields reject whitespace, `--wait`/`--save-wait` must be non-negative,
-and registry/project shapes plus existing session ids are validated.
+Malformed `operations/apply` responses and invalid `standing.appliedThrough`
+(anything other than a non-negative integer) are treated as `unknown`,
+recorded, and their queue files removed rather than retried. `send` holds the
+process-wide send lock from duplicate/idempotency checks through delivery
+(reentrant for `--save-first`, released during `--wait`/nested waits, skipped
+for `--dry-run`); non-`--wait` network requests hold the lock. Queue metadata
+is validated against its filename, ledger
+project/type/base/session/hash/mode/goal_path, 64-hex content hash, all
+package hash markers, strict goal-only extra metadata, and the package
+header's id/type/project/base/hash. Project/base/type fields reject
+whitespace and `hash:`, `--wait`/`--save-wait` must be non-negative, and
+registry/project shapes plus existing session ids are validated. Watch uses
+a short 60-second throttle for no-activity and statuses/entry-error deferred
+collections, and records quarantined `.failed` markers even when rename
+falls back; if marker creation fails, the queue file is invalidated instead
+of unlinked so it cannot be settled as queue-lost.
 
 ## State machine and ledger
 
