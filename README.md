@@ -263,7 +263,12 @@ abandonment transitions (with an invalid state file it previews all current
 terminals to help rebuild `notified`, while ledger read errors suppress the
 preview and report `preview_deferred`). An empty `--on-terminal` is rejected
 at CLI validation before the cycle runs.
-When statuses cannot be fetched (including malformed entries or a missing
+`status` is read-only and does not create data directories or lock files;
+orphan queue files are reported there, by collect, and by watch, with lock
+contention surfaced as a deferred check. `send` rechecks ledger errors just
+before queueing/applying (including after `--save-first` waits) and checks the
+queue ledger append under the ledger lock, so a ledger corrupted during apply
+or append cannot be extended with a successful-looking record. When statuses cannot be fetched (including malformed entries or a missing
 `statuses` key), reports are still collected without abandonment checks
 (throttled within the grace period) and the failure is recorded. Cycle errors (statuses fetch
 failure, bad queue/registry entries, failed hooks) appear in the JSON

@@ -2068,8 +2068,7 @@ def test_flush_isolates_poison_queue_entry(env, poison):
             "content_hash": "h" * 64,
             "package_file": str(env["tmp"] / "missing-package.txt"),
             "extra": {}}), encoding="utf-8")
-    assert pd.main(["flush"]) == (
-        1 if poison in ("corrupt", "missing_package") else 0)
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 1
     states = pd.derive_states(pd.read_ledger())
     assert any(s["state"] == "sent" and s["dispatch_id"] != "0" * 16
@@ -2091,7 +2090,7 @@ def test_flush_isolates_non_dict_extra_queue_entry(env, extra):
         "content_hash": "h" * 64,
         "package_file": str(env["tmp"] / "packages" / "x.txt"),
         "extra": extra}), encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 1
 
 
@@ -2320,7 +2319,7 @@ def test_flush_rejects_package_path_outside_packages_and_bad_id(env, capsys):
             "session": "sess-1", "type": "review-fix", "base": "b",
             "content_hash": "h" * 64, "package_file": str(pkg),
             "extra": {}}), encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 1
     all_text = "\n".join(pd.message_text(m)
                          for m in env["fake"].messages["sess-1"])
@@ -2376,7 +2375,7 @@ def test_flush_skips_bad_base_content_hash_types(env):
         "session": "sess-1", "type": "review-fix", "base": 123,
         "content_hash": ["x"], "package_file": str(qdir / "unused"),
         "extra": {}}), encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 1
 
 
@@ -2724,7 +2723,7 @@ def test_queue_package_cleans_up_when_ledger_append_fails(env, monkeypatch):
     def boom(*a, **kw):
         raise OSError("ledger full")
 
-    monkeypatch.setattr(pd, "append_ledger", boom)
+    monkeypatch.setattr(pd, "append_ledger_if_clean", boom)
     with pytest.raises(OSError):
         pd.queue_package(did, "demo-app", {"session": "sess-1"},
                          "review-fix", "b", "e" * 64,
@@ -3008,7 +3007,7 @@ def test_send_record_failed_returns_error(env, monkeypatch, capsys):
     def boom(*a, **kw):
         raise OSError("ledger full")
 
-    monkeypatch.setattr(pd, "append_ledger", boom)
+    monkeypatch.setattr(pd, "append_ledger_if_clean", boom)
     rc = pd.main(send_args(env["body"]))
     out = capsys.readouterr()
     assert rc == 5
@@ -3021,7 +3020,7 @@ def test_steer_record_failed_returns_error(env, monkeypatch, capsys):
     def boom(*a, **kw):
         raise OSError("ledger full")
 
-    monkeypatch.setattr(pd, "append_ledger", boom)
+    monkeypatch.setattr(pd, "append_ledger_if_clean", boom)
     rc = pd.main(send_args(env["body"]) + ["--steer"])
     out = capsys.readouterr()
     assert rc == 5
@@ -4573,7 +4572,7 @@ def test_flush_removes_queue_for_missing_project(env, capsys):
         "dispatch_id": did, "project": "gone", "session": "sess-1",
         "type": "review-fix", "base": "b", "content_hash": content_hash,
         "package_file": str(pkg_path), "extra": {}}), encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert not qfile.exists()
     assert "invalid project" in capsys.readouterr().out
 
@@ -4635,7 +4634,7 @@ def test_flush_holds_bad_meta_queued_and_removes_orphan(env, capsys):
     orphan = qdir / f"{'b' * 16}.json"
     orphan.write_text(json.dumps({"dispatch_id": "b" * 16}),
                       encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert not orphan.exists()
 
 
@@ -4945,7 +4944,7 @@ def test_watch_recovery_skips_send_lock_without_markers(env):
         thread.start()
         thread.join(timeout=2)
         assert not thread.is_alive()
-        assert result == [0]
+        assert result == [1]
     finally:
         fcntl.flock(lf, fcntl.LOCK_UN)
         lf.close()
@@ -5582,3 +5581,172 @@ def test_parse_report_literal_decisions_other_id_allowed():
             f"decisions: keep id:{other}")
     rep = pd.parse_report(text, did)
     assert rep is not None and other in rep["decisions"]
+
+
+# ---------------------------------------------------------------- review fixes 23
+@pytest.mark.parametrize("steer", [False, True])
+def test_send_apply_time_ledger_corruption_is_record_failed(env, capsys,
+                                                            monkeypatch, steer):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    def corrupting_apply(*a, **kw):
+        with open(env["tmp"] / "ledger.jsonl", "a", encoding="utf-8") as f:
+            f.write("not json\n")
+        return "applied"
+    monkeypatch.setattr(pd, "apply_message", corrupting_apply)
+    args = send_args(env["body"]) + (["--steer"] if steer else [])
+    assert pd.main(args) == 5
+    out = capsys.readouterr()
+    assert "ERROR" in out.err
+    assert "SENT" not in out.out and "STEERED" not in out.out
+    assert (env["tmp"] / "ledger.jsonl").read_text().rstrip().endswith(
+        "not json")
+
+
+def test_queue_package_append_time_corruption_cleans_files(env, capsys,
+                                                           monkeypatch):
+    env["fake"].statuses["sess-1"] = _idle_status(isStreaming=True,
+                                                  pendingMessageCount=1)
+    real = pd.append_ledger_if_clean
+    def corrupt_then_append(*a, **kw):
+        with open(env["tmp"] / "ledger.jsonl", "a", encoding="utf-8") as f:
+            f.write("not json\n")
+        return real(*a, **kw)
+    monkeypatch.setattr(pd, "append_ledger_if_clean", corrupt_then_append)
+    assert pd.main(send_args(env["body"])) == 1
+    assert pd.list_queue_files("*.json") == []
+    assert env["fake"].apply_count == 0
+    assert "LEDGER ERROR" in capsys.readouterr().err
+    assert not list(pd.packages_dir().glob("*.txt"))
+
+
+def test_orphan_queue_with_other_ledger_events_surfaces(env, capsys):
+    pd.append_ledger("z" * 16, "demo-app", "sess-1", "cancelled", {})
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    qfile = qdir / f"{'a' * 16}.json"
+    qfile.write_text("{}", encoding="utf-8")
+    assert pd.main(["collect"]) == 1
+    assert "orphan queue file" in capsys.readouterr().err
+    assert qfile.exists()
+    assert pd.main(["status"]) == 1
+    assert "orphan queue file" in capsys.readouterr().err
+    assert qfile.exists()
+    assert pd.main(["watch"]) == 1
+    data = json.loads(
+        [l for l in capsys.readouterr().out.splitlines()
+         if l.startswith("{")][-1])
+    assert any(e["stage"] == "queue" and "orphan" in e.get("error", "")
+               for e in data["errors"])
+
+
+def test_status_read_only_does_not_create_dirs(env):
+    assert pd.main(["status"]) == 0
+    for name in ("locks", "queue", "packages", "state"):
+        assert not (env["tmp"] / name).exists()
+
+
+def test_collect_and_status_fatal_ledger_mentions_queue(env, capsys):
+    (env["tmp"] / "ledger.jsonl").write_bytes(b"\xff\xfe\n")
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    qfile = qdir / f"{'a' * 16}.json"
+    qfile.write_text("{}", encoding="utf-8")
+    assert pd.main(["collect"]) == 1
+    err = capsys.readouterr().err
+    assert "LEDGER ERROR" in err and "queue file(s) present" in err
+    assert qfile.exists()
+    assert pd.main(["status"]) == 1
+    err = capsys.readouterr().err
+    assert "LEDGER ERROR" in err and "queue file(s) present" in err
+
+
+def test_watch_flushes_terminal_leftover_queue_file(env):
+    did = "a" * 16
+    pd.queue_package(
+        did, "demo-app", {"session": "sess-1"}, "review-fix", "b",
+        "a" * 64,
+        pd.build_package(did, "review-fix", "demo-app", "b",
+                         "a" * 64, "body"), "max_active")
+    pd.append_ledger(did, "demo-app", "sess-1", "cancelled", {})
+    qfile = pd.queue_dir() / f"{did}.json"
+    assert qfile.exists()
+    assert pd.main(["watch"]) == 0
+    assert not qfile.exists()
+
+
+def test_scan_queue_files_rechecks_ledger_under_lock(env):
+    did = "a" * 16
+    pd.append_ledger(did, "demo-app", "sess-1", "queued",
+                     {"content_hash": "a" * 64, "base": "b",
+                      "type": "review-fix"})
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / f"{did}.json").write_text("{}", encoding="utf-8")
+    qfiles, orphans, error = pd.scan_queue_files({})
+    assert error is None and len(qfiles) == 1 and orphans == []
+
+
+def test_status_reports_send_lock_deferral(env, capsys):
+    lock_path = pd.locks_dir() / "send.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lf = open(lock_path, "a+")
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    try:
+        assert pd.main(["status"]) == 1
+        assert "send lock busy" in capsys.readouterr().err
+    finally:
+        fcntl.flock(lf, fcntl.LOCK_UN)
+        lf.close()
+
+
+def test_parse_report_same_line_literal_blocks_select_own():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    other_first = (f"[pi-dispatch-report] id:{other}\\nstatus: blocked\\n"
+                   "commits: evil\\n"
+                   f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                   "commits: good")
+    rep = pd.parse_report(other_first, did)
+    assert rep is not None and rep["commits"] == "good"
+    own_first = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                 "commits: good\\n"
+                 f"[pi-dispatch-report] id:{other}\\nstatus: blocked\\n"
+                 "commits: evil")
+    rep = pd.parse_report(own_first, did)
+    assert rep is not None and rep["commits"] == "good"
+
+
+def test_parse_report_initial_success_literal_other_id_rejected():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    for prefix in ("", "Goal complete: "):
+        text = (f"{prefix}[pi-dispatch-report] id:{did} status: done\\n"
+                f"id:{other}\ntests: 5")
+        assert pd.parse_report(text, did) is None, prefix
+
+
+def test_parse_report_free_text_exemption_only_at_block_tail():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    for field in ("decisions", "unresolved"):
+        tail = (f"[pi-dispatch-report] id:{did}\\n{field}: x\\n"
+                f"id:{other}")
+        assert pd.parse_report(tail, did) is None
+        allowed = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                   f"{field}: waiting id:{other}")
+        rep = pd.parse_report(allowed, did)
+        assert rep is not None and other in rep[field]
+
+
+def test_watch_dry_run_reports_send_lock_deferral(env, capsys):
+    lock_path = pd.locks_dir() / "send.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lf = open(lock_path, "a+")
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    try:
+        assert pd.main(["watch", "--dry-run"]) == 1
+        data = json.loads(capsys.readouterr().out.strip())
+        assert any(e["stage"] == "queue"
+                   and "send lock busy" in e.get("error", "")
+                   for e in data["errors"])
+        assert not (env["tmp"] / "watch_state.json").exists()
+    finally:
+        fcntl.flock(lf, fcntl.LOCK_UN)
+        lf.close()

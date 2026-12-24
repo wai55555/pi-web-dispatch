@@ -157,11 +157,15 @@ when the segment also parses as a field line) and, if it matches a field
 line, updates that field; non-field literal continuation segments are
 scanned and then discarded rather than appended to the value. The
 literal-newline normalization fallback applies the same other-id rejection
-only to the raw marker line that produced the selected normalized report
-block, including prose-/wrapper-prefixed marker lines, and stops at an
-`unresolved`/`decisions` segment (free-text consumes the rest). Prose
-outside the selected block, other blocks listed alongside it, and other ids
-in free-text values do not invalidate an otherwise valid literal report. A
+to the selected normalized report block's raw segment range (from the
+selected marker segment to the next marker segment or end), even when the
+initial non-normalized parse already succeeded. This covers
+prose-/wrapper-prefixed marker lines and multiple literal blocks on one
+physical line without cross-block contamination. `unresolved`/`decisions`
+free text is exempt only when it is the block tail; if a later field line
+follows, the remaining segments are still scanned for other ids. Prose
+outside the selected block and other ids in a tail free-text value do not
+invalidate an otherwise valid literal report. A
 closing marker line with any other-id token blocks the block; otherwise its
 own id may validate the preceding block. Only physically consecutive pure
 closing markers (blank lines allowed; any nonblank line such as prose ends
@@ -225,15 +229,23 @@ only if the dispatch is still `queued` after `apply`; a dispatch cancelled
 or abandoned concurrently is not resurrected in the ledger. Non-dry-run
 `send` (including `--steer`, goal, and queue paths) also rechecks ledger
 read errors immediately before queueing or applying, including after a
-`--save-first` wait, so a ledger torn while waiting refuses delivery;
-`--dry-run` reports ledger read errors with a non-zero exit instead of
-printing a misleading preflight. `status` exits non-zero on ledger read
-errors and reports queue files without ledger records (checked under a
-nonblocking send lock to avoid transient send windows); `collect` continues
+`--save-first` wait, and the queue append itself is checked under the ledger
+lock; a ledger torn while waiting or applying refuses delivery, queue
+package/meta files are removed on queue-append failure, and an applied
+dispatch that cannot be recorded returns `record-failed-applied` (non-zero)
+without appending to the broken ledger. `--dry-run` reports ledger read
+errors with a non-zero exit instead of printing a misleading preflight. `status` is read-only (it does not create data directories or lock files)
+and exits non-zero on ledger errors or queue files without ledger records;
+the orphan check re-reads ledger states under a read-only/nonblocking send
+lock, reports lock contention as a deferred check instead of silently
+skipping, and reports queue listing errors separately. `collect` continues
 sent/unknown collection when queue listing fails and reports the queue error
-at the end, and orphan queue files are surfaced by collect/watch/status
-rather than silently idling. `flush` announces orphan queue removal and
-returns non-zero instead of deleting silently with a success exit. It refreshes
+at the end. Orphan queue files are surfaced by collect/watch/status rather
+than silently idling; watch still attempts flush when queue files exist even
+without a queued ledger state, so terminal leftovers can be cleaned, and
+`flush` announces orphan removal (all invalid-metadata/project and valid
+orphan variants) and returns non-zero instead of deleting silently with a
+success exit; the removal message is printed only after unlink succeeds. It refreshes
 ledger states after already-present records, holds a same-content queued
 entry while another same-hash/same-mode dispatch is `unknown` (first running
 blocker reconciliation so expired unknowns cannot block forever), cancels
@@ -353,9 +365,9 @@ before preflight when the ledger has read errors, `collect` returns non-zero
 for ledger errors even with no targets, `status` returns non-zero on ledger
 errors, `--dry-run` suppresses its preview and records `preview_deferred`,
 and throttle state is simply not persisted while ledger errors persist
-(accepted tradeoff). When the ledger file is missing/empty while queue files
-exist, `collect` and `watch` surface an explicit held-queue error instead of
-silently idling; queue directory listing/glob errors in collect/flush are
+(accepted tradeoff). When the ledger file is missing/empty or unreadable while queue files
+exist, `collect`, `status`, and `watch` surface an explicit held-queue error
+instead of silently idling or showing only a ledger error; queue directory listing/glob errors in collect/flush are
 caught and reported as unified non-zero errors rather than tracebacks. `append_ledger_if_current` raises so no
 transition is appended; all-invalid ledgers and IO/decoding failures surface
 a unified ledger error instead of a traceback. Quarantine recovery is

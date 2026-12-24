@@ -163,7 +163,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a misleading preflight, status exits non-zero on ledger errors/orphans/queue
   listing failures and sorts by numeric state_ts, collect continues report
   collection when queue listing fails, and flush announces orphan removal with
-  a non-zero exit. Parser ownership rules: any other-dispatch id token on the marker
+  a non-zero exit. Send checks the ledger again at queue-append time under the
+  ledger lock (cleaning queue/package files on failure) and before recording
+  applied/unknown results, returning record-failed-applied instead of
+  extending a broken ledger; dry-run distinguishes fatal ledger wording.
+  Orphan queue detection re-reads states under a read-only/nonblocking send
+  lock, reports lock contention as deferred, status is read-only and
+  surfaces orphans/ledger fatal queue files, watch flushes leftover queue
+  files even without queued ledger state, and all flush orphan variants
+  report removal/non-zero only after successful unlink. Literal report
+  scanning uses the selected block's raw segment range, handles multiple
+  blocks on one physical line and initial-parse successes, and exempts
+  free-text only at block tails. Parser ownership rules: any other-dispatch id token on the marker
   line, in the bounded preceding region (up to 5 lines), on internal
   non-field lines, or on the closing marker blocks the block; field-line
   values remain ignored (documented asymmetry); literal prefixed dedicated

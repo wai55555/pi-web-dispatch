@@ -137,21 +137,61 @@ def list_queue_files(pattern="*.json"):
     return sorted(qdir.glob(pattern))
 
 
-def scan_queue_files(states):
-    """Return (queue_files, orphan_files, error) under a nonblocking lock.
+@contextlib.contextmanager
+def _readonly_send_lock():
+    """Take the send lock without creating data directories or lock files."""
+    lock_path = locks_dir() / "send.lock"
+    try:
+        if not lock_path.exists():
+            yield
+            return
+        lf = open(lock_path, "r")
+    except FileNotFoundError:
+        yield
+        return
+    except OSError as e:
+        raise OSError(f"could not open send lock: {e}") from e
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lf.close()
+        raise
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+        finally:
+            lf.close()
+
+
+def scan_queue_files(states=None):
+    """Return (queue_files, orphan_files, error) via a read-only lock.
 
     The send lock avoids treating a queue file that send is about to record
-    in the ledger as an orphan. If another send holds the lock, the check is
-    skipped rather than risking a false positive.
+    in the ledger as an orphan. States are re-read under the lock, and a
+    lock conflict is reported as deferred rather than silently skipped.
     """
+    qfiles = []
     try:
-        with _send_lock(nonblocking=True):
+        held = getattr(_send_lock_state, "depth", 0) > 0
+        lock_ctx = (contextlib.nullcontext() if held
+                    else _readonly_send_lock())
+        with lock_ctx:
             qfiles = list_queue_files("*.json")
+            events, errors = read_ledger_with_errors()
+            if errors:
+                return qfiles, [], ("ledger has read errors; orphan queue "
+                                    "check deferred")
+            fresh = derive_states(events)
             orphans = [qf for qf in qfiles
-                       if qf.name[:-5] not in states]
+                       if qf.name[:-5] not in fresh]
         return qfiles, orphans, None
     except BlockingIOError:
-        return [], [], None
+        return qfiles, [], "send lock busy; orphan queue check deferred"
+    except LedgerReadError as e:
+        return qfiles, [], (f"{len(qfiles)} queue file(s) present but ledger "
+                            f"unreadable; orphan queue check deferred: {e}")
     except Exception as e:
         return [], [], (f"could not list queue directory: "
                         f"{type(e).__name__}: {e}")
@@ -294,6 +334,17 @@ def append_ledger(dispatch_id, project, session, event, detail=None):
     """Append one line to the ledger (append-only; no overwrite state file)."""
     with _ledger_lock():
         return _append_ledger_unlocked(dispatch_id, project, session, event, detail)
+
+
+def append_ledger_if_clean(dispatch_id, project, session, event, detail=None):
+    """Append under the ledger lock only when the ledger has no read errors."""
+    with _ledger_lock():
+        _, errors = read_ledger_with_errors()
+        if errors:
+            raise LedgerReadError(
+                "ledger has read errors; refusing to append")
+        return _append_ledger_unlocked(
+            dispatch_id, project, session, event, detail)
 
 
 def append_ledger_if_current(dispatch_id, project, session, event, detail,
@@ -956,9 +1007,10 @@ def queue_package(dispatch_id, project_key, proj, dtype, base, content_hash, pac
     _atomic_write_text(meta_path,
                        json.dumps(meta, ensure_ascii=False, indent=2))
     try:
-        append_ledger(dispatch_id, project_key, proj.get("session"), "queued",
-                      {**safe_extra, "content_hash": content_hash,
-                       "base": base, "type": dtype, "reason": reason})
+        append_ledger_if_clean(
+            dispatch_id, project_key, proj.get("session"), "queued",
+            {**safe_extra, "content_hash": content_hash,
+             "base": base, "type": dtype, "reason": reason})
     except Exception:
         try:
             meta_path.unlink(missing_ok=True)
@@ -1003,8 +1055,8 @@ def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_t
                         detail, expected_states=expected_states):
                     return "state-changed"
             else:
-                append_ledger(dispatch_id, project_key, proj["session"],
-                              event, detail)
+                append_ledger_if_clean(dispatch_id, project_key,
+                                       proj["session"], event, detail)
         except Exception as e:
             print(f"ERROR: dispatch {dispatch_id} was applied but could not "
                   f"be recorded in the ledger: {type(e).__name__}: {e}",
@@ -1021,8 +1073,8 @@ def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_t
                     detail, expected_states=expected_states):
                 return "state-changed"
         else:
-            append_ledger(dispatch_id, project_key, proj["session"],
-                          "unknown", detail)
+            append_ledger_if_clean(dispatch_id, project_key,
+                                   proj["session"], "unknown", detail)
     except Exception as e:
         print(f"ERROR: dispatch {dispatch_id} apply outcome unknown and "
               f"could not be recorded in the ledger: "
@@ -1483,12 +1535,12 @@ def _line_first_field(line):
     return m.group(1) if m else None
 
 
-def _normalize_literal_line(line):
+def _normalize_literal_line_with_offsets(line):
     s = line.lstrip()
     if not (REPORT_MARKER in line
             or re.match(r"^(status|commits|tests|decisions|unresolved)\s*:",
                         s)):
-        return line
+        return [(line, 0, len(line))]
     out = []
     last = 0
     n = len(line)
@@ -1501,31 +1553,38 @@ def _normalize_literal_line(line):
                 _marker_rest(prefix) or "").lstrip(".,;:)!? \t").strip()
             if _CLOSING_SUFFIX_RE.fullmatch(rest_after_marker) \
                     or _STATUS_SUFFIX_RE.fullmatch(rest_after_marker):
-                out.append(line[last:].replace("\\n", "\n"))
+                tail = line[last:]
+                offset = last
+                for part in tail.split("\\n"):
+                    out.append((part, offset, offset + len(part)))
+                    offset += len(part) + 2
                 break
         m = _LITERAL_SPLIT_RE.search(line, last)
         if not m:
-            out.append(line[last:])
+            out.append((line[last:], last, n))
             break
         segment = line[last:m.start()]
         first_field = _line_first_field(segment)
         if first_field in ("unresolved", "decisions"):
-            out.append(line[last:])
+            out.append((line[last:], last, n))
             break
-        out.append(segment)
-        out.append("\n")
+        out.append((segment, last, m.start()))
         last = m.end()
-    return "".join(out)
+    return out
+
+
+def _normalize_literal_line(line):
+    return "\n".join(part for part, _start, _end in
+                      _normalize_literal_line_with_offsets(line))
 
 
 def _normalize_literal_report_with_map(text):
     out_lines = []
     line_map = []
     for raw_idx, line in enumerate(text.splitlines()):
-        normalized = _normalize_literal_line(line)
-        for part in normalized.split("\n"):
+        for part, start, end in _normalize_literal_line_with_offsets(line):
             out_lines.append(part)
-            line_map.append(raw_idx)
+            line_map.append((raw_idx, start, end))
     return "\n".join(out_lines), line_map
 
 
@@ -1533,12 +1592,16 @@ def _normalize_literal_report(text):
     return _normalize_literal_report_with_map(text)[0]
 
 
-def _literal_line_has_other_id(line, dispatch_id):
-    if REPORT_MARKER not in line or "\\n" not in line:
-        return False
-    for seg in line.split("\\n"):
-        if _line_first_field(seg) in ("unresolved", "decisions"):
-            break
+def _literal_segment_has_other_id(segment, dispatch_id, has_later_field):
+    segments = segment.split("\\n")
+    for idx, seg in enumerate(segments):
+        field = _line_first_field(seg)
+        if field in ("unresolved", "decisions"):
+            later_in_segment = any(
+                _line_first_field(s) is not None
+                for s in segments[idx + 1:])
+            if not later_in_segment and not has_later_field:
+                break
         tokens = re.findall(
             r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
             seg, re.IGNORECASE)
@@ -1547,22 +1610,54 @@ def _literal_line_has_other_id(line, dispatch_id):
     return False
 
 
+def _selected_literal_block_has_other_id(text, normalized_lines, line_map,
+                                         selected_line, dispatch_id):
+    block_end = selected_line + 1
+    while block_end < len(normalized_lines) \
+            and not _is_report_marker_line(normalized_lines[block_end]):
+        block_end += 1
+    raw_lines = text.splitlines()
+    for j in range(selected_line, block_end):
+        raw_idx, start, end = line_map[j]
+        if not (0 <= raw_idx < len(raw_lines)):
+            continue
+        raw_line = raw_lines[raw_idx]
+        if "\\n" not in raw_line:
+            continue
+        has_later_field = any(
+            _REPORT_FIELD_LINE_RE.match(normalized_lines[k])
+            for k in range(j + 1, block_end))
+        if _literal_segment_has_other_id(
+                raw_line[start:end], dispatch_id, has_later_field):
+            return True
+    return False
+
+
 def parse_report(text, dispatch_id):
     """Parse the structured report block; None if absent."""
-    report = _parse_report_text(text, dispatch_id)
-    if report is None and "\\n" in text:
-        normalized, line_map = _normalize_literal_report_with_map(text)
-        if normalized != text:
-            report, selected_line = _parse_report_text(
-                normalized, dispatch_id, return_line=True)
-            if report is not None and selected_line is not None:
-                raw_lines = text.splitlines()
-                if 0 <= selected_line < len(line_map):
-                    raw_idx = line_map[selected_line]
-                    if 0 <= raw_idx < len(raw_lines) and \
-                            _literal_line_has_other_id(
-                                raw_lines[raw_idx], dispatch_id):
-                        return None
+    direct = _parse_report_text(text, dispatch_id)
+    if "\\n" not in text:
+        return direct
+    normalized, line_map = _normalize_literal_report_with_map(text)
+    norm_report, norm_selected = _parse_report_text(
+        normalized, dispatch_id, return_line=True)
+    report = direct if direct is not None else norm_report
+    if report is None:
+        return None
+    guard_line = norm_selected
+    if guard_line is None:
+        _, direct_line = _parse_report_text(text, dispatch_id,
+                                            return_line=True)
+        if direct_line is not None:
+            candidates = [i for i, (raw_idx, _start, _end)
+                          in enumerate(line_map) if raw_idx == direct_line]
+            if candidates:
+                guard_line = candidates[0]
+    if guard_line is not None and 0 <= guard_line < len(line_map):
+        if _selected_literal_block_has_other_id(
+                text, normalized.splitlines(), line_map,
+                guard_line, dispatch_id):
+            return None
     return report
 
 def parse_goal_report(text, dispatch_id):
@@ -2218,8 +2313,12 @@ def _cmd_send_locked(args):
         try:
             _, errors = read_ledger_with_errors()
         except LedgerReadError as e:
-            print(f"SEND ERROR: ledger has read errors; refusing to send: {e}",
-                  file=sys.stderr)
+            if args.dry_run:
+                print(f"DRY-RUN ERROR: ledger has read errors; preflight "
+                      f"result would be unreliable: {e}", file=sys.stderr)
+            else:
+                print(f"SEND ERROR: ledger has read errors; refusing to "
+                      f"send: {e}", file=sys.stderr)
             return False
         if errors:
             if args.dry_run:
@@ -2525,17 +2624,26 @@ def cmd_collect(args):
     for did, event in recovered:
         print(f"collect: recovered quarantined dispatch {did} as {event}")
     registry = load_registry()
-    ledger_events, ledger_errors = read_ledger_with_errors()
+    ledger_fatal = None
+    try:
+        ledger_events, ledger_errors = read_ledger_with_errors()
+    except LedgerReadError as e:
+        ledger_events, ledger_errors = [], [str(e)]
+        ledger_fatal = str(e)
     ledger_had_errors = bool(ledger_errors)
+    if ledger_fatal:
+        print(f"LEDGER ERROR: {ledger_fatal}", file=sys.stderr)
     states = derive_states(ledger_events)
     queue_files, orphan_files, queue_error = scan_queue_files(states)
     queue_problem = False
     if queue_error:
         print(f"collect: ERROR: {queue_error}", file=sys.stderr)
         queue_problem = True
-    elif queue_files and not ledger_events:
+    elif queue_files and (ledger_fatal or not ledger_events):
+        reason = "ledger unreadable" if ledger_fatal else (
+            "ledger file is missing or empty")
         print(f"collect: ERROR: {len(queue_files)} queue file(s) present but "
-              "ledger file is missing or empty; cannot settle", file=sys.stderr)
+              f"{reason}; cannot settle", file=sys.stderr)
         queue_problem = True
     elif orphan_files:
         print("collect: ERROR: orphan queue file(s) without ledger record: "
@@ -2593,7 +2701,14 @@ def cmd_collect(args):
 
 
 def cmd_status(args):
-    ledger_events, ledger_errors = read_ledger_with_errors()
+    ledger_fatal = None
+    try:
+        ledger_events, ledger_errors = read_ledger_with_errors()
+    except LedgerReadError as e:
+        ledger_events, ledger_errors = [], [str(e)]
+        ledger_fatal = str(e)
+    if ledger_fatal:
+        print(f"LEDGER ERROR: {ledger_fatal}", file=sys.stderr)
     states = derive_states(ledger_events)
     open_states = {k: v for k, v in states.items()
                    if v.get("state") not in TERMINAL_STATES}
@@ -2601,6 +2716,10 @@ def cmd_status(args):
     queue_problem = False
     if queue_error:
         print(f"status: ERROR: {queue_error}", file=sys.stderr)
+        queue_problem = True
+    elif queue_files and ledger_fatal:
+        print(f"status: ERROR: {len(queue_files)} queue file(s) present but "
+              "ledger unreadable; queue held", file=sys.stderr)
         queue_problem = True
     elif orphan_files:
         print("status: ERROR: orphan queue file(s) without ledger record: "
@@ -2845,11 +2964,16 @@ def _recover_quarantined_dispatches():
         return [], [msg]
     if not failed_files:
         return [], []
-    if not ledger_file_has_content():
-        msg = "ledger file missing or empty; quarantine recovery deferred"
+    try:
+        if not ledger_file_has_content():
+            msg = "ledger file missing or empty; quarantine recovery deferred"
+            print(f"warning: {msg}", file=sys.stderr)
+            return [], [msg]
+        ledger_events, ledger_errors = read_ledger_with_errors()
+    except LedgerReadError as e:
+        msg = f"ledger unreadable; quarantine recovery deferred: {e}"
         print(f"warning: {msg}", file=sys.stderr)
         return [], [msg]
-    ledger_events, ledger_errors = read_ledger_with_errors()
     if ledger_errors:
         msg = "ledger has read errors; quarantine recovery deferred"
         print(f"warning: {msg}", file=sys.stderr)
@@ -3127,12 +3251,15 @@ def _cmd_flush_locked_inner(args):
                 continue
             print(f"flush: skipped {qf.name} (invalid queue entry: "
                   f"missing or malformed keys)")
+            flush_had_error = True
             try:
                 qf.unlink(missing_ok=True)
             except Exception as e:
                 print(f"flush: ERROR: could not remove invalid queue file "
                       f"{qf.name}: {type(e).__name__}: {e}", file=sys.stderr)
-                flush_had_error = True
+                continue
+            print(f"flush: removed orphan queue file {qf.name} "
+                  "(no ledger record)", file=sys.stderr)
             continue
         meta["extra"] = _sanitize_queue_extra(extra, strict=True)
         did_marker = (queue_dir() / f"{meta['dispatch_id']}.json.failed")
@@ -3152,12 +3279,15 @@ def _cmd_flush_locked_inner(args):
                 continue
             print(f"flush: skipped {qf.name} (invalid project "
                   f"{meta['project']!r}: {e})")
+            flush_had_error = True
             try:
                 qf.unlink(missing_ok=True)
             except Exception as ue:
                 print(f"flush: ERROR: could not remove orphan project queue "
                       f"{qf.name}: {type(ue).__name__}: {ue}", file=sys.stderr)
-                flush_had_error = True
+                continue
+            print(f"flush: removed orphan project queue file {qf.name} "
+                  "(no ledger record)", file=sys.stderr)
             continue
         if not isinstance(proj, dict):
             if states.get(meta["dispatch_id"], {}).get("state") == "queued":
@@ -3167,12 +3297,15 @@ def _cmd_flush_locked_inner(args):
                 continue
             print(f"flush: skipped {qf.name} (invalid project "
                   f"{meta['project']!r}: project config is not an object)")
+            flush_had_error = True
             try:
                 qf.unlink(missing_ok=True)
             except Exception as ue:
                 print(f"flush: ERROR: could not remove invalid project queue "
                       f"{qf.name}: {type(ue).__name__}: {ue}", file=sys.stderr)
-                flush_had_error = True
+                continue
+            print(f"flush: removed invalid-project queue file {qf.name} "
+                  "(no ledger record)", file=sys.stderr)
             continue
         # Clean up queue leftovers for dispatches that already moved on.
         # A queue file in a terminal state (cancelled/abandoned included)
@@ -3196,14 +3329,15 @@ def _cmd_flush_locked_inner(args):
                       "cannot verify orphan)", file=sys.stderr)
                 flush_had_error = True
                 continue
-            print(f"flush: removed orphan queue file {qf.name} "
-                  "(no ledger record)", file=sys.stderr)
             flush_had_error = True
             try:
                 qf.unlink(missing_ok=True)
             except Exception as e:
                 print(f"flush: ERROR: could not remove orphan queue file "
                       f"{qf.name}: {type(e).__name__}: {e}", file=sys.stderr)
+                continue
+            print(f"flush: removed orphan queue file {qf.name} "
+                  "(no ledger record)", file=sys.stderr)
             continue
         mode = (meta.get("extra") or {}).get("mode") or "normal"
         content_key = (meta["content_hash"], mode)
