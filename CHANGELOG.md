@@ -122,21 +122,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recovery requires explicit validated `recover_event` markers (un-applied
   duplicates carry cancelled intent), same-marker-line other-id tokens block
   ownership, and watch lock-setup failures are reported as errors. Watch
-  hook cycles cap subprocess hooks to the remaining total budget and fsync
-  state writes best-effort without failing saves, and notified ids are not
-  pruned on temporarily missing snapshots. Ledger partial-read errors block
-  orphan queue deletion with a non-zero error; recovery marker failures
-  surface as non-zero exits; missing-project/bad-meta queue entries are
-  removed; session same-hash matching treats missing/ambiguous package ids
-  as unknown owners and cancels; and other-id tokens on preceding/internal/
-  closing lines always block ownership. The first-id-token ownership rule applies across marker
-  fields, preceding headers and literal forms (preceding other ids override
-  later own ids; literal prefixed dedicated lines parse like real newlines;
-  dedicated-id scanning is linear); statuses/entry deferred collections use
-  the short 60-second throttle; inner
-  `BlockingIOError`s are no longer confused with send-lock contention; and
-  project/base/type `hash:` injection and prefix/dedicated-id parser forms
-  are handled consistently. Queue/package cleanup on ledger failure, `register-session`
+  hook cycles cap subprocess hooks to the remaining total budget, rotate
+  failed/deferred transitions across cycles, stop remaining hooks after a
+  state-save failure, report locked skips with a warning, defer initial
+  history seeding while the ledger file is absent, and retain notified ids
+  unpruned (accepted linear-growth/at-least-once tradeoff). Ledger
+  partial-read errors hold all flush processing and return non-zero;
+  bad-meta/missing-project queue entries with queued ledger state are held
+  with an error while true orphans are removed; recovery marker errors
+  surface as non-zero collect/flush exits even with no targets and stale
+  valid markers are cleaned; session same-hash matching cancels on
+  missing/ambiguous/duplicate header fields or ambiguous goal ids; internal
+  non-field lines are fully token-checked while field lines remain ignored
+  (documented asymmetry); quoted goal markers cancel queued sends to avoid
+  double execution; and README/design parser, timeout, exit-code and
+  malformed-queue wording matches the implementation. Parser ownership rules: any other-dispatch id token on the marker
+  line, in the bounded preceding region (up to 5 lines), on internal
+  non-field lines, or on the closing marker blocks the block; field-line
+  values remain ignored (documented asymmetry); literal prefixed dedicated
+  lines parse like real newlines; dedicated-id scanning is linear.
+  Statuses/entry deferred collections use the short 60-second throttle;
+  inner `BlockingIOError`s are no longer confused with send-lock
+  contention; and project/base/type `hash:` injection and
+  prefix/dedicated-id parser forms are handled consistently. Queue/package cleanup on ledger failure, `register-session`
   response/shape validation, `verified` watch terminal, no-activity 60s
   throttling, malformed apply/lib shape handling, and negative wait
   validation are covered. Report parsing handles `Report`/markdown/`#`/`!`

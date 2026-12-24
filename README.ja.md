@@ -181,7 +181,8 @@ pi-web-dispatch watch      # 監視サイクル1回: flush + collect + 終端通
 timer から毎分）。各サイクルはキュー済みの dispatch を flush し（キュー・
 ファイルが失われた queued は abandoned 化、`extra` 非オブジェクト・
 不正な id・symlink の package・`packages/<dispatch_id>.txt` 外の package
-パス等の壊れたキュー項目はスキップし、package 欠落は後続を止めず hold）、
+パス等の壊れたキュー項目は ledger 上 queued ならエラー付きで hold、記録が
+無ければ orphan として除去し、package 欠落は後続を止めず hold）、
 idle なセッションから返信を collect し、
 終端遷移を JSON として出力します。`watch --on-terminal CMD`
 は遷移ごとに CMD を実行し、遷移 JSON を stdin に渡すので、スケジューラや
@@ -203,8 +204,11 @@ id を列挙する（`last_collect` はオブジェクト）か、バックア�
 を保持したまま移行され、不正な個別エントリは通知を抑制せずに破棄されます。
 フックはプロセスの全環境（設定されていれば `PI_WEB_ACCESS_TOKEN` を含む）を
 継承し、stdout/stderr をサイズ上限なしでメモリに捕捉し、UTF-8（出力は置換
-デコード）で実行します。120秒タイムアウト時はフックのプロセスグループを
-終了しますが、`setsid` で切り離した子孫は残りうるほか、stdout/stderr を
+デコード）で実行します。1フック120秒のタイムアウトは1サイクル300秒の
+残予算で上限化し、タイムアウト時はフックのプロセスグループを終了します
+（起動時間と kill 後の drain 最大約5秒で公称予算をわずかに超えうる）。
+失敗・延期した遷移は次サイクル向けにローテーションされ、状態保存失敗時は
+そのサイクルの残フックを停止します。`setsid` で切り離した子孫は残りうるほか、stdout/stderr を
 開いたままにする子孫がいる場合はフックが正常終了していてもタイムアウト
 扱いとなり、毎サイクル失敗として再実行されます。タイムアウトエラーには
 捕捉できた stderr が含まれます。`--dry-run` は副作用・状態保存・
@@ -216,7 +220,8 @@ statuses を取得できない間（不正エントリや `statuses` キー欠�
 abandoned 判定は行わずに報告回収は継続（猶予期間内はスロットル）し、失敗は
 記録されます。別の flush が
 flush ロックを保持中なら、watch は終端通知を止めずにそのサイクルの flush を
-スキップし、`flushed: false` と `flush` エラーを結果に記録します。statuses 取得失敗・壊れた queue/registry・
+スキップし、`flushed: false` と `flush` エラーを結果に記録します。別の watch が
+watch ロックを保持中なら、`skipped: locked` と warning を出力します。statuses 取得失敗・壊れた queue/registry・
 フック失敗などのサイクルエラーは JSON の `errors`（またはトップレベル
 `error`）に残り、`watch` は終了コード 1 を返します。
 
@@ -247,7 +252,7 @@ summary から回収します（`goal_complete` 後は最終テキストが出�
 | コード | 意味 |
 |---|---|
 | 0 | 正常（受理・重複検出・dry-run・collect/status/flush/watch/doctor 正常） |
-| 1 | `watch` サイクルがエラーを記録（詳細は JSON 出力） |
+| 1 | エラー記録（`watch` のサイクルエラーは JSON 出力、`collect`/`flush` は台帳・隔離回復エラー） |
 | 2 | `--wait` タイムアウト。dispatch 自体は受理済みで `sent` のまま |
 | 3 | 設定エラー（未知のプロジェクト、セッション未登録・不存在、モデル不一致、未完了 `/goal`、doctor 到達不可） |
 | 4 | キュー投入（宛先 busy、`max_active` 到達、PI WEB 到達不可） |

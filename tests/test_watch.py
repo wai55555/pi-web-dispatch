@@ -377,7 +377,7 @@ def test_poison_statuses_list_isolated(tmp_path):
     assert [t["dispatch_id"] for t in r["transitions"]] == ["a"]
 
 
-def test_state_save_failure_does_not_stop_transitions(tmp_path, monkeypatch):
+def test_state_save_failure_stops_remaining_hooks(tmp_path, monkeypatch):
     state = tmp_path / "s.json"
     state.write_text('{"notified": [], "last_collect": {}}')
 
@@ -392,8 +392,10 @@ def test_state_save_failure_does_not_stop_transitions(tmp_path, monkeypatch):
                  registry_fn=lambda: REG, state_path=state,
                  on_terminal="notify",
                  run_fn=lambda cmd, p: ran.append(json.loads(p)["dispatch_id"]))
-    assert ran == ["a", "b"]
+    assert ran == ["a"]
     assert [t["dispatch_id"] for t in r["transitions"]] == ["a", "b"]
+    assert r["transitions"][1]["on_terminal_error"].startswith(
+        "deferred: watch state save failed")
     save_errors = [e for e in r["errors"] if e["stage"] == "watch_state_save"]
     assert len(save_errors) == 1
 
@@ -870,3 +872,39 @@ def test_notified_is_not_pruned_when_dispatch_temporarily_missing(tmp_path):
                  run_fn=lambda cmd, p: ran.append(p))
     assert r["transitions"] == []
     assert ran == []
+
+
+def test_deferred_hooks_are_rotated_so_later_transitions_run(tmp_path, monkeypatch):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": [], "last_collect": {}}')
+    snap = {d: _st(d, "blocked") for d in ("a", "b", "c", "d")}
+    ran = []
+
+    def run(cmd, payload):
+        did = json.loads(payload)["dispatch_id"]
+        ran.append(did)
+        if did == "d":
+            return SimpleNamespace(returncode=0, stderr="")
+        time.sleep(0.1)
+        raise RuntimeError("timeout")
+
+    monkeypatch.setattr(pw, "ON_TERMINAL_TOTAL_BUDGET", 0.15)
+    kw = dict(states_fn=_seq(snap), statuses_fn=lambda: {},
+              registry_fn=lambda: REG, state_path=state,
+              on_terminal="notify", run_fn=run)
+    for _ in range(3):
+        pw.cycle(**kw)
+    assert "d" in ran
+
+
+def test_run_cycle_skipped_reports_warning(tmp_path, monkeypatch):
+    monkeypatch.setattr(pw.pd, "DATA_DIR", tmp_path)
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / "watch.lock"
+    import fcntl
+    with open(lock_path, "a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        r = pw.run_cycle()
+        assert r["skipped"] == "locked"
+        assert "warning" in r

@@ -2068,7 +2068,8 @@ def test_flush_isolates_poison_queue_entry(env, poison):
             "content_hash": "h" * 64,
             "package_file": str(env["tmp"] / "missing-package.txt"),
             "extra": {}}), encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == (
+        1 if poison in ("corrupt", "missing_package") else 0)
     assert env["fake"].apply_count == 1
     states = pd.derive_states(pd.read_ledger())
     assert any(s["state"] == "sent" and s["dispatch_id"] != "0" * 16
@@ -2422,10 +2423,11 @@ def test_flush_registry_poison_not_reported_as_unreachable(env, capsys):
     reg = json.loads((env["tmp"] / "registry.json").read_text())
     reg["projects"]["demo-app"] = "oops"
     (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
-    assert pd.main(["flush"]) == 0
-    out = capsys.readouterr().out
-    assert "unreachable" not in out
-    assert "not an object" in out
+    assert pd.main(["flush"]) == 1
+    cap = capsys.readouterr()
+    combined = cap.out + cap.err
+    assert "unreachable" not in combined
+    assert "held" in combined
 
 
 def test_flush_bad_max_active_not_reported_as_unreachable(env, capsys):
@@ -2551,12 +2553,12 @@ def test_flush_rejects_symlink_package_outside(env, capsys):
     outside.write_text("SECRET-SYMLINK-CONTENT", encoding="utf-8")
     pkg.unlink()
     pkg.symlink_to(outside)
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 1
     all_text = "\n".join(pd.message_text(m)
                          for m in env["fake"].messages["sess-1"])
     assert "SECRET-SYMLINK-CONTENT" not in all_text
-    assert "skipped" in capsys.readouterr().out
+    assert "held" in capsys.readouterr().err
 
 
 def test_deliver_rejects_symlink_package_target_before_apply(env, monkeypatch):
@@ -2641,7 +2643,7 @@ def test_flush_sanitizes_extra_and_rejects_hash_mismatch(env, capsys):
     pd.append_ledger(did, "demo-app", "sess-1", "queued",
                      {"content_hash": content_hash, "base": "b",
                       "type": "review-fix"})
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 0
     capsys.readouterr()
     qpath.write_text(json.dumps({**base_meta, "extra": {}}), encoding="utf-8")
@@ -2666,7 +2668,7 @@ def test_flush_sanitizes_extra_and_rejects_hash_mismatch(env, capsys):
     reg["projects"]["demo-app"]["max_active"] = 2
     (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
     capsys.readouterr()
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert pd.derive_states(pd.read_ledger())[did2]["state"] == "queued"
     assert "content_hash does not match" in capsys.readouterr().out
 
@@ -2938,7 +2940,7 @@ def test_flush_rejects_package_without_hash_marker(env, capsys):
     qfile = next(qdir.glob("*.json"))
     meta = json.loads(qfile.read_text())
     Path(meta["package_file"]).write_text("no hash marker here", encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 0
     assert "content_hash does not match" in capsys.readouterr().out
 
@@ -3150,7 +3152,7 @@ def test_flush_skips_invalid_goal_extra_and_meta_mismatches(env, capsys):
     pd.append_ledger(did, "demo-app", "sess-1", "queued",
                      {"content_hash": content_hash, "base": "b",
                       "type": "review-fix"})
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 0
     # filename mismatch must skip
     (qdir / f"{did}.json").unlink(missing_ok=True)
@@ -3159,7 +3161,7 @@ def test_flush_skips_invalid_goal_extra_and_meta_mismatches(env, capsys):
         "dispatch_id": did, "project": "demo-app", "session": "sess-1",
         "type": "review-fix", "base": "b", "content_hash": content_hash,
         "package_file": str(pkg_path), "extra": {}}), encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 0
     wrong.unlink(missing_ok=True)
     # non-64-hex content_hash must skip
@@ -3167,7 +3169,7 @@ def test_flush_skips_invalid_goal_extra_and_meta_mismatches(env, capsys):
         "dispatch_id": did, "project": "demo-app", "session": "sess-1",
         "type": "review-fix", "base": "b", "content_hash": "h" * 64,
         "package_file": str(pkg_path), "extra": {}}), encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 0
     (qdir / f"{did}.json").unlink(missing_ok=True)
     # ledger type mismatch must skip
@@ -3175,9 +3177,9 @@ def test_flush_skips_invalid_goal_extra_and_meta_mismatches(env, capsys):
         "dispatch_id": did, "project": "demo-app", "session": "sess-1",
         "type": "question", "base": "b", "content_hash": content_hash,
         "package_file": str(pkg_path), "extra": {}}), encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 0
-    assert "skipped" in capsys.readouterr().out
+    cap = capsys.readouterr(); assert "held" in (cap.out + cap.err)
 
 
 # ---------------------------------------------------------------- review fixes 13
@@ -3350,8 +3352,9 @@ def test_flush_skips_meta_project_mode_and_header_mismatches(env, capsys):
                       "type": "review-fix"})
     (qdir / f"{did}.json").write_text(
         json.dumps({**meta, "project": "other"}), encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 0
+    (qdir / f"{did}.json").unlink(missing_ok=True)
     # goal extra dropped mismatch
     did_goal = "b" * 16
     pkg_goal = pd.packages_dir() / f"{did_goal}.txt"
@@ -3366,8 +3369,9 @@ def test_flush_skips_meta_project_mode_and_header_mismatches(env, capsys):
         "dispatch_id": did_goal, "project": "demo-app", "session": "sess-1",
         "type": "review-fix", "base": "b", "content_hash": "b" * 64,
         "package_file": str(pkg_goal), "extra": {}}), encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 0
+    (qdir / f"{did_goal}.json").unlink(missing_ok=True)
     # package header id mismatch
     did2 = "c" * 16
     bad_pkg = pd.packages_dir() / f"{did2}.txt"
@@ -3381,7 +3385,7 @@ def test_flush_skips_meta_project_mode_and_header_mismatches(env, capsys):
         "dispatch_id": did2, "project": "demo-app", "session": "sess-1",
         "type": "review-fix", "base": "b", "content_hash": "c" * 64,
         "package_file": str(bad_pkg), "extra": {}}), encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 0
     assert "package header does not match" in capsys.readouterr().out
 
@@ -3483,7 +3487,7 @@ def test_quarantine_marker_failure_keeps_non_sendable_queue(env, monkeypatch):
     assert (qdir / f"{did}.json").exists()
     assert pd.main(["collect"]) == 0
     assert pd.derive_states(pd.read_ledger())[did]["state"] == "queued"
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
 
 
 def test_quarantine_triple_failure_fetch_error_holds(env, monkeypatch):
@@ -3590,13 +3594,13 @@ def test_flush_rejects_mismatched_goal_package(env, capsys):
         f"hello\n[pi-dispatch-report] id:{did}\n(hash:{content_hash[:12]})\n",
         encoding="utf-8")
     (qdir / f"{did}.json").write_text(json.dumps(meta), encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 0
     # different goal_path
     pkg_path.write_text(
         pd.build_goal_message(did, "/tmp/other-goal.md", content_hash, "body"),
         encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 0
     assert "package header does not match" in capsys.readouterr().out
 
@@ -3758,7 +3762,7 @@ def test_flush_structural_goal_and_suffix_matching(env, capsys):
         "type": "spec-impl", "base": "b", "content_hash": content_hash,
         "package_file": str(pkg_path),
         "extra": {"mode": "goal", "goal_path": goal_path}}), encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 0
     assert "package header does not match" in capsys.readouterr().out
 
@@ -3993,8 +3997,9 @@ def test_flush_structural_scattered_goal_and_duplicate_header_fields(env, capsys
         "type": "spec-impl", "base": "b", "content_hash": content_hash,
         "package_file": str(bad_pkg),
         "extra": {"mode": "goal", "goal_path": goal_path}}), encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 0
+    (qdir / f"{did}.json").unlink()
     # normal package duplicate header id must be rejected
     did2 = "b" * 16
     dup_pkg = pd.packages_dir() / f"{did2}.txt"
@@ -4008,7 +4013,7 @@ def test_flush_structural_scattered_goal_and_duplicate_header_fields(env, capsys
         "dispatch_id": did2, "project": "demo-app", "session": "sess-1",
         "type": "review-fix", "base": "b", "content_hash": "b" * 64,
         "package_file": str(dup_pkg), "extra": {}}), encoding="utf-8")
-    assert pd.main(["flush"]) == 0
+    assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 0
     assert "package header does not match" in capsys.readouterr().out
 
@@ -4227,7 +4232,7 @@ def test_cancel_unlink_failure_cleans_on_next_flush(env, monkeypatch, capsys):
     assert "invalid queue entry" not in capsys.readouterr().out
 
 
-def test_flush_ignores_quoted_goal_marker_for_already_present(env):
+def test_flush_cancels_queued_when_goal_package_has_quoted_marker(env):
     content_hash = "a" * 64
     goal_path = "/tmp/real-goal.md"
     did = "a" * 16
@@ -4576,3 +4581,161 @@ def test_parse_report_header_own_internal_dedicated_other_rejected():
            f"id:{other}\\ncommits: abc")
     assert pd.parse_report(real, did) is None
     assert pd.parse_report(lit, did) is None
+
+
+# ---------------------------------------------------------------- review fixes 20
+def test_flush_holds_when_ledger_has_torn_cancelled_line(env, capsys):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    did = _sent_dispatch_id(env)
+    env["fake"].set_idle("sess-1")
+    with open(env["tmp"] / "ledger.jsonl", "a", encoding="utf-8") as f:
+        f.write('{"dispatch_id": "x", "event": "cancelled", "detail": {\n')
+    assert pd.main(["flush"]) == 1
+    assert env["fake"].apply_count == 0
+    assert list((env["tmp"] / "queue").glob(f"{did}.json"))
+    assert "ledger has read errors" in capsys.readouterr().err
+
+
+def test_flush_holds_queued_entry_when_project_missing(env, capsys):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    did = _sent_dispatch_id(env)
+    env["fake"].set_idle("sess-1")
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    del reg["projects"]["demo-app"]
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    assert pd.main(["flush"]) == 1
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "queued"
+    assert list((env["tmp"] / "queue").glob(f"{did}.json"))
+    assert "held" in capsys.readouterr().err
+
+
+def test_flush_holds_bad_meta_queued_and_removes_orphan(env, capsys):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    did = "a" * 16
+    pd.append_ledger(did, "demo-app", "sess-1", "queued",
+                     {"content_hash": "a" * 64, "base": "b",
+                      "type": "review-fix"})
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    bad = qdir / f"{did}.json"
+    bad.write_text(json.dumps({"dispatch_id": did}), encoding="utf-8")
+    assert pd.main(["flush"]) == 1
+    assert bad.exists()
+    assert "held" in capsys.readouterr().err
+    bad.unlink()
+    orphan = qdir / f"{'b' * 16}.json"
+    orphan.write_text(json.dumps({"dispatch_id": "b" * 16}),
+                      encoding="utf-8")
+    assert pd.main(["flush"]) == 0
+    assert not orphan.exists()
+
+
+def test_flush_cancels_when_goal_marker_has_own_and_other_ids(env):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    content_hash = "a" * 64
+    goal_path = "/tmp/real-goal.md"
+    other = "c" * 16
+    first = (f"/goal Read {goal_path} and complete the work exactly as "
+             "instructed there.")
+    env["fake"].messages["sess-1"].append(_msg(
+        "user", f"{first}\n[pi-dispatch-report] id:{'a' * 16} id:{other}\n"
+                f"(hash:{content_hash[:12]})"))
+    pd.append_ledger("a" * 16, "demo-app", "sess-1", "abandoned",
+                     {"content_hash": content_hash, "base": "b",
+                      "type": "spec-impl", "mode": "goal",
+                      "goal_path": goal_path})
+    did = "b" * 16
+    pd.queue_package(did, "demo-app", {"session": "sess-1"}, "spec-impl",
+                     "b", content_hash,
+                     pd.build_goal_message(did, goal_path, content_hash, "b"),
+                     "max_active",
+                     {"mode": "goal", "goal_path": goal_path})
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "cancelled"
+
+
+@pytest.mark.parametrize("header", [
+    "type:wrong project:demo-app base:b hash:{h} id:{did}",
+    "type:review-fix project:demo-app hash:{h} id:{did}",
+    "type:review-fix project:demo-app base:b hash:{h} hash:{h} id:{did}",
+])
+def test_flush_cancels_when_normal_header_fields_ambiguous(env, header):
+    env["fake"].statuses["sess-1"] = _idle_status()
+    content_hash = "a" * 64
+    other = "c" * 16
+    h = content_hash[:12]
+    first = f"[pi-dispatch] id:{other} " + header.format(h=h, did="a" * 16)
+    env["fake"].messages["sess-1"].append(_msg("user", first + "\n---\nbody\n"))
+    pd.append_ledger(other, "demo-app", "sess-1", "abandoned",
+                     {"content_hash": content_hash, "base": "b",
+                      "type": "review-fix"})
+    did = "b" * 16
+    pd.queue_package(did, "demo-app", {"session": "sess-1"}, "review-fix",
+                     "b", content_hash,
+                     pd.build_package(did, "review-fix", "demo-app", "b",
+                                      content_hash, "body"), "max_active")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "cancelled"
+
+
+def test_parse_report_internal_line_own_and_other_rejected():
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    real = (f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+            f"note id:{did} id:{other}\ncommits: abc\n")
+    bare = (f"[pi-dispatch-report]\nid:{did}\nstatus: done\n"
+            f"note id:{did} id:{other}\ncommits: abc\n")
+    lit = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+           f"note id:{did} id:{other}\\ncommits: abc")
+    assert pd.parse_report(real, did) is None
+    assert pd.parse_report(bare, did) is None
+    assert pd.parse_report(lit, did) is None
+
+
+def test_collect_no_targets_still_surfaces_marker_error(env, capsys):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / "a.json.failed").write_text("{not json", encoding="utf-8")
+    assert pd.main(["collect"]) == 1
+    assert "unreadable quarantine marker" in capsys.readouterr().err
+
+
+def test_watch_surfaces_quarantine_error_without_queue(env, capsys):
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    (qdir / "a.json.failed").write_text("{not json", encoding="utf-8")
+    assert pd.main(["watch"]) == 1
+    out = capsys.readouterr().out
+    line = [l for l in out.splitlines() if l.startswith("{")][-1]
+    data = json.loads(line)
+    assert any(e["stage"] == "quarantine" for e in data["errors"])
+
+
+def test_collect_cleans_stale_quarantine_marker(env, capsys):
+    did = "a" * 16
+    pd.append_ledger(did, "demo-app", "sess-1", "cancelled", {})
+    qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
+    failed = qdir / f"{did}.json.failed"
+    failed.write_text(json.dumps({"dispatch_id": did,
+                                  "recover_event": "sent"}), encoding="utf-8")
+    assert pd.main(["collect"]) == 0
+    assert not failed.exists()
+
+
+def test_watch_initial_missing_ledger_does_not_replay_history(env, capsys):
+    assert not (env["tmp"] / "ledger.jsonl").exists()
+    assert pd.main(["watch"]) == 0
+    capsys.readouterr()
+    did = "a" * 16
+    pd.append_ledger(did, "demo-app", "sess-1", "cancelled", {})
+    assert pd.main(["watch"]) == 0
+    out = capsys.readouterr().out
+    line = [l for l in out.splitlines() if l.startswith("{")][-1]
+    data = json.loads(line)
+    assert data["transitions"] == []
+    state = json.loads((env["tmp"] / "watch_state.json").read_text())
+    assert did in state["notified"]
+    assert state.get("seed_pending") is False

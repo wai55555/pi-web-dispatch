@@ -138,50 +138,48 @@ Report contract: ...
 - Bodies containing secret-like patterns (common token/key shapes) are
   rejected before sending. Credentials do not belong in packages.
 
-Parser boundaries: ownership is decided by the first id token in the
-block's marker/header region (the marker line including after field values,
-preceding header lines, a dedicated id-only header line, or an attached
-closing marker, case-insensitive and in literal-newline form). An id token naming another dispatch anywhere on the marker line (before or
-after the marker), on any preceding header line, on an internal dedicated
-line, or on the closing marker overrides any own id anywhere in the block; prose-prefixed marker
-lines without an id token still work. A `goal_complete` fallback to
-`done` is used only when all id tokens in the summary are the target id. A block whose
-marker line or preceding header first id token names another dispatch id is
-not claimed by a later own-id header. For own-id validation, marker-line and
-dedicated-header ids must be in structured header form (allowed wrappers
-`*`, `_`, `#`, `!`, parentheses, optional `Report`, or status-first
-`status: <value> id:<id>`); arbitrary prose notes such as
-`status: done note id:<own>` do not validate. For non-field block lines,
-another id token still blocks the block while an own id mention does not
-validate it (asymmetric by design). Literal-newline forms split dedicated
-prefixed lines (`#`, `**Report**`, `(Report)`, `(id:...)`) the same way as
-real-newline forms, and the `Report` prefix is singular. Line-start markers with id-like tokens
-are recognized as block boundaries even when the id token has an invalid
-suffix (so following fields do not leak into a previous report).
+Parser boundaries (precise ownership rules): an id token naming another
+dispatch anywhere on the marker line (before or after the marker) blocks the
+block regardless of any own id elsewhere. A preceding-id lookup scans only
+the up to 5 lines immediately before the marker line; any other-id token on
+those lines blocks, a dedicated own-id line validates the block, and an own
+id mention in prose does not validate it. Internal non-field lines (prose,
+continuation lines, dedicated header lines) are all scanned: any other-id
+token blocks the block, a dedicated own-id line validates it, and an own-id
+mention in prose does not validate it. Field lines are intentionally not
+scanned for ownership (so an other id inside a commits/status value is
+ignored, while the same mention on a non-field line blocks; asymmetric by
+design). A closing marker line with any other-id token blocks the block;
+otherwise its own id may validate the preceding block, and additional pure
+closing markers after a valid report are ignored. Own-id validation accepts
+allowed wrappers (`*`, `_`, `#`, `!`, parentheses, singular `Report`,
+status-first `status: <value> id:<id>`) and literal-newline equivalents; a
+marker line with no id token (including prose prefixes such as
+`Goal complete:`) still uses inline/dedicated ids in the block. A
+`goal_complete` fallback to `done` is used only when all id tokens in the
+summary are the target id. Line-start markers with id-like tokens are
+recognized as block boundaries even when the id token has an invalid suffix.
 Trailing punctuation after an id is tolerated only when it is not followed
-by any non-space continuation, including repeated punctuation such as
-`!!` before whitespace/end; `.0`/`/0`/`:0`, `#note`, `!x`, `..x`, and
-hyphen/alphanumeric continuations are rejected. Marker header ids may be
-prefixed by wrappers such as `Report`, `**Report**`, `(Report)`, `#`, or `!`;
-prefixed forms behave the same for opening, closing, dedicated id lines,
-status-first inline, and literal-newline reports. Status-first inline ids
-with trailing punctuation are accepted. Free-text
+by any non-space continuation, including repeated punctuation such as `!!`
+before whitespace/end; `.0`/`/0`/`:0`, `#note`, `!x`, `..x`, and
+hyphen/alphanumeric continuations are rejected. Free-text
 `unresolved`/`decisions` values consume the rest of an inline line; placing
 them before `status` in inline or literal form is not supported because a
 literal `\nstatus:` inside a free-text value is intentionally not promoted
 to a field. Literal-newline normalization is line-scoped and skips
 free-text values, but a literal `\n` before a field name inside
 `commits`/`tests` is treated as a field separator and can affect later
-fields. Status-word/closing-suffix marker lines with following fields are
+fields; literal dedicated lines with wrappers split the same way as real
+newlines. Status-word/closing-suffix marker lines with following fields are
 treated as opening markers only when no earlier valid report exists; when an
-earlier valid report exists, they act as closing markers to avoid
-overwriting it (so a second report labeled `done` after the first is treated
-as closing). Marker boundaries are recognized for line-start markers and
-legacy prose-prefixed opening markers when no earlier valid report exists;
-prose-prefixed closing markers and closing labels longer than 16 characters
-are not recognized as boundaries and may be parsed as part of the
-surrounding block. When an earlier real-newline report exists, a later
-literal-newline update is not retroactively considered.
+earlier valid report exists, they act as closing markers (so a second report
+labeled `done` after the first is treated as closing). Marker boundaries are
+recognized for line-start markers and legacy prose-prefixed opening markers
+when no earlier valid report exists; prose-prefixed closing markers and
+closing labels longer than 16 characters are not recognized as boundaries
+and may be parsed as part of the surrounding block. When an earlier
+real-newline report exists, a later literal-newline update is not
+retroactively considered.
 
 ## Send flow
 
@@ -229,11 +227,19 @@ filename matches its dispatch id, and surfaces corrupt/mismatched markers as
 errors; un-applied duplicate quarantines carry `cancelled` intent. Orphan
 queue files with no ledger record are removed without applying, including
 already-present orphans, but only when the ledger was read without errors;
-if any ledger line was corrupt/torn, orphan removal is held and reported
-with a non-zero flush exit. Recovery marker errors surface as non-zero
-collect/flush exits (and watch errors via flush), project-missing/bad-meta
-queue entries are removed with a report, and recovery helper validation
-prevents deleting unrelated queue files. `flush` and
+if any ledger line was corrupt/torn, all flush processing (sending, queue
+deletion, recovery) is held and reported with a non-zero flush exit.
+Recovery marker errors surface as non-zero collect/flush exits even when
+there are no collect targets (watch also surfaces recovery errors in its
+JSON errors), stale valid markers for settled/absent dispatch records are
+cleaned without error, and recovery helper validation prevents deleting
+unrelated queue files. Missing-project/bad-meta/package-mismatch queue entries are
+held with an error (non-zero flush exit) when the ledger state is still
+queued, and removed as true orphans when no queued ledger record exists;
+unparseable invalid-JSON queue files are removed with an error. Quoted goal markers do not match an
+already-present package; when the same hash is present but its owner id is
+missing/ambiguous/duplicated, the queued send is cancelled (not sent) to
+avoid double execution. `flush` and
 `send` share the same reentrant send lock around preflight/delivery, so
 `max_active` is respected across them; `--wait` temporarily releases that
 lock while waiting (including nested `--save-first` waits), and a
@@ -281,12 +287,22 @@ whitespace and `hash:`, `--wait`/`--save-wait` must be non-negative, and
 registry/project shapes plus existing session ids are validated. Watch uses
 a short 60-second throttle for no-activity and statuses/entry-error deferred
 collections, catches lock-setup failures in `run_cycle` without raising,
-enforces a per-cycle 300-second total hook budget (default subprocess
-hooks are capped to the remaining budget and remaining transitions are
-deferred to the next cycle), best-effort fsyncs watch state temp file and
-directory without failing the save, retains `notified` entries even when a
-dispatch is temporarily absent from a snapshot, and records quarantined
-`.failed` markers even when rename falls back; if marker creation fails, the queue file is invalidated instead
+and reports a locked-skip with a `warning` field. Hook processing enforces
+a per-cycle 300-second total budget: default subprocess hooks are capped to
+the remaining budget (spawn time and post-timeout kill/drain of up to about
+5 seconds can slightly exceed the nominal budget), failed/deferred
+transitions are rotated to the front of the next cycle and persisted in
+`hook_deferred` so later transitions are not starved, and a watch-state save
+failure after a successful hook stops the remaining hooks for that cycle.
+State writes use best-effort fsync of the temp file and directory without
+failing the save. `notified` entries are retained even when a dispatch is
+temporarily absent from a snapshot; this means the state grows with
+dispatch history and is rewritten/fsynced per successful hook, an accepted
+at-least-once tradeoff (pruning can replay notifications after temporary
+ledger loss). Initial seeding is deferred with `seed_pending` when the
+ledger file is temporarily absent, and completed once the ledger returns so
+terminal history is not replayed. Quarantined `.failed` markers are
+recorded even when rename falls back; if marker creation fails, the queue file is invalidated instead
 of unlinked so it cannot be settled as queue-lost.
 
 ## State machine and ledger
