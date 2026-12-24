@@ -171,7 +171,9 @@ next marker after free-text starts a separate block (the guard stops there)
 and the leading free-text value is trimmed before that marker, preserving
 intermediate literal continuation segments. The supported prefix is at most
 200 characters; a longer prefixed next block is rejected rather than
-promoting its fields into the current report. Prose
+promoting its fields into the current report. A mixed literal next marker
+followed by real field lines is rejected, while a marker mention inside
+free-text that is not a next-block boundary is preserved. Prose
 outside the selected block and other ids in a tail free-text value do not
 invalidate an otherwise valid literal report. A
 closing marker line with any other-id token blocks the block; otherwise its
@@ -246,10 +248,11 @@ the apply/queue operation vanishes, empties, or is recreated as a different
 file by append time, the append is refused (including the flush
 `expected_states` path and collect reconciliation, where a vanished dispatch
 record is always an error rather than "already settled") rather than silently
-starting a new ledger or losing another dispatch's records. Send captures a
-ledger inode/content-prefix snapshot at the initial gate; concurrent appends
-on the same ledger are allowed while deletion/recreation/truncation is
-detected. Flush also holds a queue entry whose ledger record disappeared at
+starting a new ledger or losing another dispatch's records. Send captures the gate-time history flag and a ledger
+inode/content-prefix snapshot; if history existed but the snapshot is missing
+or unreadable, send refuses before apply. Concurrent appends on the same
+ledger are allowed while deletion/recreation/truncation is detected (the
+snapshot is taken atomically from one file descriptor). Flush also holds a queue entry whose ledger record disappeared at
 the immediate pre-send re-read. The send history baseline is captured at the
 initial ledger gate (not only at the deliver/queue entry), and an uncertain
 capture failure is treated as history. If the ledger is absent/empty at the
@@ -267,11 +270,16 @@ writer locks (send/flush/watch/ledger/seq/session/device-id/registry) share
 the same nonblocking no-follow open + regular-file/inode verification helper,
 so FIFO, symlink, or replaced lock paths surface as one unified lock error
 (never a traceback or a false lock acquisition). A suspended send lock closes
-its old descriptor before reopening, a reacquire failure resets the depth/state,
-and nested commands during suspension acquire a real temporary lock. On
+its old descriptor before reopening, nested suspension preserves the outer
+depth, a reacquire failure resets the depth/state, and nested commands during
+suspension acquire a real temporary lock. Writer/send locks verify the path
+inode again on exit; replacement during a long hold raises a lock error, and
+save-first aborts when collect returns non-zero. On
 lock busy/open failure it re-lists the queue and returns cleanly if it has
-become empty; generic scan failures also include the current queue count.
-Queue listing errors are reported separately. `collect` continues
+become empty; generic scan failures include the current queue count and are not
+misattributed as lock busy; if a re-list shows the queue became empty the
+scan returns clean (accepted empty-queue suppression). Queue listing errors
+are reported separately. `collect` continues
 sent/unknown collection when queue listing fails and reports the queue error
 at the end. Orphan queue files are surfaced by collect/watch/status rather
 than silently idling; watch still attempts flush when queue files exist even
@@ -413,7 +421,12 @@ errors; stale markers are cleaned only when the ledger exists, has no read error
 and still has a record for the dispatch; a marker whose ledger record vanished
 is left for inspection with an error instead of being silently unlinked.
 Stale markers are checked before `recover_event` validation so an
-invalid-event stale marker does not wedge recovery. While
+invalid-event stale marker does not wedge recovery. Recovery and duplicate
+cancellation appends use an operation-start snapshot; reconciliation still
+fails closed on a missing dispatch record but does not additionally verify
+the full history identity (accepted scope). A marker with no ledger record
+intentionally keeps flush fail-closed until manually inspected/removed, which
+can hold unrelated queued entries in the meantime. While
 the ledger is missing/empty/whitespace-only, flush holds all queue entries
 with a non-zero exit and performs no deletions or sends; once recovery
 reports any error, remaining queue processing is held (no orphan cleanup or

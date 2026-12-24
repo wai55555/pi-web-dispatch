@@ -170,7 +170,11 @@ def _open_lock_file(path, create=True):
 
 
 def _verify_lock_identity(lf, path):
-    st = os.fstat(lf.fileno())
+    try:
+        st = os.fstat(lf.fileno())
+    except OSError as e:
+        raise LockPathError(
+            f"could not verify lock file {path.name}: {e}") from e
     try:
         pst = os.stat(path)
     except OSError as e:
@@ -187,6 +191,20 @@ def _acquire_lock_file(path, nonblocking=False):
         fcntl.flock(lf, flags)
         _verify_lock_identity(lf, path)
         return lf
+    except BlockingIOError:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        lf.close()
+        raise
+    except OSError as e:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        lf.close()
+        raise LockPathError(f"could not lock lock file {path.name}: {e}") from e
     except Exception:
         try:
             fcntl.flock(lf, fcntl.LOCK_UN)
@@ -202,10 +220,17 @@ def _writer_lock(path, nonblocking=False):
     try:
         yield lf
     finally:
+        verify_error = None
+        try:
+            _verify_lock_identity(lf, path)
+        except LockPathError as e:
+            verify_error = e
         try:
             fcntl.flock(lf, fcntl.LOCK_UN)
         finally:
             lf.close()
+        if verify_error is not None:
+            raise verify_error
 
 
 def send_lock_present():
@@ -382,7 +407,7 @@ def scan_queue_files(states=None):
             return qfiles, [], (
                 f"{len(qfiles)} queue file(s) present but queue orphan scan "
                 f"failed: {type(e).__name__}: {e}")
-        return qfiles, [], (f"could not list queue directory: "
+        return qfiles, [], (f"queue orphan scan failed: "
                             f"{type(e).__name__}: {e}")
 
 def packages_dir():
@@ -583,15 +608,21 @@ def ledger_snapshot():
     """
     p = ledger_path()
     try:
-        if not p.exists():
-            return None
-        data = p.read_bytes()
-        if not data.strip():
-            return None
-        st = p.stat()
+        f = open(p, "rb")
+    except FileNotFoundError:
+        return None
     except OSError as e:
         raise LedgerReadError(
             f"could not read ledger: {type(e).__name__}: {e}") from e
+    try:
+        with f:
+            data = f.read()
+            st = os.fstat(f.fileno())
+    except OSError as e:
+        raise LedgerReadError(
+            f"could not read ledger: {type(e).__name__}: {e}") from e
+    if not data.strip():
+        return None
     return {"dev": st.st_dev, "ino": st.st_ino, "size": len(data),
             "sha": hashlib.sha256(data).hexdigest()}
 
@@ -1966,6 +1997,26 @@ def parse_report(text, dispatch_id):
     report = direct if direct is not None else norm_report
     if report is None:
         return None
+    norm_lines = normalized.splitlines()
+    if norm_selected is not None:
+        block_end = norm_selected + 1
+        while block_end < len(norm_lines) \
+                and not _is_report_marker_candidate(norm_lines[block_end]):
+            block_end += 1
+        for i in range(norm_selected, block_end):
+            line = norm_lines[i]
+            field_match = _REPORT_FIELD_LINE_RE.match(line)
+            if not field_match \
+                    or field_match.group(1) not in ("unresolved", "decisions"):
+                continue
+            if not re.search(
+                    r"\\n(?:(?!\\n).)*?\[pi-dispatch-report\]", line):
+                continue
+            if any(_REPORT_FIELD_LINE_RE.match(norm_lines[k])
+                   for k in range(i + 1, block_end)):
+                # A mixed literal marker + real field would promote the next
+                # block's fields into this report.
+                return None
     for key in ("unresolved", "decisions"):
         value = report.get(key)
         if isinstance(value, str):
@@ -1973,7 +2024,8 @@ def parse_report(text, dispatch_id):
                 r"\\n(?:(?!\\n).){0,200}?\[pi-dispatch-report\]", value)
             if m:
                 report[key] = value[:m.start()]
-            elif REPORT_MARKER in value and "\\n" in value:
+            elif re.search(
+                    r"\\n(?:(?!\\n).)+\[pi-dispatch-report\]", value):
                 # A literal next block beyond the supported prefix would
                 # otherwise promote its fields into this report.
                 return None
@@ -2574,6 +2626,15 @@ def _send_lock(nonblocking=False):
         try:
             _verify_lock_identity(cur, locks_dir() / "send.lock")
         except LockPathError:
+            try:
+                fcntl.flock(cur, fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                cur.close()
+            except Exception:
+                pass
+            _send_lock_state.lf = None
             _send_lock_state.depth = 0
             raise
         _send_lock_state.depth = depth + 1
@@ -2591,21 +2652,28 @@ def _send_lock(nonblocking=False):
         yield
     finally:
         cur = getattr(_send_lock_state, "lf", None)
+        verify_error = None
         if cur is not None:
+            try:
+                _verify_lock_identity(cur, locks_dir() / "send.lock")
+            except LockPathError as e:
+                verify_error = e
             try:
                 fcntl.flock(cur, fcntl.LOCK_UN)
             finally:
                 cur.close()
         _send_lock_state.lf = None
         _send_lock_state.depth = 0
+        if verify_error is not None:
+            raise verify_error
 
 
 @contextlib.contextmanager
 def _send_lock_suspended():
     lf = getattr(_send_lock_state, "lf", None)
     if lf is None:
-        _send_lock_state.depth = 0
-        _send_lock_state.lf = None
+        # Already suspended (or no lock): preserve the outer depth so the
+        # outer suspension can reacquire consistently.
         yield
         return
     fcntl.flock(lf, fcntl.LOCK_UN)
@@ -2693,13 +2761,22 @@ def _cmd_send_locked(args):
             return False
         return True
 
+    try:
+        gate_had_history = ledger_file_has_content()
+    except LedgerReadError:
+        gate_had_history = True
     if not ledger_gate():
         return 1
     try:
         send_history_snapshot = ledger_snapshot()
     except LedgerReadError:
         send_history_snapshot = None
-    send_started_with_history = send_history_snapshot is not None
+    if gate_had_history and send_history_snapshot is None:
+        print("SEND ERROR: ledger history disappeared or became unreadable "
+              "before send; refusing to apply", file=sys.stderr)
+        return 1
+    send_started_with_history = (gate_had_history
+                                 or send_history_snapshot is not None)
     states = derive_states(read_ledger())
     send_mode = "steer" if steer else ("goal" if args.goal else "normal")
     hash_marker = f"hash:{content_hash[:12]}"
@@ -2752,7 +2829,11 @@ def _cmd_send_locked(args):
             print(f"ABORT: save dispatch did not complete; /goal not sent (rc={rc})",
                   file=sys.stderr)
             return rc
-        cmd_collect(_ap.Namespace())
+        collect_rc = cmd_collect(_ap.Namespace())
+        if collect_rc != 0:
+            print(f"ABORT: collect reported errors (rc={collect_rc}); /goal "
+                  "not sent", file=sys.stderr)
+            return collect_rc
         save_hash = compute_content_hash(args.project, args.base, save_body)
         save_state = next((st for st in derive_states(read_ledger()).values()
                            if st.get("content_hash") == save_hash), None)
@@ -3261,6 +3342,7 @@ def _cancel_duplicate_queue_entry(qf, did, meta,
                                   reason="duplicate content already dispatched"):
     ok = False
     try:
+        cancel_snapshot = ledger_snapshot()
         cur = derive_states(read_ledger()).get(did, {}).get("state")
         if cur is None:
             print(f"flush: ERROR: duplicate cancellation for {did} has no "
@@ -3277,7 +3359,9 @@ def _cancel_duplicate_queue_entry(qf, did, meta,
                 {"reason": reason,
                  "content_hash": meta["content_hash"],
                  "mode": (meta.get("extra") or {}).get("mode") or "normal"},
-                expected_states=("queued",))
+                expected_states=("queued",),
+                require_history=cancel_snapshot is not None,
+                history_snapshot=cancel_snapshot)
             if not ok:
                 cur = derive_states(read_ledger()).get(did, {}).get("state")
                 ok = cur in ("cancelled", "closed", "abandoned", "steered",
@@ -3363,6 +3447,10 @@ def _recover_quarantined_dispatches():
         msg = "ledger has read errors; quarantine recovery deferred"
         print(f"warning: {msg}", file=sys.stderr)
         return [], [msg]
+    try:
+        recovery_snapshot = ledger_snapshot()
+    except LedgerReadError:
+        recovery_snapshot = None
     states = derive_states(ledger_events)
     recovered = []
     errors = []
@@ -3427,7 +3515,9 @@ def _recover_quarantined_dispatches():
         try:
             if append_ledger_if_current(
                     did, st.get("project"), st.get("session"), event,
-                    detail, expected_states=("queued",)):
+                    detail, expected_states=("queued",),
+                    require_history=recovery_snapshot is not None,
+                    history_snapshot=recovery_snapshot):
                 failed.unlink(missing_ok=True)
                 qf = failed.with_name(failed.name[:-len(".failed")])
                 try:
@@ -3904,7 +3994,8 @@ def _cmd_flush_locked_inner(args):
                         {**(meta.get("extra") or {}),
                          "content_hash": meta["content_hash"],
                          "base": meta["base"], "type": meta["type"]},
-                        expected_states=("queued",))
+                        expected_states=("queued",),
+                        history_snapshot=flush_history_snapshot)
                 except Exception as e:
                     print(f"flush: ERROR: {did} already in session but ledger "
                           f"record failed: {type(e).__name__}: {e}",

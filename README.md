@@ -272,9 +272,11 @@ lock-open/flock failures as dedicated deferred checks (writer locks also
 verify the no-follow regular-file/inode identity, including watch.lock), and re-lists the queue
 on lock failure so an emptied queue returns cleanly. `send` rechecks ledger
 errors just before queueing/applying (including after `--save-first` waits),
-captures the ledger inode/content-prefix snapshot at the initial ledger gate
-(history created and removed entirely while the gate baseline was empty is
-outside this guard), detects deletion/recreation/truncation, and checks the queue
+captures the gate-time history flag and an atomic ledger
+inode/content-prefix snapshot (history created and removed entirely while the
+gate baseline was empty is outside this guard); if history existed but the
+snapshot is missing/unreadable send refuses before apply, and deletion/
+recreation/truncation is detected, and checks the queue
 ledger append under the ledger lock, so a ledger corrupted during apply or
 append cannot be extended with a successful-looking record; if a previously
 populated ledger vanishes during the operation, the record is refused

@@ -200,7 +200,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   watch.lock uses the common no-follow inode-verified helper, suspended/nested
   send-lock state is consistent, quarantine markers without records are kept
   with errors, and duplicate cancellation no longer deletes record-less
-  queues. Parser ownership rules: any other-dispatch id token on the marker
+  queues. Gate-time history is retained when snapshot capture fails (send
+  refuses), flush already-in-session/recovery/cancel appends carry snapshots,
+  mixed literal-free-text + real-field forms are rejected while marker
+  mentions in free text are preserved, writer flock errors are unified,
+  nested suspension preserves depth, locks are re-verified on exit, save-first
+  aborts on collect errors, and hook drain failure is noted. Parser ownership rules: any other-dispatch id token on the marker
   line, in the bounded preceding region (up to 5 lines), on internal
   non-field lines, or on the closing marker blocks the block; field-line
   values remain ignored (documented asymmetry); literal prefixed dedicated

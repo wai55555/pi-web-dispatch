@@ -5976,7 +5976,8 @@ def test_save_first_wait_ledger_corruption_gate(env, capsys, monkeypatch):
     monkeypatch.setattr(pd, "wait_for_reply", fake_wait)
     assert pd.main(goal_args(env["body"]) + ["--save-first"]) == 1
     assert env["fake"].apply_count == 1
-    assert "refusing to send" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "collect reported errors" in err or "refusing to send" in err
 
 
 def test_watch_orphan_flush_recovers_next_cycle(env, capsys):
@@ -6461,12 +6462,13 @@ def test_scan_flock_nonblocking_oserror_is_dedicated(env, monkeypatch):
 def test_scan_held_lock_replacement_detected(env):
     qdir = pd.queue_dir(); qdir.mkdir(parents=True, exist_ok=True)
     (qdir / f"{'a' * 16}.json").write_text("{}", encoding="utf-8")
-    with pd._send_lock():
-        lock_path = pd.locks_dir() / "send.lock"
-        lock_path.unlink()
-        lock_path.write_text("replacement", encoding="utf-8")
-        qfiles, orphans, error = pd.scan_queue_files({})
-    assert "replaced while locked" in error
+    with pytest.raises(pd.LockPathError):
+        with pd._send_lock():
+            lock_path = pd.locks_dir() / "send.lock"
+            lock_path.unlink()
+            lock_path.write_text("replacement", encoding="utf-8")
+            qfiles, orphans, error = pd.scan_queue_files({})
+            assert "replaced while locked" in error
 
 
 def test_lock_symlink_rejected(env):
@@ -6523,6 +6525,116 @@ def test_on_terminal_kill_and_killpg_both_fail_surfaces_note(tmp_path,
     monkeypatch.setattr(pw.os, "killpg",
                         lambda *a, **kw: (_ for _ in ()).throw(
                             OSError("killpg denied")))
+    with pytest.raises(subprocess.TimeoutExpired) as exc:
+        pw._run_on_terminal("hook", "{}")
+    assert "could not be killed or reaped" in (exc.value.stderr or "")
+
+
+@pytest.mark.parametrize("mode", ["missing", "error"])
+def test_send_gate_snapshot_loss_fails_closed(env, capsys, monkeypatch, mode):
+    pd.append_ledger("z" * 16, "demo-app", "sess-1", "cancelled", {})
+    def bad_snapshot():
+        (env["tmp"] / "ledger.jsonl").unlink(missing_ok=True)
+        if mode == "error":
+            raise pd.LedgerReadError("snapshot read failed")
+        return None
+    monkeypatch.setattr(pd, "ledger_snapshot", bad_snapshot)
+    assert pd.main(send_args(env["body"])) == 1
+    assert env["fake"].apply_count == 0
+    assert "history disappeared" in capsys.readouterr().err
+
+
+def test_flush_already_in_session_first_append_uses_snapshot(env, monkeypatch,
+                                                             capsys):
+    did = "a" * 16
+    pd.queue_package(did, "demo-app", {"session": "sess-1"}, "review-fix",
+                     "b", "a" * 64,
+                     pd.build_package(did, "review-fix", "demo-app", "b",
+                                      "a" * 64, "body"), "max_active")
+    env["fake"].statuses["sess-1"] = _idle_status()
+    env["fake"].messages["sess-1"].append(
+        _msg("user", pd.build_package(did, "review-fix", "demo-app", "b",
+                                      "a" * 64, "body")))
+    real = pd.append_ledger_if_current
+    calls = {"n": 0}
+    def replace_then_append(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            (env["tmp"] / "ledger.jsonl").unlink()
+            pd.append_ledger(did, "demo-app", "sess-1", "queued",
+                             {"content_hash": "a" * 64, "base": "b",
+                              "type": "review-fix"})
+        return real(*a, **kw)
+    monkeypatch.setattr(pd, "append_ledger_if_current",
+                        replace_then_append)
+    assert pd.main(["flush"]) == 1
+    assert (pd.queue_dir() / f"{did}.json.failed").exists()
+    assert "ERROR" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("field", ["decisions", "unresolved"])
+def test_parse_report_mixed_literal_free_text_real_field_rejected(field):
+    did = "0123456789abcdef"
+    other = "fedcba9876543210"
+    for prefix in ("", "A" * 150 + " ", "**", "Done: "):
+        text = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                f"{field}: x\\n{prefix}[pi-dispatch-report] id:{other}\n"
+                "status: blocked\ncommits: evil")
+        assert pd.parse_report(text, did) is None
+        reverse = (f"[pi-dispatch-report] id:{other}\\nstatus: blocked\n"
+                   f"[pi-dispatch-report] id:{did}\\nstatus: done\\n"
+                   f"{field}: x\\n{prefix}[pi-dispatch-report] id:{other}\n"
+                   "commits: evil")
+        rep = pd.parse_report(reverse, did)
+        if prefix in ("", "A" * 150 + " "):
+            assert rep is None or rep.get("status") == "done"
+
+
+def test_parse_report_marker_mention_in_free_text_allowed():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did}\\nstatus: done\\ndecisions: "
+            "see [pi-dispatch-report] format\\nsecond line")
+    rep = pd.parse_report(text, did)
+    assert rep is not None and rep["status"] == "done"
+
+
+def test_writer_flock_nonblocking_oserror_unified(env, monkeypatch):
+    locks = pd.locks_dir(); locks.mkdir(parents=True, exist_ok=True)
+    path = locks / "unit.lock"
+    path.write_text("", encoding="utf-8")
+    monkeypatch.setattr(pd.fcntl, "flock",
+                        lambda *a, **kw: (_ for _ in ()).throw(
+                            OSError("EINVAL")))
+    with pytest.raises(pd.LockPathError):
+        pd._acquire_lock_file(path)
+
+
+def test_nested_suspension_preserves_outer_depth(env):
+    with pd._send_lock():
+        depth = pd._send_lock_state.depth
+        with pd._send_lock_suspended():
+            with pd._send_lock_suspended():
+                assert pd._send_lock_state.depth == depth
+        assert pd._send_lock_state.depth == depth
+        assert pd._send_lock_state.lf is not None
+
+
+def test_hook_drain_failure_adds_note(tmp_path, monkeypatch):
+    import subprocess
+    from pi_web_dispatch import watch as pw
+    calls = {"n": 0}
+    class FakeProc:
+        pid = 123
+        args = "hook"
+        def communicate(self, input=None, timeout=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise subprocess.TimeoutExpired("hook", timeout)
+            raise subprocess.TimeoutExpired("hook", timeout)
+        def kill(self):
+            return None
+    monkeypatch.setattr(pw.subprocess, "Popen", lambda *a, **kw: FakeProc())
+    monkeypatch.setattr(pw.os, "killpg", lambda *a, **kw: None)
     with pytest.raises(subprocess.TimeoutExpired) as exc:
         pw._run_on_terminal("hook", "{}")
     assert "could not be killed or reaped" in (exc.value.stderr or "")

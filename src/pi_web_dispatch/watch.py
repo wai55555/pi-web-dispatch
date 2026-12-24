@@ -257,11 +257,13 @@ def _run_on_terminal(cmd, payload, timeout=None):
                 proc.kill()
             except Exception:
                 kill_failed = True
+        drain_failed = False
         try:
             out, err = proc.communicate(timeout=5)
         except Exception:
             out, err = "", ""
-        if kill_failed:
+            drain_failed = True
+        if kill_failed or drain_failed:
             note = ("hook process could not be killed or reaped; it may "
                     "still be running")
             err = (err + "\n" + note) if err else note
