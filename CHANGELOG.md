@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Dispatch packages now put the body first: the fixed `[pi-dispatch]`
+  header and `---` separators are gone, and only the report template
+  plus a `(hash:...)` marker remain at the end. Steer messages likewise
+  lead with the correction instruction and carry the
+  `[pi-dispatch-steer]` marker at the end. Collection and the
+  idempotency check read the trailing id/hash, so old-format packages
+  already in a session still collect the same way.
+
+### Fixed
+
+- A steer correction now tells the agent to file the final report
+  under the original dispatch id, and collect recovers a report filed
+  under the steer id anyway, closing the original as replied with
+  `via_steer_id` recorded instead of abandoning finished work after
+  the grace period.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added

@@ -289,10 +289,9 @@ failure, bad queue/registry entries, failed hooks) appear in the JSON
 ### `/goal` mode
 
 Prerequisite: the pi-goal extension must be installed for the target
-session. A normal package cannot start a goal — its `[pi-dispatch]` header
-means `/goal` is not at the start of the message and the extension never
-fires (a body starting with `/goal` in a normal dispatch is therefore
-rejected as a validation error).
+session. A normal package puts the body first, so a body starting with
+`/goal` would fire the extension unintentionally; such a body in a
+normal dispatch is therefore rejected as a validation error.
 
 ```sh
 pi-web-dispatch send --project demo-app --type spec-impl \
