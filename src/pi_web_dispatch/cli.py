@@ -2181,36 +2181,74 @@ def find_report(msgs, dispatch_id):
     return report
 
 
-STEER_HEADER_RE = re.compile(r"\[pi-dispatch-steer\] id[:=]([0-9a-f]{16})")
+STEER_HEADER_RE = re.compile(r"\[pi-dispatch-steer\] id[:=]([A-Za-z0-9_-]+)")
+
+
+def _steer_message_id(text):
+    """Steer id for an actual steer message, using anchored lines only."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return None
+    stripped = text.lstrip()
+    if stripped.startswith("[pi-dispatch-steer]"):
+        m = STEER_HEADER_RE.search(lines[0])
+        return m.group(1) if m else None
+    if stripped.startswith("[steer correction]") \
+            and lines[-1].startswith("[pi-dispatch-steer]"):
+        m = STEER_HEADER_RE.search(lines[-1])
+        return m.group(1) if m else None
+    return None
+
+
+def _message_dispatch_identity(text):
+    """Best-effort dispatch id carried by a user package message."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return None
+    if lines[0].startswith("[pi-dispatch] "):
+        m = re.search(r"(?:^|\s)id[:=]([A-Za-z0-9_-]+)", lines[0])
+        return m.group(1) if m else None
+    m = re.search(r"\(hash:([0-9a-f]{12})\)\s*$", text)
+    if m:
+        ident = _trailing_identity_id(text, m.group(1))
+        return ident if ident else None
+    return None
 
 
 def find_steer_report(msgs, dispatch_id):
-    """Recover a report filed under a steer id instead of the original.
+    """Recover a report filed under a steer id owned by this dispatch.
 
-    A steer correction after the original dispatch makes the following
-    report cover the original work plus the correction; if that report
-    quotes the steer id, the original would otherwise stay sent and be
-    abandoned after the grace period. Returns (report, steer_id) or
-    None. Steers before the original and reports before the steer are
-    ignored.
+    A steer correction applies only to the latest dispatch before it. If a
+    different dispatch package appears before the steer, the original
+    dispatch must not claim that steer/report. Quoted steer markers in body
+    text are not steer messages, and a reply is considered only before the
+    next user turn. Returns (report, steer_id) or None.
     """
     idx = _dispatch_message_index(msgs, dispatch_id)
     if idx is None:
         return None
+    owner = dispatch_id
     found = None
     for i in range(idx + 1, len(msgs)):
         m = msgs[i]
         if m.get("role") != "user":
             continue
-        sm = STEER_HEADER_RE.search(message_text(m))
-        if not sm:
+        text = message_text(m)
+        steer_id = _steer_message_id(text)
+        if steer_id is not None:
+            if owner != dispatch_id:
+                continue
+            for later in msgs[i + 1:]:
+                if later.get("role") == "user":
+                    break
+                if later.get("role") in ("assistant", "toolResult"):
+                    report = parse_report(message_text(later), steer_id)
+                    if report:
+                        found = (report, steer_id)
             continue
-        steer_id = sm.group(1)
-        for later in msgs[i + 1:]:
-            if later.get("role") in ("assistant", "toolResult"):
-                report = parse_report(message_text(later), steer_id)
-                if report:
-                    found = (report, steer_id)
+        other = _message_dispatch_identity(text)
+        if other is not None:
+            owner = other
     return found
 
 
@@ -2287,13 +2325,10 @@ def _is_goal_injection(msg, dispatch_id, goal_id):
 
 
 def _is_steer_message(msg):
-    """True for a steer correction message (not a later user turn)."""
+    """True for an actual steer correction message, not a quoted marker."""
     if msg.get("role") != "user":
         return False
-    text = message_text(msg)
-    return (text.lstrip().startswith(("[pi-dispatch-steer]",
-                                      "[steer correction]"))
-            or STEER_HEADER_RE.search(text) is not None)
+    return _steer_message_id(message_text(msg)) is not None
 
 
 def _session_idle(status_entry, status_absent=False):
@@ -3356,12 +3391,15 @@ def _trailing_identity_id(text, hash12):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines or lines[-1] != f"(hash:{hash12})":
         return None
-    ids = []
-    for line in lines:
-        if line.startswith("[pi-dispatch-report]"):
-            ids.extend(re.findall(
-                r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
-                line, re.IGNORECASE))
+    markers = [i for i, line in enumerate(lines[:-1])
+               if line.startswith("[pi-dispatch-report]")]
+    if not markers:
+        return None
+    # Only the final template block immediately before the hash belongs to
+    # this package; report templates quoted earlier in the body do not.
+    ids = re.findall(
+        r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
+        lines[markers[-1]], re.IGNORECASE)
     if not ids:
         return None
     unique = set(ids)

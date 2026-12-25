@@ -5260,3 +5260,59 @@ def test_parse_report_marker_mention_in_free_text_allowed():
             "see [pi-dispatch-report] format\nunresolved: none")
     rep = pd.parse_report(text, did)
     assert rep is not None and rep["unresolved"] == "none"
+
+
+def test_quoted_report_template_queue_flush_matches_metadata(env):
+    did = "a" * 16
+    other = "b" * 16
+    content_hash = "a" * 64
+    body = ("Work description.\n\n"
+            f"[pi-dispatch-report] id:{other}\nstatus: done\n"
+            "commits: old\ntests: old")
+    package = pd.build_package(did, "review-fix", "demo-app", "b",
+                               content_hash, body)
+    meta = {"dispatch_id": did, "project": "demo-app", "session": "sess-1",
+            "type": "review-fix", "base": "b", "content_hash": content_hash,
+            "extra": {}}
+    assert pd._package_matches_meta(package, meta) is True
+    assert pd._session_message_matches_package(package, meta) is True
+    assert pd._session_message_matching_id(package, meta) == did
+    env["fake"].statuses["sess-1"] = _idle_status()
+    pd.queue_package(did, "demo-app", {"session": "sess-1"}, "review-fix",
+                     "b", content_hash, package, "max_active")
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 1
+
+
+def test_steer_report_closes_only_latest_dispatch(env):
+    d1, d2, steer_id = "1" * 16, "2" * 16, "3" * 16
+    for did, h in ((d1, "1" * 64), (d2, "2" * 64)):
+        pd.append_ledger(did, "demo-app", "sess-1", "sent",
+                         {"content_hash": h, "base": "b",
+                          "type": "review-fix"})
+    env["fake"].messages["sess-1"] = [
+        _msg("user", pd.build_package(d1, "review-fix", "demo-app", "b",
+                                      "1" * 64, "first")),
+        _msg("user", pd.build_package(d2, "review-fix", "demo-app", "b",
+                                      "2" * 64, "second")),
+        _msg("user", pd.build_steer_message(steer_id, "demo-app",
+                                            "3" * 64, "correction")),
+        _msg("assistant", _report_text_for(steer_id)),
+    ]
+    env["fake"].statuses["sess-1"] = _idle_status(time.time())
+    assert pd.main(["collect"]) == 0
+    states = pd.derive_states(pd.read_ledger())
+    assert states[d2]["state"] == "replied"
+    assert states[d1]["state"] != "replied"
+
+
+def test_quoted_steer_marker_is_not_a_steer_message():
+    d1, steer_id = "4" * 16, "5" * 16
+    quoted = _msg("user", "normal package body\n"
+                          f"[pi-dispatch-steer] id:{steer_id}")
+    assert pd._is_steer_message(quoted) is False
+    msgs = [_msg("user", pd.build_package(d1, "review-fix", "demo-app", "b",
+                                          "4" * 64, "first")),
+            quoted,
+            _msg("assistant", _report_text_for(steer_id))]
+    assert pd.find_steer_report(msgs, d1) is None
