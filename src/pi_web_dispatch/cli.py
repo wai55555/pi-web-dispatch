@@ -855,12 +855,12 @@ SECRET_PATTERNS = [
 ]
 
 REPORT_BLOCK_SPEC = """\
-  [pi-dispatch-report] id:{dispatch_id}
-  status: <exactly one of done|partial|blocked>
-  commits: <sha, ...> | none
-  tests: <summary of tests run and their results> | not-run
-  decisions: <finding-id>=adopted | <finding-id>=rejected:<reason>, separated by ; | none
-  unresolved: <remaining items, separated by ;> | none"""
+[pi-dispatch-report] id:{dispatch_id}
+status: <exactly one of done|partial|blocked>
+commits: <sha, ...> | none
+tests: <summary of tests run and their results> | not-run
+decisions: <finding-id>=adopted | <finding-id>=rejected:<reason>, separated by ; | none
+unresolved: <remaining items, separated by ;> | none"""
 
 
 class ConfigError(Exception):
@@ -911,29 +911,33 @@ def validate_body(body, dtype, allowed_types):
 
 
 def build_package(dispatch_id, dtype, project, base, content_hash, body):
-    """Assemble the fixed structure: header + body + report-contract footer."""
-    header = (f"[pi-dispatch] id:{dispatch_id} type:{dtype} project:{project} "
-              f"base:{base} hash:{content_hash[:12]}")
-    footer = (
-        "Report contract: the final report must include status "
-        "(done/partial/blocked), commits, test results, and unresolved items, "
-        "and must quote this id at the top.\n"
-        "The final report must end with the following structured block:\n"
-        + REPORT_BLOCK_SPEC.format(dispatch_id=dispatch_id)
-    )
-    return f"{header}\n---\n{body.rstrip()}\n---\n{footer}\n"
+    """Body first; only the report template and hash marker at the end.
+
+    A fixed header occupies the most effective position (the head) while
+    carrying nothing the model can act on, so it is omitted. The id stays
+    in the report template and the hash in the trailing marker, keeping
+    collection and the idempotency check unchanged. dtype/project/base
+    are ledger-recording arguments and are not put in the package.
+    """
+    return (f"{body.rstrip()}\n\n"
+            "End the final report with the following block:\n"
+            + REPORT_BLOCK_SPEC.format(dispatch_id=dispatch_id)
+            + f"\n(hash:{content_hash[:12]})\n")
 
 
 def build_steer_message(dispatch_id, project, content_hash, body):
-    """Interruption/correction message. No report contract: the correction
-    is absorbed into the running turn's final report."""
-    return (f"[pi-dispatch-steer] id:{dispatch_id} project:{project} "
-            f"hash:{content_hash[:12]}\n"
-            "[steer correction] This instruction corrects work in progress. "
+    """Interruption/correction message: instruction first, marker last.
+
+    The [pi-dispatch-steer] id is kept for find_steer_report matching.
+    """
+    return ("[steer correction] This instruction corrects work in progress. "
             "It takes priority over the current work; switch immediately "
-            "where they conflict. No structured report is needed for this "
-            "message itself.\n---\n"
-            + body.rstrip() + "\n")
+            "where they conflict. In the final report's structured block, "
+            "use the id of the original dispatch being corrected, not "
+            "this steer message's id.\n"
+            + body.rstrip()
+            + f"\n[pi-dispatch-steer] id:{dispatch_id} "
+              f"(hash:{content_hash[:12]})\n")
 
 
 def validate_goal_path(goal_path):
@@ -2177,6 +2181,77 @@ def find_report(msgs, dispatch_id):
     return report
 
 
+STEER_HEADER_RE = re.compile(r"\[pi-dispatch-steer\] id[:=]([A-Za-z0-9_-]+)")
+
+
+def _steer_message_id(text):
+    """Steer id for an actual steer message, using anchored lines only."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return None
+    stripped = text.lstrip()
+    if stripped.startswith("[pi-dispatch-steer]"):
+        m = STEER_HEADER_RE.search(lines[0])
+        return m.group(1) if m else None
+    if stripped.startswith("[steer correction]") \
+            and lines[-1].startswith("[pi-dispatch-steer]"):
+        m = STEER_HEADER_RE.search(lines[-1])
+        return m.group(1) if m else None
+    return None
+
+
+def _message_dispatch_identity(text):
+    """Best-effort dispatch id carried by a user package message."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return None
+    if lines[0].startswith("[pi-dispatch] "):
+        m = re.search(r"(?:^|\s)id[:=]([A-Za-z0-9_-]+)", lines[0])
+        return m.group(1) if m else None
+    m = re.search(r"\(hash:([0-9a-f]{12})\)\s*$", text)
+    if m:
+        ident = _trailing_identity_id(text, m.group(1))
+        return ident if ident else None
+    return None
+
+
+def find_steer_report(msgs, dispatch_id):
+    """Recover a report filed under a steer id owned by this dispatch.
+
+    A steer correction applies only to the latest dispatch before it. If a
+    different dispatch package appears before the steer, the original
+    dispatch must not claim that steer/report. Quoted steer markers in body
+    text are not steer messages, and a reply is considered only before the
+    next user turn. Returns (report, steer_id) or None.
+    """
+    idx = _dispatch_message_index(msgs, dispatch_id)
+    if idx is None:
+        return None
+    owner = dispatch_id
+    found = None
+    for i in range(idx + 1, len(msgs)):
+        m = msgs[i]
+        if m.get("role") != "user":
+            continue
+        text = message_text(m)
+        steer_id = _steer_message_id(text)
+        if steer_id is not None:
+            if owner != dispatch_id:
+                continue
+            for later in msgs[i + 1:]:
+                if later.get("role") == "user":
+                    break
+                if later.get("role") in ("assistant", "toolResult"):
+                    report = parse_report(message_text(later), steer_id)
+                    if report:
+                        found = (report, steer_id)
+            continue
+        other = _message_dispatch_identity(text)
+        if other is not None:
+            owner = other
+    return found
+
+
 def wait_for_reply(session, cwd, dispatch_id, wait_seconds):
     """For --wait: poll until a structured-block reply arrives; reply text or None."""
     deadline = time.time() + wait_seconds
@@ -2250,9 +2325,10 @@ def _is_goal_injection(msg, dispatch_id, goal_id):
 
 
 def _is_steer_message(msg):
-    """True for a steer correction message (not a later user turn)."""
-    return (msg.get("role") == "user"
-            and message_text(msg).lstrip().startswith("[pi-dispatch-steer]"))
+    """True for an actual steer correction message, not a quoted marker."""
+    if msg.get("role") != "user":
+        return False
+    return _steer_message_id(message_text(msg)) is not None
 
 
 def _session_idle(status_entry, status_absent=False):
@@ -2566,10 +2642,18 @@ def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
             return cur, decision["note"]
 
     report = find_report(msgs, did)
+    via_steer_id = None
+    if not report:
+        steer_found = find_steer_report(msgs, did)
+        if steer_found:
+            report, via_steer_id = steer_found
     if report:
+        detail = {"report": report}
+        if via_steer_id:
+            detail["via_steer_id"] = via_steer_id
         if not append_ledger_if_current(
                 did, st["project"], session, "replied",
-                {"report": report},
+                detail,
                 expected_states=("sent", "unknown")):
             return _ledger_state(did, cur), "already settled by another run"
         cur = "replied"
@@ -2578,7 +2662,7 @@ def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
         if report.get("status") == "blocked":
             if not append_ledger_if_current(
                     did, st["project"], session, "blocked",
-                    {"report": report},
+                    detail,
                     expected_states=("replied",)):
                 return _ledger_state(did, cur), "already settled by another run"
             cur = "blocked"
@@ -2776,11 +2860,11 @@ def _cmd_send_locked(args):
     if args.goal:
         validate_goal_path(args.goal_path)
     elif body.lstrip().startswith("/goal"):
-        # With the header of a normal package, /goal is not at the start of
-        # the message and the extension never fires. Use --goal instead.
+        # A normal package puts the body first, so a body starting with
+        # /goal would fire the pi-goal extension unintentionally.
         raise ValidationError(
-            "body starts with /goal; in a normal dispatch the header comes "
-            "first and /goal never fires. Use --goal --goal-path <path>")
+            "body starts with /goal; a normal dispatch puts the body first "
+            "and would fire the goal extension. Use --goal --goal-path <path>")
 
     hash_body = body + "\n--goal--\n" + args.goal_path if args.goal else body
     content_hash = compute_content_hash(args.project, args.base, hash_body)
@@ -3296,6 +3380,32 @@ def _parse_header_fields_strict(first_line):
     return fields
 
 
+def _trailing_identity_id(text, hash12):
+    """Dispatch id from a body-first package's trailing identity.
+
+    The package ends with the report template (carrying the id) and a
+    final "(hash:<hash12>)" line. Returns the id, "" when the trailing
+    identity is present but ambiguous, or None when it is absent or the
+    hash does not match.
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines or lines[-1] != f"(hash:{hash12})":
+        return None
+    markers = [i for i, line in enumerate(lines[:-1])
+               if line.startswith("[pi-dispatch-report]")]
+    if not markers:
+        return None
+    # Only the final template block immediately before the hash belongs to
+    # this package; report templates quoted earlier in the body do not.
+    ids = re.findall(
+        r"(?<![A-Za-z0-9_-])id[:=]([A-Za-z0-9_-]+)",
+        lines[markers[-1]], re.IGNORECASE)
+    if not ids:
+        return None
+    unique = set(ids)
+    return next(iter(unique)) if len(unique) == 1 else ""
+
+
 def _package_matches_meta(package_text, meta):
     did = meta["dispatch_id"]
     mode = (meta.get("extra") or {}).get("mode")
@@ -3310,7 +3420,9 @@ def _package_matches_meta(package_text, meta):
         return (_report_id_present(package_text, did)
                 and _goal_hash_present(package_text, hash12))
     if not first_line.startswith("[pi-dispatch] "):
-        return False
+        # Body-first package: identity is the trailing report-template
+        # id plus the final hash marker.
+        return _trailing_identity_id(package_text, hash12) == did
     fields = _parse_header_fields_strict(first_line)
     return (fields is not None
             and fields.get("id") == did
@@ -3335,7 +3447,7 @@ def _session_message_matches_package(text, meta):
         return (_report_id_present(text, did)
                 and _goal_hash_present(text, hash12))
     if not first_line.startswith("[pi-dispatch] "):
-        return False
+        return _trailing_identity_id(text, hash12) == did
     fields = _parse_header_fields_strict(first_line)
     return (fields is not None
             and fields.get("id") == did
@@ -3368,7 +3480,7 @@ def _session_message_matching_id(text, meta):
         unique = set(ids)
         return next(iter(unique)) if len(unique) == 1 else ""
     if not first_line.startswith("[pi-dispatch] "):
-        return None
+        return _trailing_identity_id(text, hash12)
     matches = re.findall(
         r"(?:^|\s)(id|type|project|base|hash):(\S*)", first_line)
     hashes = [value for key, value in matches if key == "hash"]
