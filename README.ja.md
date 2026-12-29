@@ -305,8 +305,11 @@ pi-web-dispatch send --project demo-app --type spec-impl \
 既存の秘密情報パターン検査を通る必要があります。登録済み workspace の
 いずれにも含まれないターゲットは検証エラー（終了コード 6、配置も送出も
 行わない）です。配置に失敗した場合は終了コード 3 で中止し、`/goal` は
-送りません。既存ファイルの内容が異なる場合は `--put-overwrite` がない
-限り中止します。短い `/goal` メッセージは開始前に manifest の各ファイルの
+送りません。配置は preflight 後に行い、未終了の put-first dispatch が
+同じターゲットパスを使用中なら PUT 前に中止します。既存ファイルが
+同一（サイズと sha256 が一致、またはサイズ一致の切り詰め読み戻し）なら
+配置済みとして扱い、内容が異なる場合は `--put-overwrite` がない限り
+中止します。短い `/goal` メッセージは開始前に manifest の各ファイルの
 sha256 とバイト数を確認するよう指示します（不一致・不在なら作業せず
 `status: blocked`）。`--put-first` は `--goal` 必須で、`--save-first`・
 `--steer` とは併用できません。台帳の detail には `manifest_path` と配置

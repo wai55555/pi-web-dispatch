@@ -17,14 +17,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dot-folder components, and use an allowed text extension; local files
   must be strict UTF-8 and pass the secret scan. Targets outside every
   registered workspace are validation errors (exit 6) with no placement;
-  placement failures abort with exit 3 and no `/goal`. Differing existing
-  files require `--put-overwrite`. The content hash includes each placed
+  placement failures abort with exit 3 and no `/goal`. An identical existing
+  file (matching size and sha256, or a truncated readback of matching size)
+  counts as already placed; differing existing files require
+  `--put-overwrite`. The content hash includes each placed
   target path and its sha256, and the ledger detail records
   `manifest_path` and the placed targets. `--save-first` remains the
   small-file fallback.
 
 ### Fixed
 
+- `--put-first` now places files only after preflight (a missing session or
+  model mismatch aborts without placing anything) and refuses before
+  placement when an unfinished (queued/sent/unknown) put-first dispatch
+  already uses any of the same target paths, so a second send cannot
+  overwrite the files or manifest that a queued first dispatch will run.
 - `collect` now prefetches messages for all sent/unknown targets with a
   thread pool of 8 workers using the tail-paging fetch, so several slow
   sessions are fetched in parallel instead of sequentially. Ledger
@@ -54,7 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no longer time out on send/dry-run. The ledger duplicate check stays
   primary and the in-session marker search is a fallback, so a marker
   older than the tail may be missed. Collect/reconcile history reads are
-  unchanged.
+  paged from the tail with the same classification semantics.
 - An `operations/apply` response whose result status is `refused`
   (deterministic non-delivery, e.g. an archived read-only session) is now
   terminalized as `abandoned` with `reason_code: refused` and the apply

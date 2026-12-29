@@ -1280,6 +1280,33 @@ def place_put_first_files(entries, manifest_path, manifest_bytes,
     return placed
 
 
+_PUT_FIRST_ACTIVE_STATES = ("queued", "sent", "unknown")
+
+
+def put_first_conflict(states, targets):
+    """Return (dispatch_id, target) when an unfinished put-first dispatch
+    already uses any of the target paths, else None.
+
+    Overwriting files that another queued or running put-first dispatch
+    still refers to would let its /goal execute this package instead.
+    """
+    wanted = {t for t in targets if isinstance(t, str)}
+    for did, st in states.items():
+        if not isinstance(st, dict) \
+                or st.get("state") not in _PUT_FIRST_ACTIVE_STATES:
+            continue
+        used = set()
+        placed = st.get("placed_targets")
+        if isinstance(placed, list):
+            used.update(t for t in placed if isinstance(t, str))
+        if isinstance(st.get("manifest_path"), str):
+            used.add(st["manifest_path"])
+        overlap = wanted & used
+        if overlap:
+            return did, sorted(overlap)[0]
+    return None
+
+
 def _read_local_text_bytes(path, label="file"):
     """Read a local put-first file as strict UTF-8 text bytes."""
     try:
@@ -3559,6 +3586,34 @@ def _cmd_send_locked(args):
         package_text = build_package(dispatch_id, args.type, args.project,
                                      args.base, content_hash, body)
 
+    put_first_placed = False
+
+    def ensure_put_first_placed():
+        nonlocal put_first_placed
+        if not put_first or args.dry_run or put_first_placed:
+            return True
+        try:
+            conflict = put_first_conflict(
+                derive_states(read_ledger()), put_placed_targets)
+        except LedgerReadError as e:
+            print(f"ERROR: put-first conflict check failed: {e}",
+                  file=sys.stderr)
+            return False
+        if conflict:
+            conflict_did, conflict_target = conflict
+            print(f"ERROR: put-first target {conflict_target} is in use by "
+                  f"unfinished dispatch {conflict_did}; wait for it to "
+                  "finish before placing files", file=sys.stderr)
+            return False
+        try:
+            place_put_first_files(put_entries, put_manifest_path,
+                                  put_manifest_bytes, put_overwrite)
+        except PlacementError as e:
+            print(f"ERROR: put-first placement failed: {e}", file=sys.stderr)
+            return False
+        put_first_placed = True
+        return True
+
     if args.dry_run:
         print(f"DRY-RUN project={args.project} session={proj.get('session')} "
               f"dispatch_id={dispatch_id} hash={content_hash[:12]}")
@@ -3624,6 +3679,8 @@ def _cmd_send_locked(args):
             return 3
         if not ledger_gate():
             return 1
+        if not ensure_put_first_placed():
+            return 3
         queue_package(dispatch_id, args.project, proj, args.type, args.base,
                       content_hash, package_text,
                       f"could not verify session messages: {e}", extra,
@@ -3661,14 +3718,6 @@ def _cmd_send_locked(args):
             print(f"ERROR: destination session has an unfinished /goal "
                   f"(goal_id={active}); wait for it to finish or be cleared, "
                   "then retry", file=sys.stderr)
-            return 3
-
-    if put_first and not args.dry_run:
-        try:
-            place_put_first_files(put_entries, put_manifest_path,
-                                  put_manifest_bytes, put_overwrite)
-        except PlacementError as e:
-            print(f"ERROR: put-first placement failed: {e}", file=sys.stderr)
             return 3
 
     if steer:
@@ -3718,6 +3767,8 @@ def _cmd_send_locked(args):
         # Unreachable: do not send; leave it in the queue
         if not ledger_gate():
             return 1
+        if not ensure_put_first_placed():
+            return 3
         queue_package(dispatch_id, args.project, proj, args.type, args.base,
                       content_hash, package_text, f"pi-web unreachable: {e}",
                       extra, require_history=send_started_with_history,
@@ -3740,6 +3791,8 @@ def _cmd_send_locked(args):
         except Exception as e:
             if not ledger_gate():
                 return 1
+            if not ensure_put_first_placed():
+                return 3
             queue_package(dispatch_id, args.project, proj, args.type, args.base,
                           content_hash, package_text,
                           f"pi-web unreachable: {e}", extra,
@@ -3755,6 +3808,8 @@ def _cmd_send_locked(args):
     if outcome == "queue":
         if not ledger_gate():
             return 1
+        if not ensure_put_first_placed():
+            return 3
         queue_package(dispatch_id, args.project, proj, args.type, args.base,
                       content_hash, package_text, reason, extra,
                       require_history=send_started_with_history,
@@ -3764,6 +3819,8 @@ def _cmd_send_locked(args):
 
     if not ledger_gate():
         return 1
+    if not ensure_put_first_placed():
+        return 3
     result = deliver(dispatch_id, args.project, proj, args.type, args.base,
                      content_hash, package_text, extra,
                      require_history=send_started_with_history,

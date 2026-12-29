@@ -252,8 +252,8 @@ retroactively considered.
    is not sent again. The ledger check is primary; the in-session marker
    search is only a fallback and fetch-only tail reads (`limit=400`; `--wait`
    polls `limit=400`; preflight existence `limit=1`) mean a marker older
-   than the tail may be missed. Collect/reconcile history reads remain
-   unpaged.
+   than the tail may be missed. Collect/reconcile history reads are paged
+   from the tail; their classification semantics remain unchanged.
 3. Preflight: session registered and existing, expected model matches,
    session idle, unfinished count below `max_active`. Busy or full means
    queue, not interrupt.
@@ -618,10 +618,14 @@ Design points, each from an observed failure mode:
   UTF-8 and pass the secret scan. The longest registered workspace path
   containing a target wins; a target outside every workspace is a
   validation error (exit 6) with all targets resolved before any PUT so
-  nothing is placed. Placement failure aborts (exit 3) without sending
-  `/goal` and never falls back to save-first. An existing differing file
-  aborts unless `--put-overwrite` is given; an identical readback counts as
-  already placed. The `/goal` message is short and instructs verifying
+  nothing is placed. Placement happens only after preflight (missing
+  session or model mismatch aborts without placing anything), and an
+  unfinished (queued/sent/unknown) put-first dispatch that already uses
+  any target path blocks a new placement before any PUT. Placement
+  failure aborts (exit 3) without sending `/goal` and never falls back to
+  save-first. An existing differing file aborts unless `--put-overwrite`
+  is given; an identical readback (matching size and sha256, or a
+  truncated readback of matching size) counts as already placed. The `/goal` message is short and instructs verifying
   every manifest entry's sha256 and byte count before starting (mismatch or
   absence means no work and `status: blocked`). The content hash includes
   each placed target path and its sha256, and the ledger detail records

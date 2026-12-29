@@ -340,7 +340,11 @@ no dotfile or dot-folder component (`.git`, `.env`), and end in `.md`,
 strict UTF-8 text and pass the secret-pattern scan. A target outside every
 registered workspace is a validation error (exit 6) with no placement or
 dispatch; any placement failure aborts with exit 3 and sends no `/goal`.
-An existing differing file aborts unless `--put-overwrite` is given.
+Placement happens after preflight, and a target path still used by an
+unfinished put-first dispatch blocks placement before any PUT. An identical
+existing file (matching size and sha256, or a truncated readback of
+matching size) counts as already placed; a differing existing file aborts
+unless `--put-overwrite` is given.
 The short `/goal` message instructs verifying every manifest file's sha256
 and byte count before starting (mismatch or absence means no work and
 `status: blocked`). `--put-first` requires `--goal` and cannot be combined

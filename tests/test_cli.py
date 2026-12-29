@@ -650,11 +650,51 @@ def test_put_first_changing_referenced_file_changes_content_hash(env):
     # identical content is a duplicate (no new dispatch, no apply)
     assert pd.main(put_first_args(env, [(spec, target)])) == 0
     assert env["fake"].apply_count == 1
-    assert len(pd.derive_states(pd.read_ledger())) == 1
-    # changing the referenced file changes the hash (queued by max_active)
+    states = pd.derive_states(pd.read_ledger())
+    assert len(states) == 1
+    # close the first dispatch so the same targets can be reused
+    first_did = next(iter(states.keys()))
+    pd.append_ledger(first_did, "demo-app", "sess-1", "closed", {})
+    # changing the referenced file changes the hash (new dispatch applies)
     spec.write_text("spec version two", encoding="utf-8")
-    assert pd.main(put_first_args(env, [(spec, target)], overwrite=True)) == 4
+    assert pd.main(put_first_args(env, [(spec, target)], overwrite=True)) == 0
+    assert env["fake"].apply_count == 2
     assert len(pd.derive_states(pd.read_ledger())) == 2
+
+
+def test_put_first_does_not_overwrite_files_of_unfinished_dispatch(env, capsys):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec version one", encoding="utf-8")
+    target = "/home/user/projects/demo-app/spec.md"
+    assert pd.main(put_first_args(env, [(spec, target)])) == 4
+    assert len(env["fake"].ws_puts) == 3
+    manifest_key = ("proj-1", "ws-1", "goal-package.md.manifest.json")
+    first_manifest = env["fake"].ws_files[manifest_key]
+    first_spec = env["fake"].ws_files[("proj-1", "ws-1", "spec.md")]
+    env["fake"].set_idle("sess-1")
+    spec.write_text("spec version two", encoding="utf-8")
+    rc = pd.main(put_first_args(env, [(spec, target)], overwrite=True))
+    assert rc == 3
+    assert "unfinished dispatch" in capsys.readouterr().err
+    assert len(env["fake"].ws_puts) == 3
+    assert env["fake"].ws_files[manifest_key] == first_manifest
+    assert env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] == first_spec
+    assert env["fake"].apply_count == 0
+    assert len(pd.derive_states(pd.read_ledger())) == 1
+
+
+def test_put_first_missing_session_does_not_place_files(env):
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["demo-app"]["session"] = "sess-missing"
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+    assert pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")])) == 3
+    assert env["fake"].ws_puts == []
+    assert env["fake"].apply_count == 0
 
 
 def test_put_first_requires_goal_and_excludes_save_first_and_steer(env):
