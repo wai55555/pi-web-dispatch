@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `send --goal --put-first` places goal files directly through PI WEB's
+  workspace file API (entry file, `--put-file` files, then
+  `<goal-path>.manifest.json` last as the commit point) and sends a short
+  `/goal` message that verifies every manifest file's sha256 and byte
+  count. Targets must be absolute, whitespace-free, free of dotfile or
+  dot-folder components, and use an allowed text extension; local files
+  must be strict UTF-8 and pass the secret scan. Targets outside every
+  registered workspace are validation errors (exit 6) with no placement;
+  placement failures abort with exit 3 and no `/goal`. Differing existing
+  files require `--put-overwrite`. The content hash includes each placed
+  target path and its sha256, and the ledger detail records
+  `manifest_path` and the placed targets. `--save-first` remains the
+  small-file fallback.
+
 ### Fixed
 
 - An `operations/apply` response whose result status is `refused`

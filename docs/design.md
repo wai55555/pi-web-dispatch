@@ -44,6 +44,14 @@ Non-goals:
     advancing the saved seq.
 - Read statuses: `GET /api/machines/local/sessions/statuses`
   → `{sessionId, isStreaming, activity.phase, model}`
+- Workspace file placement (put-first):
+  `GET /api/machines/local/projects`, then
+  `GET /api/machines/local/projects/<projectId>/workspaces`, then
+  `PUT /api/machines/local/projects/<projectId>/workspaces/<workspaceId>/file?path=<relative>&overwrite=false`
+  with raw bytes, and `GET .../file?path=<relative>` for readback. Success
+  requires HTTP 200 with the response `size` equal to the byte length; an
+  already-exists answer is verified by readback (same size and matching
+  sha256, or a truncated readback).
 - Version: `GET /api/pi-web/status` (used by `doctor`)
 
 These routes are PI WEB's internal client protocol, not a documented public
@@ -577,6 +585,25 @@ Design points, each from an observed failure mode:
   is queued, fails, or its completion report cannot be confirmed, `/goal`
   is not sent; rerunning resumes, with the already-saved package passing
   via duplicate detection.
+- `--put-first` places the files directly through the PI WEB workspace file
+  API instead of transcribing them: the entry file (`--body-file` to
+  `--goal-path`), each `--put-file LOCAL=ABSOLUTE_PATH`, then
+  `<goal-path>.manifest.json` last as the commit point (the manifest lists
+  each placed file's `path`, raw-byte `sha256`, and `bytes`). Targets must
+  be absolute, whitespace-free, have no dotfile/dot-folder component, and
+  use `.md/.txt/.json/.yaml/.yml/.toml/.csv`; local files must be strict
+  UTF-8 and pass the secret scan. The longest registered workspace path
+  containing a target wins; a target outside every workspace is a
+  validation error (exit 6) with all targets resolved before any PUT so
+  nothing is placed. Placement failure aborts (exit 3) without sending
+  `/goal` and never falls back to save-first. An existing differing file
+  aborts unless `--put-overwrite` is given; an identical readback counts as
+  already placed. The `/goal` message is short and instructs verifying
+  every manifest entry's sha256 and byte count before starting (mismatch or
+  absence means no work and `status: blocked`). The content hash includes
+  each placed target path and its sha256, and the ledger detail records
+  `manifest_path` and the placed targets. `--put-first` requires `--goal`
+  and cannot be combined with `--save-first` or `--steer`.
 - The ledger records `mode: goal` and `goal_path`, preserved through
   queue → flush. The body file is hashed and validated but not sent; the
   content hash includes the goal path, so goal and normal dispatches of the
@@ -593,6 +620,7 @@ Design points, each from an observed failure mode:
 | Session does not exist | Stop and report; never recreate automatically |
 | Model differs from `expected_model` | Stop; nothing sent |
 | Unfinished `/goal` in session | Stop (send) / hold (flush) |
+| put-first placement failure | Abort with exit 3; no `/goal` sent; never fall back to save-first |
 | `apply` not `applied` | Resync seq up to the limit, then `unknown` |
 | `apply` result `refused` | Non-delivery confirmed: terminal `abandoned` (`refused`), no seq advance, exit 3 on send/steer, queue file deleted on flush |
 | Send outcome unconfirmed | No resend; `collect` settles by dispatch id |

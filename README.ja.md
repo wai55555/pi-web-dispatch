@@ -274,6 +274,35 @@ pi-web-dispatch send --project demo-app --type spec-impl \
 summary から回収します（`goal_complete` 後は最終テキストが出ないことが
 あるため）。`goal_blocked` で終わった goal は `blocked` として回収します。
 
+`--put-first` は転記ではなく PI WEB の workspace ファイル API で直接
+ファイルを配置します。
+
+```sh
+pi-web-dispatch send --project demo-app --type spec-impl \
+    --base <head-sha> --body-file goal-package.md \
+    --goal --put-first \
+    --goal-path /home/user/projects/demo-app/goal-package.md \
+    --put-file ./spec.md=/home/user/projects/demo-app/spec.md
+```
+
+配置順はエントリファイル（`--body-file` を `--goal-path` へ）、各
+`--put-file LOCAL=ABSOLUTE_PATH`、そしてコミット点として最後に
+`<goal-path>.manifest.json` です。manifest は配置した各ファイルの
+`path`・生バイトの `sha256`・`bytes` を列挙します。ターゲットは絶対パスで
+空白を含まず、ドットファイル・ドットフォルダ（`.git`, `.env`）を含まず、
+拡張子が `.md` `.txt` `.json` `.yaml` `.yml` `.toml` `.csv` のいずれか
+である必要があります。ローカルファイルは厳密な UTF-8 テキストで、
+既存の秘密情報パターン検査を通る必要があります。登録済み workspace の
+いずれにも含まれないターゲットは検証エラー（終了コード 6、配置も送出も
+行わない）です。配置に失敗した場合は終了コード 3 で中止し、`/goal` は
+送りません。既存ファイルの内容が異なる場合は `--put-overwrite` がない
+限り中止します。短い `/goal` メッセージは開始前に manifest の各ファイルの
+sha256 とバイト数を確認するよう指示します（不一致・不在なら作業せず
+`status: blocked`）。`--put-first` は `--goal` 必須で、`--save-first`・
+`--steer` とは併用できません。台帳の detail には `manifest_path` と配置
+ターゲット一覧を記録します。`--save-first` は小さいファイル用のフォール
+バックとして残ります。
+
 ### 終了コード
 
 | コード | 意味 |
@@ -281,10 +310,10 @@ summary から回収します（`goal_complete` 後は最終テキストが出�
 | 0 | 正常（受理・重複検出・dry-run・collect/status/flush/watch/doctor 正常） |
 | 1 | エラー記録（`watch`/`status` のエラーは JSON/stderr 出力で台帳読み取りエラー、orphan キュー、キュー一覧エラー含む。`send` は読み取りエラー時に非 dry-run の適用を拒否し dry-run でも明示エラー。`collect`/`flush` は台帳読み取りエラー、キュー一覧・隔離回復・マーカーエラー、台帳不在時のキュー保持、orphan 除去の明示、エラー付きで保持またはスキップした不正キュー項目、queued 状態が台帳に残る bad-meta 保持を含む） |
 | 2 | `--wait` タイムアウト。dispatch 自体は受理済みで `sent` のまま |
-| 3 | 設定エラー（未知のプロジェクト、セッション未登録・不存在、モデル不一致、未完了 `/goal`、doctor 到達不可）、または PI WEB による適用拒否（`refused`：未達が確定。再送前にセッションを復旧または置き換える） |
+| 3 | 設定エラー（未知のプロジェクト、セッション未登録・不存在、モデル不一致、未完了 `/goal`、doctor 到達不可）、PI WEB による適用拒否（`refused`：未達が確定。再送前にセッションを復旧または置き換える）、または put-first の配置失敗（`/goal` は未送出） |
 | 4 | キュー投入（宛先 busy、`max_active` 到達、PI WEB 到達不可） |
 | 5 | 送信結果不明。`unknown` として記録し、自動再送しない |
-| 6 | パッケージ検証エラー |
+| 6 | パッケージ検証エラー（put-first のターゲット制約、ローカルファイルの UTF-8・秘密情報検査、登録済み workspace 外のターゲットを含む） |
 | 7 | PI WEB 到達不可により `--steer` を未送出（steer はキューに入らない） |
 
 ## 設計

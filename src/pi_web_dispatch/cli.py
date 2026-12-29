@@ -13,7 +13,9 @@ Usage:
        extension fires. --body-file is the local copy of the goal package on
        the target machine; it is hashed and validated, not sent.
        Add --save-first to save the package to the target machine, confirm
-       completion, and then send /goal, all in one command.)
+       completion, and then send /goal, all in one command. Add --put-first
+       to place the entry file and --put-file targets through the pi-web
+       workspace file API, write a manifest last, and send a short /goal.)
   pi-web-dispatch collect
   pi-web-dispatch status
   pi-web-dispatch flush
@@ -35,12 +37,12 @@ Exit codes:
   1  watch cycle recorded errors (details in its JSON output)
   2  --wait timed out (the dispatch itself was accepted; state stays "sent")
   3  configuration error (unknown project, unregistered/missing session,
-     model mismatch, active /goal, doctor could not reach pi-web) or the
-     apply was refused (non-delivery confirmed; restore or replace the
-     session before resending)
+     model mismatch, active /goal, doctor could not reach pi-web), an
+     apply refused (non-delivery confirmed; restore or replace the
+     session before resending), or a put-first placement failure
   4  queued (destination busy, or max_active reached, or pi-web unreachable)
   5  send outcome unknown (recorded as "unknown"; never resent automatically)
-  6  package validation error
+  6  package validation error (including put-first target/local file checks)
   7  steer not sent (pi-web unreachable; --steer is never queued)
 """
 import argparse
@@ -51,11 +53,14 @@ import hashlib
 import json
 import stat
 import math
+import ntpath
 import os
+import posixpath
 import re
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -102,6 +107,32 @@ def call(method, path, body=None):
                                  headers=headers)
     with _opener().open(req, timeout=120) as r:
         return json.loads(r.read().decode())
+
+
+def raw_call(method, path, data=None, content_type=None):
+    """Call the pi-web API with raw bytes; returns (status, body_bytes).
+
+    Non-2xx HTTP responses are returned instead of raised so callers can
+    inspect the status (for example a workspace file that already exists).
+    Network errors still raise. Tests replace this function.
+    """
+    headers = {}
+    if content_type:
+        headers["Content-Type"] = content_type
+    token = os.environ.get("PI_WEB_ACCESS_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(base_url() + path, data=data, method=method,
+                                 headers=headers)
+    try:
+        with _opener().open(req, timeout=120) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read()
+        except Exception:
+            body = b""
+        return e.code, body
 
 
 # ---------------------------------------------------------------- data directory
@@ -807,7 +838,8 @@ def derive_states(events):
         st.setdefault("first_ts", st["state_ts"])
         det = ev.get("detail") or {}
         st["detail"] = det
-        for k in ("content_hash", "base", "type", "mode", "goal_path"):
+        for k in ("content_hash", "base", "type", "mode", "goal_path",
+                  "manifest_path", "placed_targets"):
             if k in det:
                 st[k] = det[k]
         if ev["event"] == "replied":
@@ -882,6 +914,10 @@ class LockPathError(OSError):
     pass
 
 
+class PlacementError(Exception):
+    """Workspace file placement failed (put-first); the /goal is not sent."""
+
+
 class ValidationError(Exception):
     pass
 
@@ -897,6 +933,13 @@ def compute_content_hash(project, base, body):
     return h.hexdigest()
 
 
+def _scan_secrets(text):
+    for pat in SECRET_PATTERNS:
+        if pat.search(text):
+            raise ValidationError(
+                f"possible secret detected in body: {pat.pattern}")
+
+
 def validate_body(body, dtype, allowed_types):
     """Validate a package body; raise ValidationError on any problem."""
     if not isinstance(allowed_types, list) \
@@ -908,9 +951,7 @@ def validate_body(body, dtype, allowed_types):
             f"type {dtype!r} is not allowed for this project (allowed: {sorted(allowed_types)})")
     if not body or not body.strip():
         raise ValidationError("body is empty")
-    for pat in SECRET_PATTERNS:
-        if pat.search(body):
-            raise ValidationError(f"possible secret detected in body: {pat.pattern}")
+    _scan_secrets(body)
 
 
 def build_package(dispatch_id, dtype, project, base, content_hash, body):
@@ -984,6 +1025,273 @@ def build_goal_message(dispatch_id, goal_path, content_hash, body=""):
         + REPORT_BLOCK_SPEC.format(dispatch_id=dispatch_id).replace("  ", "")
         + f"\n(hash:{content_hash[:12]})\n"
     )
+
+
+PUT_TARGET_EXTENSIONS = (".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".csv")
+
+
+def validate_put_target(path):
+    """Validate a put-first target path.
+
+    Absolute, no whitespace, no dotfile/dot-folder component (covers .git
+    and .env), and a text extension from a small allowlist.
+    """
+    if not isinstance(path, str) or not path:
+        raise ValidationError("put target path is empty")
+    if "\x00" in path or any(c.isspace() for c in path):
+        raise ValidationError(f"put target must not contain whitespace: {path!r}")
+    is_win = re.match(r"^[A-Za-z]:[\\/]", path) is not None
+    if not is_win and not path.startswith("/"):
+        raise ValidationError(f"put target must be an absolute path: {path!r}")
+    body = path[2:] if is_win else path
+    parts = [c for c in re.split(r"[\\/]+", body) if c != ""]
+    if not parts:
+        raise ValidationError(f"put target must name a file: {path!r}")
+    for comp in parts:
+        if comp.startswith("."):
+            raise ValidationError(
+                f"put target must not contain a dotfile or dot-folder component: {path!r}")
+    base = parts[-1]
+    if "." not in base:
+        raise ValidationError(f"put target must have an allowed extension: {path!r}")
+    ext = "." + base.rsplit(".", 1)[1]
+    if ext not in PUT_TARGET_EXTENSIONS:
+        raise ValidationError(
+            f"put target extension {ext!r} is not allowed "
+            f"(allowed: {' '.join(PUT_TARGET_EXTENSIONS)}): {path!r}")
+    return path
+
+
+def build_goal_put_first_message(dispatch_id, goal_path, manifest_path,
+                                 content_hash):
+    """Short /goal message for put-first: the files are already placed."""
+    return (
+        f"/goal Read {goal_path} and complete the work exactly as instructed there.\n\n"
+        f"Before starting, read {manifest_path} and verify that every listed "
+        "file exists with the recorded sha256 and byte count. If the manifest "
+        "is missing, or any file is absent or does not match, do no work and "
+        "finish blocked with the reason.\n\n"
+        "On completion, include the following structured block, filled in "
+        "with values and keeping the exact line format, in the goal_complete "
+        "summary (not in final text). If you cannot complete the work or need "
+        "a decision, write status: blocked with the reason in the summary "
+        "and stop:\n"
+        + REPORT_BLOCK_SPEC.format(dispatch_id=dispatch_id).replace("  ", "")
+        + f"\n(hash:{content_hash[:12]})\n"
+    )
+
+
+def _normalize_put_path(path):
+    if re.match(r"^[A-Za-z]:[\\/]", path):
+        return ntpath.normpath(path), "\\"
+    return posixpath.normpath(path), "/"
+
+
+def _resolve_put_workspace(target, workspaces):
+    """Resolve the longest registered workspace path containing target."""
+    t_norm, sep = _normalize_put_path(target)
+    best = None
+    for ws in workspaces:
+        wpath = ws.get("path")
+        if not isinstance(wpath, str) or not wpath:
+            continue
+        r_norm, r_sep = _normalize_put_path(wpath)
+        if r_sep != sep:
+            continue
+        prefix = r_norm if r_norm.endswith(r_sep) else r_norm + r_sep
+        if not t_norm.startswith(prefix) or len(t_norm) <= len(prefix):
+            continue
+        rel = t_norm[len(prefix):]
+        if not rel or rel.startswith(r_sep) or ".." in rel.split(r_sep):
+            continue
+        if best is None or len(r_norm) > len(best[0]):
+            best = (r_norm, rel, ws)
+    if best is None:
+        raise ValidationError(
+            f"put target is outside every registered workspace: {target!r}")
+    rel = best[1].replace("\\", "/")
+    return best[2], rel
+
+
+def _json_body(body):
+    try:
+        return json.loads(body.decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _workspace_catalog():
+    """Fetch all registered workspaces through the pi-web workspace API."""
+    def get_json(path):
+        try:
+            status, body = raw_call("GET", path)
+        except Exception as e:
+            raise PlacementError(
+                f"could not reach pi-web workspace API ({path}): "
+                f"{type(e).__name__}: {e}") from e
+        if status != 200:
+            raise PlacementError(
+                f"workspace API GET {path} returned HTTP {status}")
+        data = _json_body(body)
+        if data is None:
+            raise PlacementError(f"workspace API GET {path} returned invalid JSON")
+        return data
+
+    projects = get_json(f"/api/machines/{MACHINE}/projects")
+    if isinstance(projects, dict) and "projects" in projects:
+        projects = projects.get("projects")
+    if not isinstance(projects, list):
+        raise PlacementError("workspace API projects response is malformed")
+    workspaces = []
+    for proj in projects:
+        if not isinstance(proj, dict):
+            raise PlacementError("workspace API project entry is malformed")
+        pid = proj.get("id")
+        if not isinstance(pid, str) or not pid:
+            raise PlacementError("workspace API project entry has no id")
+        data = get_json(
+            f"/api/machines/{MACHINE}/projects/"
+            f"{urllib.parse.quote(pid, safe='')}/workspaces")
+        ws_list = data.get("workspaces") if isinstance(data, dict) else data
+        if not isinstance(ws_list, list):
+            raise PlacementError(
+                f"workspace API workspaces response for project {pid} is malformed")
+        for ws in ws_list:
+            if not isinstance(ws, dict):
+                raise PlacementError("workspace API workspace entry is malformed")
+            wid = ws.get("id")
+            wpath = ws.get("path")
+            if not isinstance(wid, str) or not wid \
+                    or not isinstance(wpath, str) or not wpath:
+                raise PlacementError("workspace API workspace entry is malformed")
+            workspaces.append({"projectId": pid, "workspaceId": wid,
+                               "path": wpath})
+    return workspaces
+
+
+def _ws_file_path(ws, relative, overwrite=None):
+    params = {"path": relative}
+    if overwrite is not None:
+        params["overwrite"] = "true" if overwrite else "false"
+    q = urllib.parse.urlencode(params)
+    return (f"/api/machines/{MACHINE}/projects/"
+            f"{urllib.parse.quote(ws['projectId'], safe='')}/workspaces/"
+            f"{urllib.parse.quote(ws['workspaceId'], safe='')}/file?{q}")
+
+
+def _put_file_once(ws, relative, data, overwrite):
+    try:
+        return raw_call("PUT", _ws_file_path(ws, relative, overwrite),
+                        data, content_type="application/octet-stream")
+    except Exception as e:
+        raise PlacementError(
+            f"PUT failed for {relative}: {type(e).__name__}: {e}") from e
+
+
+def _readback_identical(ws, relative, data, sha):
+    """Check an existing workspace file matches data. Aborts on read failure."""
+    try:
+        status, body = raw_call("GET", _ws_file_path(ws, relative))
+    except Exception as e:
+        raise PlacementError(
+            f"readback failed for {relative}: {type(e).__name__}: {e}") from e
+    if status != 200:
+        raise PlacementError(
+            f"readback GET for {relative} returned HTTP {status}")
+    info = _json_body(body)
+    if not isinstance(info, dict):
+        raise PlacementError(f"readback for {relative} is malformed")
+    size = info.get("size")
+    if isinstance(size, bool) or not isinstance(size, int) \
+            or size != len(data):
+        return False
+    if info.get("truncated"):
+        return True
+    content = info.get("content")
+    if not isinstance(content, str):
+        return False
+    return hashlib.sha256(content.encode("utf-8")).hexdigest() == sha
+
+
+def _place_workspace_file(ws, relative, data, target, overwrite_allowed):
+    sha = hashlib.sha256(data).hexdigest()
+    status, body = _put_file_once(ws, relative, data, False)
+    if status == 200:
+        info = _json_body(body)
+        size = info.get("size") if isinstance(info, dict) else None
+        if isinstance(size, bool) or not isinstance(size, int) \
+                or size != len(data):
+            raise PlacementError(
+                f"PUT response size did not match for {target}: "
+                f"expected {len(data)}, got {size!r}")
+        return
+    info = _json_body(body)
+    already = status in (400, 409)
+    if already and isinstance(info, dict):
+        err = str(info.get("error") or info.get("code") or "").lower()
+        already = status == 409 or "exist" in err or "already" in err
+    else:
+        already = status == 409
+    if not already:
+        raise PlacementError(
+            f"PUT for {target} returned HTTP {status}: "
+            f"{(body[:200] or b'').decode('utf-8', 'replace')}")
+    if _readback_identical(ws, relative, data, sha):
+        return
+    if not overwrite_allowed:
+        raise PlacementError(
+            f"existing file differs for {target}; use --put-overwrite to replace it")
+    status, body = _put_file_once(ws, relative, data, True)
+    if status != 200:
+        raise PlacementError(
+            f"overwrite PUT for {target} returned HTTP {status}: "
+            f"{(body[:200] or b'').decode('utf-8', 'replace')}")
+    info = _json_body(body)
+    size = info.get("size") if isinstance(info, dict) else None
+    if isinstance(size, bool) or not isinstance(size, int) \
+            or size != len(data):
+        raise PlacementError(
+            f"overwrite PUT response size did not match for {target}: "
+            f"expected {len(data)}, got {size!r}")
+
+
+def place_put_first_files(entries, manifest_path, manifest_bytes,
+                          overwrite_allowed):
+    """Place entry + referenced files + manifest, in that order.
+
+    Returns the list of placed target paths. All targets are resolved
+    against registered workspaces before any PUT, so a target outside every
+    workspace aborts (ValidationError) with nothing placed.
+    """
+    workspaces = _workspace_catalog()
+    all_files = [(target, data, sha)
+                 for target, data, sha in entries]
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    all_files.append((manifest_path, manifest_bytes, manifest_sha))
+    resolved = []
+    for target, data, sha in all_files:
+        ws, rel = _resolve_put_workspace(target, workspaces)
+        resolved.append((target, data, sha, ws, rel))
+    placed = []
+    for target, data, sha, ws, rel in resolved:
+        _place_workspace_file(ws, rel, data, target, overwrite_allowed)
+        placed.append(target)
+    return placed
+
+
+def _read_local_text_bytes(path, label="file"):
+    """Read a local put-first file as strict UTF-8 text bytes."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError as e:
+        raise ValidationError(f"could not read {label} {path}: {e}") from e
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValidationError(
+            f"{label} {path} is not valid UTF-8: {e}") from e
+    _scan_secrets(text)
+    return data
 
 
 # ---------------------------------------------------------------- pi-web helpers
@@ -1314,6 +1622,28 @@ def _sanitize_queue_extra(extra, strict=False):
                 raise ValueError("goal extra has invalid goal_path")
             raise ValidationError("goal extra has invalid goal_path")
         out = {"mode": "goal", "goal_path": goal_path}
+        if "manifest_path" in extra or "placed_targets" in extra:
+            manifest_path = extra.get("manifest_path")
+            placed = extra.get("placed_targets")
+            valid = (isinstance(manifest_path, str)
+                     and isinstance(placed, list) and bool(placed)
+                     and all(isinstance(t, str) for t in placed)
+                     and placed[0] == goal_path
+                     and placed[-1] == manifest_path
+                     and manifest_path == goal_path + ".manifest.json")
+            if valid:
+                try:
+                    validate_put_target(manifest_path)
+                    for t in placed:
+                        validate_put_target(t)
+                except ValidationError:
+                    valid = False
+            if not valid:
+                if strict:
+                    raise ValueError("goal extra has invalid put-first metadata")
+                raise ValidationError("goal extra has invalid put-first metadata")
+            out["manifest_path"] = manifest_path
+            out["placed_targets"] = list(placed)
     return out
 
 
@@ -2930,16 +3260,40 @@ def _cmd_send_locked(args):
         runtime_error = _project_runtime_error(proj)
         if runtime_error:
             raise ConfigError(runtime_error)
-    body = Path(args.body_file).read_text(encoding="utf-8")
-    validate_body(body, args.type, proj.get("allowed_types", []))
     steer = getattr(args, "steer", False)
-    if steer and (args.goal or getattr(args, "save_first", False)
+    save_first = getattr(args, "save_first", False)
+    put_first = getattr(args, "put_first", False)
+    put_specs = list(getattr(args, "put_file", None) or [])
+    put_overwrite = getattr(args, "put_overwrite", False)
+    if put_first:
+        if not args.goal:
+            raise ValidationError("--put-first must be combined with --goal")
+        if save_first or steer:
+            raise ValidationError(
+                "--put-first cannot be combined with --save-first / --steer")
+    elif put_specs or put_overwrite:
+        raise ValidationError(
+            "--put-file / --put-overwrite require --put-first")
+    if steer and (args.goal or save_first
                   or getattr(args, "wait", 0)):
         raise ValidationError("--steer cannot be combined with --goal / --save-first / --wait")
-    if getattr(args, "save_first", False) and not args.goal:
+    if save_first and not args.goal:
         raise ValidationError("--save-first must be combined with --goal")
+    try:
+        body_bytes = Path(args.body_file).read_bytes()
+    except OSError as e:
+        raise ValidationError(f"could not read --body-file: {e}") from e
+    try:
+        body_decoded = body_bytes.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValidationError(f"--body-file is not valid UTF-8: {e}") from e
+    body = (body_decoded if put_first
+            else body_decoded.replace("\r\n", "\n").replace("\r", "\n"))
+    validate_body(body, args.type, proj.get("allowed_types", []))
     if args.goal:
         validate_goal_path(args.goal_path)
+        if put_first:
+            validate_put_target(args.goal_path)
     elif body.lstrip().startswith("/goal"):
         # A normal package puts the body first, so a body starting with
         # /goal would fire the pi-goal extension unintentionally.
@@ -2947,7 +3301,48 @@ def _cmd_send_locked(args):
             "body starts with /goal; a normal dispatch puts the body first "
             "and would fire the goal extension. Use --goal --goal-path <path>")
 
-    hash_body = body + "\n--goal--\n" + args.goal_path if args.goal else body
+    put_entries = []
+    put_manifest_path = ""
+    put_manifest_bytes = b""
+    put_placed_targets = []
+    if put_first:
+        manifest_path = args.goal_path + ".manifest.json"
+        validate_put_target(manifest_path)
+        seen_targets = {args.goal_path}
+        put_entries.append((args.goal_path, body_bytes,
+                            hashlib.sha256(body_bytes).hexdigest()))
+        for spec in put_specs:
+            if not isinstance(spec, str) or "=" not in spec:
+                raise ValidationError(
+                    f"--put-file must be LOCAL=ABSOLUTE_PATH: {spec!r}")
+            local, target = spec.split("=", 1)
+            if not local or not target:
+                raise ValidationError(
+                    f"--put-file must be LOCAL=ABSOLUTE_PATH: {spec!r}")
+            validate_put_target(target)
+            if target in seen_targets:
+                raise ValidationError(f"duplicate put target: {target!r}")
+            data = _read_local_text_bytes(local, label="--put-file")
+            sha = hashlib.sha256(data).hexdigest()
+            seen_targets.add(target)
+            put_entries.append((target, data, sha))
+        if manifest_path in seen_targets:
+            raise ValidationError(f"duplicate put target: {manifest_path!r}")
+        put_manifest_path = manifest_path
+        manifest_obj = {"files": [
+            {"path": target, "sha256": sha, "bytes": len(data)}
+            for target, data, sha in put_entries]}
+        put_manifest_bytes = (json.dumps(manifest_obj, ensure_ascii=False,
+                                         indent=2) + "\n").encode("utf-8")
+        put_placed_targets = ([target for target, _, _ in put_entries]
+                              + [manifest_path])
+        all_for_hash = ([(target, sha) for target, _, sha in put_entries]
+                        + [(manifest_path,
+                            hashlib.sha256(put_manifest_bytes).hexdigest())])
+        hash_body = (body + "\n--put-first--\n"
+                     + "\n".join(f"{t}\n{s}" for t, s in all_for_hash))
+    else:
+        hash_body = body + "\n--goal--\n" + args.goal_path if args.goal else body
     content_hash = compute_content_hash(args.project, args.base, hash_body)
     def ledger_gate():
         try:
@@ -3068,12 +3463,20 @@ def _cmd_send_locked(args):
 
     dispatch_id = uuid.uuid4().hex[:16]
     extra = {"mode": "goal", "goal_path": args.goal_path} if args.goal else {}
+    if put_first:
+        extra = {"mode": "goal", "goal_path": args.goal_path,
+                 "manifest_path": put_manifest_path,
+                 "placed_targets": list(put_placed_targets)}
     if steer:
         extra = {"mode": "steer"}
         package_text = build_steer_message(dispatch_id, args.project,
                                            content_hash, body)
     elif args.goal:
-        package_text = build_goal_message(dispatch_id, args.goal_path, content_hash, body)
+        if put_first:
+            package_text = build_goal_put_first_message(
+                dispatch_id, args.goal_path, put_manifest_path, content_hash)
+        else:
+            package_text = build_goal_message(dispatch_id, args.goal_path, content_hash, body)
     else:
         package_text = build_package(dispatch_id, args.type, args.project,
                                      args.base, content_hash, body)
@@ -3177,6 +3580,14 @@ def _cmd_send_locked(args):
             print(f"ERROR: destination session has an unfinished /goal "
                   f"(goal_id={active}); wait for it to finish or be cleared, "
                   "then retry", file=sys.stderr)
+            return 3
+
+    if put_first and not args.dry_run:
+        try:
+            place_put_first_files(put_entries, put_manifest_path,
+                                  put_manifest_bytes, put_overwrite)
+        except PlacementError as e:
+            print(f"ERROR: put-first placement failed: {e}", file=sys.stderr)
             return 3
 
     if steer:
@@ -3972,6 +4383,14 @@ def _cmd_flush_locked_inner(args):
                         elif extra_mode == "goal" \
                                 and st.get("goal_path") != extra.get("goal_path"):
                             bad_meta = True
+                        elif extra_mode == "goal" \
+                                and "manifest_path" in extra \
+                                and st.get("manifest_path") != extra.get("manifest_path"):
+                            bad_meta = True
+                        elif extra_mode == "goal" \
+                                and "placed_targets" in extra \
+                                and st.get("placed_targets") != extra.get("placed_targets"):
+                            bad_meta = True
             except Exception:
                 bad_meta = True
         if not bad_meta:
@@ -4519,6 +4938,15 @@ def build_parser():
     p.add_argument("--save-first", action="store_true",
                    help="save the goal package to the target machine and "
                         "confirm completion before sending /goal")
+    p.add_argument("--put-first", action="store_true",
+                   help="place goal files through the workspace file API "
+                        "before sending /goal (requires --goal)")
+    p.add_argument("--put-file", action="append", default=[],
+                   metavar="LOCAL=ABSOLUTE_PATH",
+                   help="additional local file placed at the absolute target "
+                        "path with --put-first (repeatable)")
+    p.add_argument("--put-overwrite", action="store_true",
+                   help="allow --put-first to replace a differing existing file")
     p.add_argument("--save-wait", type=int, default=600,
                    help="--save-first save-completion wait limit in seconds (default 600)")
     p.set_defaults(func=cmd_send)

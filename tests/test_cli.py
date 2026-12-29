@@ -2,6 +2,7 @@
 with a fake transport."""
 import datetime
 import fcntl
+import hashlib
 import json
 import shlex
 import sys
@@ -29,6 +30,16 @@ class FakeTransport:
         self.streaming = streaming
         self.created = 0
         self.refused_sessions = set()
+        self.ws_projects = [{"id": "proj-1", "name": "demo-app",
+                             "path": "/home/user/projects/demo-app"}]
+        self.ws_workspaces = {"proj-1": [
+            {"id": "ws-1", "projectId": "proj-1",
+             "path": "/home/user/projects/demo-app",
+             "label": "demo-app", "isMain": True}]}
+        self.ws_files = {}
+        self.ws_puts = []
+        self.ws_fail_put = False
+        self.ws_truncate = False
 
     def add_session(self, sid, cwd="/home/user/projects/demo-app"):
         self.messages.setdefault(sid, [])
@@ -45,6 +56,56 @@ class FakeTransport:
     def inject_assistant(self, sid, text):
         self.messages[sid].append(
             {"role": "assistant", "content": [{"type": "text", "text": text}]})
+
+    def raw_call(self, method, path, data=None, content_type=None):
+        parsed = urllib.parse.urlsplit(path)
+        route = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+        parts = route.strip("/").split("/")
+        if parts[:4] == ["api", "machines", "local", "projects"]:
+            if len(parts) == 4 and method == "GET":
+                return 200, json.dumps(self.ws_projects).encode("utf-8")
+            if len(parts) == 6 and parts[5] == "workspaces" \
+                    and method == "GET":
+                pid = parts[4]
+                return 200, json.dumps(
+                    {"workspaces": self.ws_workspaces.get(pid, [])}
+                ).encode("utf-8")
+            if len(parts) == 8 and parts[5] == "workspaces" \
+                    and parts[7] == "file":
+                pid, wid = parts[4], parts[6]
+                rel = query.get("path", [""])[0]
+                key = (pid, wid, rel)
+                if method == "GET":
+                    if key not in self.ws_files:
+                        return 404, json.dumps({"error": "Path does not exist"}).encode()
+                    raw = self.ws_files[key]
+                    content = raw.decode("utf-8")
+                    truncated = False
+                    if self.ws_truncate:
+                        content = content[:max(0, len(content) // 2)]
+                        truncated = True
+                    return 200, json.dumps(
+                        {"path": rel, "size": len(raw), "content": content,
+                         "truncated": truncated}).encode("utf-8")
+                if method == "PUT":
+                    overwrite = query.get("overwrite", ["true"])[0] != "false"
+                    self.ws_puts.append({"pid": pid, "wid": wid, "path": rel,
+                                         "overwrite": overwrite,
+                                         "bytes": data})
+                    if self.ws_fail_put:
+                        return 500, json.dumps({"error": "disk full"}).encode()
+                    existed = key in self.ws_files
+                    if existed and not overwrite:
+                        return 400, json.dumps(
+                            {"error": f"File already exists: {rel}"}
+                        ).encode("utf-8")
+                    self.ws_files[key] = data
+                    return 200, json.dumps(
+                        {"path": rel, "size": len(data),
+                         "modifiedAt": "2026-12-29T00:00:00.000Z",
+                         "created": not existed}).encode("utf-8")
+        raise AssertionError(f"unexpected raw call: {method} {path}")
 
     def __call__(self, method, path, body=None):
         if path.endswith("/api/pi-web/status"):
@@ -88,6 +149,7 @@ def env(tmp_path, monkeypatch):
     fake = FakeTransport()
     fake.add_session("sess-1")
     monkeypatch.setattr(pd, "call", fake)
+    monkeypatch.setattr(pd, "raw_call", fake.raw_call)
     registry = {"projects": {"demo-app": {
         "repo": "example/demo-app",
         "cwd": "/home/user/projects/demo-app",
@@ -452,6 +514,175 @@ def test_collect_legacy_unknown_refused_without_grace(env):
     assert last["event"] == "abandoned"
     assert last["detail"]["reason_code"] == "refused"
     assert last["detail"]["evidence"]["apply_response"] == refused
+
+
+# ---------------------------------------------------------------- put-first goal
+PUT_GOAL = "/home/user/projects/demo-app/goal-package.md"
+PUT_MANIFEST = PUT_GOAL + ".manifest.json"
+
+
+def put_first_args(env, put_files=(), overwrite=False,
+                   goal_path=PUT_GOAL):
+    args = ["send", "--project", "demo-app", "--type", "spec-impl",
+            "--base", "abc1234", "--body-file", str(env["body"]),
+            "--goal", "--goal-path", goal_path, "--put-first"]
+    for local, target in put_files:
+        args += ["--put-file", f"{local}={target}"]
+    if overwrite:
+        args += ["--put-overwrite"]
+    return args
+
+
+def test_put_first_places_files_then_sends_short_goal(env):
+    spec = env["tmp"] / "spec.md"
+    spec_text = "Specification body that must not be embedded in the /goal message."
+    spec.write_text(spec_text, encoding="utf-8")
+    spec_target = "/home/user/projects/demo-app/spec.md"
+    rc = pd.main(put_first_args(env, [(spec, spec_target)]))
+    assert rc == 0
+    assert env["fake"].apply_count == 1
+    # placement order: entry, referenced spec, manifest last
+    put_paths = [p["path"] for p in env["fake"].ws_puts]
+    assert put_paths == ["goal-package.md", "spec.md",
+                         "goal-package.md.manifest.json"]
+    assert all(p["overwrite"] is False for p in env["fake"].ws_puts)
+    entry_bytes = env["body"].read_bytes()
+    assert env["fake"].ws_puts[0]["bytes"] == entry_bytes
+    assert env["fake"].ws_puts[1]["bytes"] == spec.read_bytes()
+    manifest = json.loads(
+        env["fake"].ws_files[("proj-1", "ws-1", "goal-package.md.manifest.json")]
+        .decode("utf-8"))
+    assert manifest["files"] == [
+        {"path": PUT_GOAL, "sha256": hashlib.sha256(entry_bytes).hexdigest(),
+         "bytes": len(entry_bytes)},
+        {"path": spec_target, "sha256": hashlib.sha256(spec.read_bytes()).hexdigest(),
+         "bytes": len(spec.read_bytes())},
+    ]
+    sent = pd.message_text(env["fake"].messages["sess-1"][-1])
+    assert sent.startswith(f"/goal Read {PUT_GOAL}")
+    assert PUT_MANIFEST in sent
+    assert "sha256" in sent and "byte count" in sent
+    assert "blocked" in sent and "do no work" in sent
+    assert "[pi-dispatch-report] id:" in sent
+    assert spec_text not in sent
+    assert env["body"].read_text(encoding="utf-8") not in sent
+    states = pd.derive_states(pd.read_ledger())
+    did = next(iter(states.keys()))
+    detail = [e for e in pd.read_ledger() if e["dispatch_id"] == did][-1]["detail"]
+    assert detail["manifest_path"] == PUT_MANIFEST
+    assert detail["placed_targets"] == [PUT_GOAL, spec_target, PUT_MANIFEST]
+
+
+@pytest.mark.parametrize("target", [
+    "/home/user/projects/demo-app/.env",
+    "/home/user/projects/demo-app/.git/config",
+    "/home/user/projects/demo-app/notes.exe",
+    "/home/user/projects/other/spec.md",
+])
+def test_put_first_rejects_bad_or_outside_targets(env, target):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+    rc = pd.main(put_first_args(env, [(spec, target)]))
+    assert rc == 6
+    assert env["fake"].ws_puts == []
+    assert env["fake"].apply_count == 0
+    assert env["fake"].messages["sess-1"] == []
+
+
+def test_put_first_put_failure_aborts_without_goal(env, capsys):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+    env["fake"].ws_fail_put = True
+    rc = pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")]))
+    assert rc == 3
+    assert "placement failed" in capsys.readouterr().err
+    assert env["fake"].apply_count == 0
+    assert env["fake"].messages["sess-1"] == []
+
+
+def test_put_first_differing_existing_requires_overwrite(env):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("new specification", encoding="utf-8")
+    target = "/home/user/projects/demo-app/spec.md"
+    env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] = b"old specification"
+    args = put_first_args(env, [(spec, target)])
+    assert pd.main(args) == 3
+    assert env["fake"].apply_count == 0
+    assert env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] == b"old specification"
+    env["fake"].ws_puts.clear()
+    assert pd.main(put_first_args(env, [(spec, target)], overwrite=True)) == 0
+    assert env["fake"].apply_count == 1
+    assert env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] == spec.read_bytes()
+    spec_puts = [p for p in env["fake"].ws_puts if p["path"] == "spec.md"]
+    assert [p["overwrite"] for p in spec_puts] == [False, True]
+
+
+def test_put_first_identical_existing_counts_as_placed(env):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("same specification", encoding="utf-8")
+    env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] = spec.read_bytes()
+    rc = pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")]))
+    assert rc == 0
+    assert env["fake"].apply_count == 1
+    spec_puts = [p for p in env["fake"].ws_puts if p["path"] == "spec.md"]
+    assert [p["overwrite"] for p in spec_puts] == [False]
+
+
+def test_put_first_changing_referenced_file_changes_content_hash(env):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec version one", encoding="utf-8")
+    target = "/home/user/projects/demo-app/spec.md"
+    assert pd.main(put_first_args(env, [(spec, target)])) == 0
+    assert env["fake"].apply_count == 1
+    # identical content is a duplicate (no new dispatch, no apply)
+    assert pd.main(put_first_args(env, [(spec, target)])) == 0
+    assert env["fake"].apply_count == 1
+    assert len(pd.derive_states(pd.read_ledger())) == 1
+    # changing the referenced file changes the hash (queued by max_active)
+    spec.write_text("spec version two", encoding="utf-8")
+    assert pd.main(put_first_args(env, [(spec, target)], overwrite=True)) == 4
+    assert len(pd.derive_states(pd.read_ledger())) == 2
+
+
+def test_put_first_requires_goal_and_excludes_save_first_and_steer(env):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+    base = ["send", "--project", "demo-app", "--type", "spec-impl",
+            "--base", "abc1234", "--body-file", str(env["body"]),
+            "--put-first"]
+    assert pd.main(base) == 6
+    assert pd.main(base + ["--goal", "--goal-path", PUT_GOAL,
+                           "--save-first"]) == 6
+    assert pd.main(base + ["--goal", "--goal-path", PUT_GOAL,
+                           "--steer"]) == 6
+    assert env["fake"].ws_puts == []
+    assert env["fake"].apply_count == 0
+
+
+def test_put_first_rejects_local_non_utf8_and_secrets(env):
+    binary = env["tmp"] / "bad.md"
+    binary.write_bytes(b"\xff\xfe bad")
+    assert pd.main(put_first_args(
+        env, [(binary, "/home/user/projects/demo-app/bad.md")])) == 6
+    secret = env["tmp"] / "secret.md"
+    secret.write_text("token ghp_1234567890abcdefghijklmnopqrst", encoding="utf-8")
+    assert pd.main(put_first_args(
+        env, [(secret, "/home/user/projects/demo-app/secret.md")])) == 6
+    assert env["fake"].ws_puts == []
+    assert env["fake"].apply_count == 0
+
+
+def test_put_first_truncated_readback_identical_size_accepted(env):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("a specification longer than a prefix", encoding="utf-8")
+    env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] = spec.read_bytes()
+    env["fake"].ws_truncate = True
+    rc = pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")]))
+    assert rc == 0
+    assert env["fake"].apply_count == 1
 
 
 # ---------------------------------------------------------------- /goal mode

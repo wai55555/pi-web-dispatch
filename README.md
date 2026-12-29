@@ -309,6 +309,34 @@ on the target machine matches before starting, and stop with
 `goal_complete` summary (final text may not appear after `goal_complete`),
 and a goal ending in `goal_blocked` is collected as `blocked`.
 
+With `--put-first`, the files are placed directly through PI WEB's
+workspace file API instead of being transcribed:
+
+```sh
+pi-web-dispatch send --project demo-app --type spec-impl \
+    --base <head-sha> --body-file goal-package.md \
+    --goal --put-first \
+    --goal-path /home/user/projects/demo-app/goal-package.md \
+    --put-file ./spec.md=/home/user/projects/demo-app/spec.md
+```
+
+Placement order is the entry file (`--body-file` to `--goal-path`), each
+`--put-file LOCAL=ABSOLUTE_PATH`, then `<goal-path>.manifest.json` last as
+the commit point; the manifest lists each placed file's `path`, raw-byte
+`sha256`, and `bytes`. Targets must be absolute, contain no whitespace,
+no dotfile or dot-folder component (`.git`, `.env`), and end in `.md`,
+`.txt`, `.json`, `.yaml`, `.yml`, `.toml`, or `.csv`. Local files must be
+strict UTF-8 text and pass the secret-pattern scan. A target outside every
+registered workspace is a validation error (exit 6) with no placement or
+dispatch; any placement failure aborts with exit 3 and sends no `/goal`.
+An existing differing file aborts unless `--put-overwrite` is given.
+The short `/goal` message instructs verifying every manifest file's sha256
+and byte count before starting (mismatch or absence means no work and
+`status: blocked`). `--put-first` requires `--goal` and cannot be combined
+with `--save-first` or `--steer`. The ledger detail records
+`manifest_path` and the placed targets. `--save-first` remains the
+small-file fallback.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -316,10 +344,10 @@ and a goal ending in `goal_blocked` is collected as `blocked`.
 | 0 | ok (accepted, duplicate detected, dry-run, collect/status/flush/watch/doctor ok) |
 | 1 | errors recorded (`watch`/`status` cycle errors in JSON/stderr, including ledger read errors, orphan queue files, and queue-listing errors; `send` refuses non-dry-run applies when the ledger has read errors and reports dry-run ledger errors; `collect`/`flush` ledger read errors, queue-listing/quarantine errors, held queue files while the ledger is missing/empty, announced orphan removal, and invalid/malformed queue entries held or skipped with an error, including held bad-meta entries whose dispatch is still queued) |
 | 2 | `--wait` timed out; the dispatch was accepted and stays `sent` |
-| 3 | configuration error (unknown project, unregistered/missing session, model mismatch, active `/goal`, doctor unreachable), or an apply refused by PI WEB (non-delivery confirmed; restore or replace the session before resending) |
+| 3 | configuration error (unknown project, unregistered/missing session, model mismatch, active `/goal`, doctor unreachable), an apply refused by PI WEB (non-delivery confirmed; restore or replace the session before resending), or a put-first placement failure (no `/goal` sent) |
 | 4 | queued (destination busy, `max_active` reached, or PI WEB unreachable) |
 | 5 | send outcome unknown; recorded as `unknown`, never resent automatically |
-| 6 | package validation error |
+| 6 | package validation error (including put-first target restrictions, local file UTF-8/secret checks, and targets outside every registered workspace) |
 | 7 | `--steer` not sent because PI WEB was unreachable (steer is never queued) |
 
 ## Design
