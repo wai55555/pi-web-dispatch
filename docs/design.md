@@ -33,6 +33,7 @@ Non-goals:
 
 - Create session: `POST /api/machines/local/sessions` (body: `cwd`)
 - Read messages: `GET /api/machines/local/sessions/<id>/messages?cwd=...`
+  (optional `limit` returns the tail and carries `start`/`total`)
 - Send: `POST /api/machines/local/sessions/<id>/operations/apply`
   - body: `{cwd, deviceId, ackedThrough, operations: [{kind: "message",
     seq, clientMessageId, text, sentAt}]}`
@@ -230,7 +231,11 @@ retroactively considered.
    mode because the header prevents the extension from firing).
 2. Idempotency check against the ledger, then against the destination
    session's existing messages (hash marker). Identical unfinished content
-   is not sent again.
+   is not sent again. The ledger check is primary; the in-session marker
+   search is only a fallback and fetch-only tail reads (`limit=400`; `--wait`
+   polls `limit=400`; preflight existence `limit=1`) mean a marker older
+   than the tail may be missed. Collect/reconcile history reads remain
+   unpaged.
 3. Preflight: session registered and existing, expected model matches,
    session idle, unfinished count below `max_active`. Busy or full means
    queue, not interrupt.

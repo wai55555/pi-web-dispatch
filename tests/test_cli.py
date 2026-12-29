@@ -685,6 +685,76 @@ def test_put_first_truncated_readback_identical_size_accepted(env):
     assert env["fake"].apply_count == 1
 
 
+# ---------------------------------------------------------------- message tail fetch
+def test_fetch_messages_passes_limit_only_when_given(env, monkeypatch):
+    seen = []
+
+    def spy(method, path, body=None):
+        seen.append(path)
+        assert "/messages" in path
+        return {"messages": []}
+
+    monkeypatch.setattr(pd, "call", spy)
+    assert pd.fetch_messages("sess-1", "/home/user/projects/demo-app") == []
+    assert "limit=" not in seen[-1]
+    assert pd.fetch_messages("sess-1", "/home/user/projects/demo-app",
+                             limit=400) == []
+    assert "limit=400" in seen[-1]
+
+
+def test_send_and_dry_run_fetch_only_message_tail(env, monkeypatch):
+    paths = []
+    real_call = env["fake"].__call__
+
+    def spy(method, path, body=None):
+        if "/messages" in path:
+            paths.append(path)
+        return real_call(method, path, body)
+
+    monkeypatch.setattr(pd, "call", spy)
+    assert pd.main(send_args(env["body"]) + ["--dry-run"]) == 0
+    assert paths and all("limit=400" in p for p in paths)
+    paths.clear()
+    assert pd.main(send_args(env["body"])) == 0
+    assert paths and all("limit=400" in p for p in paths)
+
+
+def test_preflight_existence_check_fetches_limit_one(env, monkeypatch):
+    env["fake"].statuses.clear()
+    paths = []
+    real_call = env["fake"].__call__
+
+    def spy(method, path, body=None):
+        if "/messages" in path:
+            paths.append(path)
+        return real_call(method, path, body)
+
+    monkeypatch.setattr(pd, "call", spy)
+    assert pd.main(send_args(env["body"])) == 0
+    assert any("limit=1" in p for p in paths)
+    assert any("limit=400" in p for p in paths)
+
+
+def test_wait_polling_fetches_only_message_tail(env, monkeypatch):
+    did = "a" * 16
+    env["fake"].messages["sess-1"].append(
+        _msg("assistant", REPORT.format(did=did)))
+    env["fake"].set_idle("sess-1")
+    monkeypatch.setattr(pd.time, "sleep", lambda _: None)
+    paths = []
+    real_call = env["fake"].__call__
+
+    def spy(method, path, body=None):
+        if "/messages" in path:
+            paths.append(path)
+        return real_call(method, path, body)
+
+    monkeypatch.setattr(pd, "call", spy)
+    reply = pd.wait_for_reply("sess-1", "/home/user/projects/demo-app", did, 10)
+    assert reply is not None
+    assert paths and all("limit=400" in p for p in paths)
+
+
 # ---------------------------------------------------------------- /goal mode
 def goal_args(body, goal_path="/home/user/projects/demo-app/goal-package.md"):
     return ["send", "--project", "demo-app", "--type", "spec-impl",
@@ -3893,7 +3963,7 @@ def test_quarantine_triple_failure_fetch_error_holds(env, monkeypatch):
     assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 1
 
-    def fail_fetch(session, cwd):
+    def fail_fetch(session, cwd, **kw):
         raise RuntimeError("messages down")
 
     monkeypatch.setattr(pd, "fetch_messages", fail_fetch)
@@ -4093,7 +4163,8 @@ def test_flush_holds_on_invalid_fetch_messages(env, monkeypatch, payload):
     env["fake"].add_session("sess-1")
     assert pd.main(send_args(env["body"])) == 4
     env["fake"].set_idle("sess-1")
-    monkeypatch.setattr(pd, "fetch_messages", lambda session, cwd: payload)
+    monkeypatch.setattr(pd, "fetch_messages",
+                        lambda session, cwd, **kw: payload)
     assert pd.main(["flush"]) == 0
     assert env["fake"].apply_count == 0
     assert list((env["tmp"] / "queue").glob("*.json"))
@@ -4101,7 +4172,7 @@ def test_flush_holds_on_invalid_fetch_messages(env, monkeypatch, payload):
 
 def test_send_fetch_failure_queues_instead_of_sending(env, monkeypatch):
     monkeypatch.setattr(pd, "fetch_messages",
-                        lambda session, cwd: (_ for _ in ()).throw(
+                        lambda session, cwd, **kw: (_ for _ in ()).throw(
                             RuntimeError("messages down")))
     rc = pd.main(send_args(env["body"]))
     assert rc == 4
@@ -4232,10 +4303,10 @@ def test_send_fetch_failure_then_flush_detects_existing_hash(env, monkeypatch):
     fail = [True]
     real_fetch = pd.fetch_messages
 
-    def flaky_fetch(session, cwd):
+    def flaky_fetch(session, cwd, **kw):
         if fail[0]:
             raise RuntimeError("messages down")
-        return real_fetch(session, cwd)
+        return real_fetch(session, cwd, **kw)
 
     monkeypatch.setattr(pd, "fetch_messages", flaky_fetch)
     assert pd.main(send_args(env["body"])) == 4
@@ -4291,7 +4362,7 @@ def test_send_fetch_failure_preflight_missing_or_model_mismatch(env, monkeypatch
     reg["projects"]["demo-app"]["session"] = "sess-missing"
     (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
     monkeypatch.setattr(pd, "fetch_messages",
-                        lambda session, cwd: (_ for _ in ()).throw(
+                        lambda session, cwd, **kw: (_ for _ in ()).throw(
                             RuntimeError("messages down")))
     assert pd.main(send_args(env["body"])) == 3
     assert env["fake"].apply_count == 0

@@ -1306,12 +1306,15 @@ def message_text(msg):
     return "".join(parts)
 
 
-def fetch_messages(session, cwd):
+def fetch_messages(session, cwd, limit=None):
     if not _valid_session_id(session):
         raise ValueError("invalid session id")
     if not isinstance(cwd, str) or not cwd:
         raise ValueError("invalid cwd")
-    q = urllib.parse.urlencode({"cwd": cwd})
+    params = {"cwd": cwd}
+    if limit is not None:
+        params["limit"] = limit
+    q = urllib.parse.urlencode(params)
     res = call("GET", f"/api/machines/{MACHINE}/sessions/{session}/messages?{q}")
     if not isinstance(res, dict) or "messages" not in res \
             or not isinstance(res["messages"], list):
@@ -1535,9 +1538,9 @@ def preflight(project_key, proj, states, steer=False):
     statuses = fetch_statuses()  # raises if unreachable; caller handles it
     entry = statuses.get(session)
     if entry is None:
-        # Not in statuses: confirm existence by fetching messages
+        # Not in statuses: confirm existence by fetching messages (tail only)
         try:
-            fetch_messages(session, proj["cwd"])
+            fetch_messages(session, proj["cwd"], limit=1)
         except Exception:
             return "missing", "session does not exist"
     elif not isinstance(entry, dict):
@@ -2645,7 +2648,7 @@ def wait_for_reply(session, cwd, dispatch_id, wait_seconds):
             entry = statuses.get(session)
             if entry is not None and session_busy(entry):
                 continue
-            msgs = fetch_messages(session, cwd)
+            msgs = fetch_messages(session, cwd, limit=400)
             if find_report(msgs, dispatch_id):
                 for msg in msgs:
                     if msg.get("role") not in ("assistant", "toolResult"):
@@ -3489,7 +3492,7 @@ def _cmd_send_locked(args):
             print(f"preflight: {outcome} {reason}")
             # Also show the existing-message idempotency check
             if proj.get("session"):
-                msgs = fetch_messages(proj["session"], proj["cwd"])
+                msgs = fetch_messages(proj["session"], proj["cwd"], limit=400)
                 hit = any(session_hash_match(m) for m in msgs)
                 print(f"session-message hash check: {'duplicate found' if hit else 'no duplicate'}")
         except Exception as e:
@@ -3506,9 +3509,12 @@ def _cmd_send_locked(args):
     if runtime_error:
         raise ConfigError(runtime_error)
 
-    # Idempotency (existing session messages): hash marker already present
+    # Idempotency (existing session messages): hash marker already present.
+    # Only the tail is fetched; the ledger duplicate check stays primary and
+    # the in-session marker search is a fallback, so a marker older than the
+    # tail may be missed.
     try:
-        msgs = fetch_messages(proj["session"], proj["cwd"])
+        msgs = fetch_messages(proj["session"], proj["cwd"], limit=400)
         if not isinstance(msgs, list):
             raise ValueError("messages response is not a list")
     except Exception as e:
@@ -4598,7 +4604,8 @@ def _cmd_flush_locked_inner(args):
             continue
         if (meta.get("extra") or {}).get("mode") == "goal":
             try:
-                active = active_goal_id(fetch_messages(proj["session"], proj["cwd"]))
+                active = active_goal_id(
+                    fetch_messages(proj["session"], proj["cwd"], limit=400))
             except Exception:
                 active = None
             if active:
@@ -4665,7 +4672,7 @@ def _cmd_flush_locked_inner(args):
             flush_had_error = True
             continue
         try:
-            msgs = fetch_messages(proj["session"], proj["cwd"])
+            msgs = fetch_messages(proj["session"], proj["cwd"], limit=400)
         except Exception as e:
             print(f"flush: {did} held (could not verify session messages: "
                   f"{type(e).__name__}: {e})")

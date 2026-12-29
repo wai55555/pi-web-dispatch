@@ -24,7 +24,9 @@ with any of them. What it adds over sending a raw message:
   instead of interrupting.
 - **Idempotency.** Identical content (project + base + body) is never sent
   twice while a previous dispatch is unfinished, checked against both the
-  ledger and the session's existing messages.
+  ledger and the session's existing messages. The ledger check is primary;
+  the session-message hash search is a fallback that reads only the tail
+  (`limit=400`), so a marker older than the tail may be missed.
 - **A ledger.** Every dispatch is an append-only JSONL event stream
   (`queued → sent → replied / blocked / unknown …`). State is derived from
   events; there is no overwrite-style state file to corrupt.

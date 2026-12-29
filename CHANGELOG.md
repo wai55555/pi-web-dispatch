@@ -25,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Send-side message reads now request only the tail (`limit=400` for the
+  idempotency marker search in send/dry-run and `--wait` polls, and
+  `limit=400` for the flush unfinished-goal check), with `limit=1` for the
+  preflight existence check, so fixed sessions with thousands of messages
+  no longer time out on send/dry-run. The ledger duplicate check stays
+  primary and the in-session marker search is a fallback, so a marker
+  older than the tail may be missed. Collect/reconcile history reads are
+  unchanged.
 - An `operations/apply` response whose result status is `refused`
   (deterministic non-delivery, e.g. an archived read-only session) is now
   terminalized as `abandoned` with `reason_code: refused` and the apply
