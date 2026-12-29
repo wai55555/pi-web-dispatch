@@ -33,7 +33,10 @@ with any of them. What it adds over sending a raw message:
 - **Paged collection.** `collect` (and `watch`) reads the session message
   tail first and pages back with `before=start` until the dispatch id is
   found, returning the full accumulated history when the id is absent, so
-  long fixed-session histories do not make collection slow.
+  long fixed-session histories do not make collection slow. `collect`
+  prefetches all sent/unknown targets in parallel (8 workers) while ledger
+  transitions stay serial; one session's prefetch failure is isolated to
+  that dispatch.
 - **A report contract.** Each package ends with a required structured block
   (`status / commits / tests / decisions / unresolved`) that `collect`
   parses mechanically. The block's fields may be on separate lines or all

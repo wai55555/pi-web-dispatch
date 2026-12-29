@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `collect` now prefetches messages for all sent/unknown targets with a
+  thread pool of 8 workers using the tail-paging fetch, so several slow
+  sessions are fetched in parallel instead of sequentially. Ledger
+  transitions in reconcile remain serial, and a prefetch failure is
+  isolated per dispatch through the existing per-dispatch error handling
+  without aborting the rest of the collect.
 - `collect` and `watch` now page back from the message tail instead of
   reading full session history: `fetch_messages_page` returns
   `(messages, start, total)` (defaulting `start` to 0 and `total` to the

@@ -46,6 +46,7 @@ Exit codes:
   7  steer not sent (pi-web unreachable; --steer is never queued)
 """
 import argparse
+import concurrent.futures
 import contextlib
 import datetime
 import fcntl
@@ -3845,9 +3846,28 @@ def cmd_collect(args):
         print(f"collect: warning: statuses unavailable; abandonment deferred "
               f"({statuses_error})")
     now = time.time()
-    msg_cache = {}
     rows = []
     had_ledger_error = False
+
+    def prefetch_messages(st):
+        did = st["dispatch_id"]
+        proj = get_project(registry, st["project"])
+        session = st.get("session") or proj.get("session")
+        return fetch_messages_for_dispatch(session, proj["cwd"], did)
+
+    prefetched = {}
+    prefetch_targets = [s for s in targets
+                        if s.get("state") in ("sent", "unknown")]
+    if prefetch_targets:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futures = {pool.submit(prefetch_messages, st):
+                       st["dispatch_id"] for st in prefetch_targets}
+            for fut in concurrent.futures.as_completed(futures):
+                did = futures[fut]
+                try:
+                    prefetched[did] = fut.result()
+                except Exception as e:
+                    prefetched[did] = e
     for st in sorted(targets, key=lambda s: s.get("state_ts") or 0):
         did = st["dispatch_id"]
         age = fmt_age(now - st["state_ts"]) if st.get("state_ts") else "-"
@@ -3856,11 +3876,13 @@ def cmd_collect(args):
             session = st.get("session") or proj.get("session")
             msgs = None
             if st["state"] in ("sent", "unknown"):
-                cache_key = (session, did)
-                if cache_key not in msg_cache:
-                    msg_cache[cache_key] = fetch_messages_for_dispatch(
+                if did in prefetched:
+                    msgs = prefetched[did]
+                    if isinstance(msgs, Exception):
+                        raise msgs
+                else:
+                    msgs = fetch_messages_for_dispatch(
                         session, proj["cwd"], did)
-                msgs = msg_cache[cache_key]
             cur, note = reconcile_dispatch(
                 st, proj, "collect", now=now, msgs=msgs, statuses=statuses,
                 refetch_statuses=False,

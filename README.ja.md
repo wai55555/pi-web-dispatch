@@ -32,7 +32,9 @@ Claude Code、Grok Build、あるいは単なるスクリプトやスケジュ�
 - **ページング収集。** `collect`（と `watch`）はセッションのメッセージ
   末尾から読み始め、dispatch id が見つかるまで `before=start` で遡り、
   見つからない場合は蓄積した全履歴を返すため、長い固定セッションでも
-  収集が遅くなりません。
+  収集が遅くなりません。`collect` は sent/unknown の全対象を並行（8
+  ワーカー）で先読みし、台帳遷移は直列のままです。1セッションの先読み
+  失敗はその dispatch に隔離されます。
 - **報告契約。** 各パッケージの末尾に構造化ブロック
   （`status / commits / tests / decisions / unresolved`）を必須とし、
   `collect` が機械解析します。各フィールドは別行でも、マーカー後の同じ

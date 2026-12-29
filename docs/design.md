@@ -84,7 +84,11 @@ Subcommands:
   advance the ledger. It reads the tail 400 and pages back with
   `before=start` until the dispatch id appears (or the head is reached),
   returning the accumulated full history if the id is never found; watch's
-  reconcile uses the same fetch when messages are not supplied.
+  reconcile uses the same fetch when messages are not supplied. `collect`
+  prefetches messages for all sent/unknown targets with a thread pool of
+  8 workers; ledger transitions in reconcile stay serial and a prefetch
+  failure is isolated per dispatch by the existing per-dispatch error
+  handling so the rest of the collect continues.
 - `status`: list unfinished dispatches.
 - `flush`: send queued packages whose destination is now idle.
 - `register-session`: create a project's fixed session once and record it.

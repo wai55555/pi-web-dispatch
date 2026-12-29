@@ -922,6 +922,64 @@ def test_collect_finds_dispatch_deep_in_history(env):
     assert pd.derive_states(pd.read_ledger())[did]["state"] == "replied"
 
 
+def test_collect_prefetches_in_parallel_and_settles_all(env, monkeypatch):
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["other"] = dict(
+        reg["projects"]["demo-app"], session="sess-2",
+        cwd="/home/user/projects/demo-other")
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    env["fake"].add_session("sess-2", "/home/user/projects/demo-other")
+    did1, did2 = "1" * 16, "2" * 16
+    _seed_sent(env, did=did1, project="demo-app", session="sess-1")
+    _seed_sent(env, did=did2, project="other", session="sess-2")
+    env["fake"].messages["sess-1"].append(
+        _msg("assistant", REPORT.format(did=did1)))
+    env["fake"].messages["sess-2"].append(
+        _msg("assistant", REPORT.format(did=did2)))
+    barrier = threading.Barrier(2)
+    real_fetch = pd.fetch_messages_for_dispatch
+    seen = []
+
+    def parallel_prefetch(session, cwd, did):
+        seen.append((session, did))
+        barrier.wait(timeout=5)
+        return real_fetch(session, cwd, did)
+
+    monkeypatch.setattr(pd, "fetch_messages_for_dispatch",
+                        parallel_prefetch)
+    assert pd.main(["collect"]) == 0
+    states = pd.derive_states(pd.read_ledger())
+    assert states[did1]["state"] == "replied"
+    assert states[did2]["state"] == "replied"
+    assert len(seen) == 2
+
+
+def test_collect_prefetch_failure_isolated(env, monkeypatch):
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["other"] = dict(
+        reg["projects"]["demo-app"], session="sess-2",
+        cwd="/home/user/projects/demo-other")
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    env["fake"].add_session("sess-2", "/home/user/projects/demo-other")
+    did1, did2 = "3" * 16, "4" * 16
+    _seed_sent(env, did=did1, project="demo-app", session="sess-1")
+    _seed_sent(env, did=did2, project="other", session="sess-2")
+    env["fake"].messages["sess-1"].append(
+        _msg("assistant", REPORT.format(did=did1)))
+    real_fetch = pd.fetch_messages_for_dispatch
+
+    def flaky_prefetch(session, cwd, did):
+        if session == "sess-2":
+            raise RuntimeError("messages down")
+        return real_fetch(session, cwd, did)
+
+    monkeypatch.setattr(pd, "fetch_messages_for_dispatch", flaky_prefetch)
+    assert pd.main(["collect"]) == 0
+    states = pd.derive_states(pd.read_ledger())
+    assert states[did1]["state"] == "replied"
+    assert states[did2]["state"] == "sent"
+
+
 # ---------------------------------------------------------------- /goal mode
 def goal_args(body, goal_path="/home/user/projects/demo-app/goal-package.md"):
     return ["send", "--project", "demo-app", "--type", "spec-impl",
