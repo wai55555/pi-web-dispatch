@@ -25,6 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `collect` and `watch` now page back from the message tail instead of
+  reading full session history: `fetch_messages_page` returns
+  `(messages, start, total)` (defaulting `start` to 0 and `total` to the
+  message count when omitted), and `fetch_messages_for_dispatch` fetches
+  the tail 400 and pages older with `before=start` until the dispatch id
+  appears or the head is reached, returning the accumulated full history
+  if the id is never found. Terminal judgement semantics are unchanged.
 - A report whose fields all sit on one line after the marker (for example
   `[pi-dispatch-report] id:<id> status: done commits: <sha> tests: ...
   decisions: ... unresolved: ...`) now parses into the same fields as

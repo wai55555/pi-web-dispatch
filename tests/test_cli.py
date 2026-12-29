@@ -123,7 +123,18 @@ class FakeTransport:
             sid = path.split("/sessions/")[1].split("/")[0]
             if sid not in self.messages:
                 raise RuntimeError("no such session")
-            return {"messages": self.messages[sid]}
+            msgs = self.messages[sid]
+            total = len(msgs)
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(path).query)
+            if "limit" in query or "before" in query:
+                before = int(query.get("before", [total])[0])
+                limit = int(query.get("limit", ["100"])[0])
+                before = max(0, min(before, total))
+                start = max(0, before - limit)
+                return {"messages": msgs[start:before], "start": start,
+                        "total": total}
+            return {"messages": msgs, "start": 0, "total": total}
         if path.endswith("/operations/apply"):
             sid = path.split("/sessions/")[1].split("/")[0]
             if sid not in self.messages:
@@ -819,6 +830,96 @@ def test_collect_single_line_report_replied(env):
     assert st["state"] == "replied"
     assert st["report"]["commits"] == "abc1234"
     assert st["report"]["unresolved"] == "none"
+
+
+# ---------------------------------------------------------------- collect paging
+def test_fetch_messages_page_defaults_when_api_omits_start_total(env, monkeypatch):
+    monkeypatch.setattr(pd, "call",
+                        lambda method, path, body=None: {
+                            "messages": [{"role": "user"},
+                                         {"role": "assistant"}]})
+    msgs, start, total = pd.fetch_messages_page(
+        "sess-1", "/home/user/projects/demo-app")
+    assert len(msgs) == 2
+    assert start == 0 and total == 2
+
+
+def test_fetch_messages_for_dispatch_tail_found_stops_after_one_fetch(env, monkeypatch):
+    did = "d" * 16
+    messages = [{"role": "assistant",
+                 "content": [{"type": "text", "text": f"note {did}"}]}]
+    messages += [{"role": "assistant",
+                  "content": [{"type": "text", "text": f"row {i}"}]}
+                 for i in range(9)]
+    env["fake"].messages["sess-1"] = messages
+    paths = []
+    real_call = env["fake"].__call__
+
+    def spy(method, path, body=None):
+        if "/messages" in path:
+            paths.append(path)
+        return real_call(method, path, body)
+
+    monkeypatch.setattr(pd, "call", spy)
+    got = pd.fetch_messages_for_dispatch(
+        "sess-1", "/home/user/projects/demo-app", did)
+    assert got == messages
+    assert len(paths) == 1
+    assert "limit=400" in paths[0] and "before=" not in paths[0]
+
+
+def test_fetch_messages_for_dispatch_pages_back_in_order(env, monkeypatch):
+    did = "e" * 16
+    messages = []
+    for i in range(900):
+        text = f"row {i}"
+        if i == 100:
+            text = f"dispatch message id:{did}"
+        messages.append({"role": "assistant",
+                         "content": [{"type": "text", "text": text}]})
+    env["fake"].messages["sess-1"] = messages
+    paths = []
+    real_call = env["fake"].__call__
+
+    def spy(method, path, body=None):
+        if "/messages" in path:
+            paths.append(path)
+        return real_call(method, path, body)
+
+    monkeypatch.setattr(pd, "call", spy)
+    got = pd.fetch_messages_for_dispatch(
+        "sess-1", "/home/user/projects/demo-app", did)
+    assert got == messages[100:]
+    assert len(paths) == 2
+    assert "before=500" in paths[1]
+    assert [m["content"][0]["text"] for m in got] == [
+        m["content"][0]["text"] for m in messages[100:]]
+
+
+def test_fetch_messages_for_dispatch_missing_returns_full_history(env, monkeypatch):
+    messages = [{"role": "assistant",
+                 "content": [{"type": "text", "text": f"row {i}"}]}
+                for i in range(900)]
+    env["fake"].messages["sess-1"] = messages
+    got = pd.fetch_messages_for_dispatch(
+        "sess-1", "/home/user/projects/demo-app", "f" * 16)
+    assert got == messages
+
+
+def test_collect_finds_dispatch_deep_in_history(env):
+    did = "9" * 16
+    pd.append_ledger(did, "demo-app", "sess-1", "sent",
+                     {"content_hash": "h" * 64, "base": "b",
+                      "type": "review-fix"})
+    messages = [{"role": "assistant",
+                 "content": [{"type": "text", "text": f"row {i}"}]}
+                for i in range(900)]
+    messages[50] = _msg("user", pd.build_package(
+        did, "review-fix", "demo-app", "b", "h" * 64, "body"))
+    messages.append(_msg("assistant", REPORT.format(did=did)))
+    env["fake"].messages["sess-1"] = messages
+    assert pd.main(["collect"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "replied"
 
 
 # ---------------------------------------------------------------- /goal mode

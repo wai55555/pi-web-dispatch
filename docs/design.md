@@ -33,7 +33,8 @@ Non-goals:
 
 - Create session: `POST /api/machines/local/sessions` (body: `cwd`)
 - Read messages: `GET /api/machines/local/sessions/<id>/messages?cwd=...`
-  (optional `limit` returns the tail and carries `start`/`total`)
+  (optional `limit` returns the tail, optional `before` pages older; the
+  response carries `messages`, `start`, and `total`)
 - Send: `POST /api/machines/local/sessions/<id>/operations/apply`
   - body: `{cwd, deviceId, ackedThrough, operations: [{kind: "message",
     seq, clientMessageId, text, sentAt}]}`
@@ -80,7 +81,10 @@ Subcommands:
   default: returns once PI WEB accepts the package. `--wait N` waits for the
   structured reply (interactive use).
 - `collect`: check uncollected dispatches against the session's messages and
-  advance the ledger.
+  advance the ledger. It reads the tail 400 and pages back with
+  `before=start` until the dispatch id appears (or the head is reached),
+  returning the accumulated full history if the id is never found; watch's
+  reconcile uses the same fetch when messages are not supplied.
 - `status`: list unfinished dispatches.
 - `flush`: send queued packages whose destination is now idle.
 - `register-session`: create a project's fixed session once and record it.

@@ -1322,6 +1322,64 @@ def fetch_messages(session, cwd, limit=None):
     return res["messages"]
 
 
+def fetch_messages_page(session, cwd, limit=400, before=None):
+    """Fetch one page of messages, returning (messages, start, total).
+
+    The messages API pages from the tail: limit returns the last messages
+    and start/total give the page position. start defaults to 0 and total to
+    the message count when the response omits them.
+    """
+    if not _valid_session_id(session):
+        raise ValueError("invalid session id")
+    if not isinstance(cwd, str) or not cwd:
+        raise ValueError("invalid cwd")
+    params = {"cwd": cwd, "limit": limit}
+    if before is not None:
+        params["before"] = before
+    q = urllib.parse.urlencode(params)
+    res = call("GET", f"/api/machines/{MACHINE}/sessions/{session}/messages?{q}")
+    if not isinstance(res, dict) or "messages" not in res \
+            or not isinstance(res["messages"], list):
+        raise ValueError("messages response is malformed")
+    msgs = res["messages"]
+    start = res.get("start", 0)
+    total = res.get("total", len(msgs))
+    if start is None:
+        start = 0
+    if total is None:
+        total = len(msgs)
+    if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+        raise ValueError("messages response has invalid start")
+    return msgs, start, total
+
+
+def fetch_messages_for_dispatch(session, cwd, dispatch_id):
+    """Fetch from the tail, paging back until the dispatch id appears.
+
+    Returns the accumulated history (oldest first). If the id is never
+    found, the full history is returned so classification is unchanged.
+    """
+    msgs, start, _total = fetch_messages_page(session, cwd, limit=400)
+
+    def includes_id(messages):
+        return any(dispatch_id in message_text(m) for m in messages)
+
+    seen_starts = set()
+    while start > 0 and not includes_id(msgs):
+        if start in seen_starts:
+            break
+        seen_starts.add(start)
+        older, older_start, _ = fetch_messages_page(
+            session, cwd, limit=400, before=start)
+        if older_start >= start:
+            if older:
+                msgs = older + msgs
+            break
+        msgs = older + msgs
+        start = older_start
+    return msgs
+
+
 def fetch_statuses():
     res = call("GET", f"/api/machines/{MACHINE}/sessions/statuses")
     if not isinstance(res, dict):
@@ -2997,7 +3055,7 @@ def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
         return cur, decision["note"]
 
     if msgs is None:
-        msgs = fetch_messages(session, proj["cwd"])
+        msgs = fetch_messages_for_dispatch(session, proj["cwd"], did)
     status_absent = False
     if statuses is None and refetch_statuses:
         try:
@@ -3798,9 +3856,11 @@ def cmd_collect(args):
             session = st.get("session") or proj.get("session")
             msgs = None
             if st["state"] in ("sent", "unknown"):
-                if session not in msg_cache:
-                    msg_cache[session] = fetch_messages(session, proj["cwd"])
-                msgs = msg_cache[session]
+                cache_key = (session, did)
+                if cache_key not in msg_cache:
+                    msg_cache[cache_key] = fetch_messages_for_dispatch(
+                        session, proj["cwd"], did)
+                msgs = msg_cache[cache_key]
             cur, note = reconcile_dispatch(
                 st, proj, "collect", now=now, msgs=msgs, statuses=statuses,
                 refetch_statuses=False,

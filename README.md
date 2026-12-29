@@ -30,6 +30,10 @@ with any of them. What it adds over sending a raw message:
 - **A ledger.** Every dispatch is an append-only JSONL event stream
   (`queued → sent → replied / blocked / unknown …`). State is derived from
   events; there is no overwrite-style state file to corrupt.
+- **Paged collection.** `collect` (and `watch`) reads the session message
+  tail first and pages back with `before=start` until the dispatch id is
+  found, returning the full accumulated history when the id is absent, so
+  long fixed-session histories do not make collection slow.
 - **A report contract.** Each package ends with a required structured block
   (`status / commits / tests / decisions / unresolved`) that `collect`
   parses mechanically. The block's fields may be on separate lines or all

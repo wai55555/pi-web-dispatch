@@ -29,6 +29,10 @@ Claude Code、Grok Build、あるいは単なるスクリプトやスケジュ�
 - **台帳。** すべての dispatch は追記専用 JSONL のイベント列
   （`queued → sent → replied / blocked / unknown …`）です。状態はイベント
   から導出し、上書き式の状態ファイルは持ちません。
+- **ページング収集。** `collect`（と `watch`）はセッションのメッセージ
+  末尾から読み始め、dispatch id が見つかるまで `before=start` で遡り、
+  見つからない場合は蓄積した全履歴を返すため、長い固定セッションでも
+  収集が遅くなりません。
 - **報告契約。** 各パッケージの末尾に構造化ブロック
   （`status / commits / tests / decisions / unresolved`）を必須とし、
   `collect` が機械解析します。各フィールドは別行でも、マーカー後の同じ
