@@ -1045,7 +1045,8 @@ def validate_put_target(path):
     if not is_win and not path.startswith("/"):
         raise ValidationError(f"put target must be an absolute path: {path!r}")
     body = path[2:] if is_win else path
-    parts = [c for c in re.split(r"[\\/]+", body) if c != ""]
+    parts = [c for c in re.split(r"[\\/]+", body)
+             if c not in ("", ".")]
     if not parts:
         raise ValidationError(f"put target must name a file: {path!r}")
     for comp in parts:
@@ -1061,6 +1062,30 @@ def validate_put_target(path):
             f"put target extension {ext!r} is not allowed "
             f"(allowed: {' '.join(PUT_TARGET_EXTENSIONS)}): {path!r}")
     return path
+
+
+def _parse_put_file_spec(spec):
+    """Split a --put-file LOCAL=ABSOLUTE_PATH spec.
+
+    Local paths and targets may contain '='; choose the last '=' that
+    yields an absolute target path. Reject ambiguous/unparseable specs.
+    """
+    if not isinstance(spec, str) or "=" not in spec:
+        raise ValidationError(
+            f"--put-file must be LOCAL=ABSOLUTE_PATH: {spec!r}")
+    idx = len(spec)
+    while True:
+        idx = spec.rfind("=", 0, idx)
+        if idx <= 0:
+            break
+        local, target = spec[:idx], spec[idx + 1:]
+        if local and target and (
+                target.startswith("/")
+                or re.match(r"^[A-Za-z]:[\\/]", target)):
+            return local, target
+    raise ValidationError(
+        f"--put-file must be LOCAL=ABSOLUTE_PATH with an absolute target: "
+        f"{spec!r}")
 
 
 def build_goal_put_first_message(dispatch_id, goal_path, manifest_path,
@@ -1086,6 +1111,18 @@ def _normalize_put_path(path):
     if re.match(r"^[A-Za-z]:[\\/]", path):
         return ntpath.normpath(path), "\\"
     return posixpath.normpath(path), "/"
+
+
+def put_target_key(path):
+    """Comparison key for duplicate target detection.
+
+    Normalizes redundant separators/dot segments and folds case for Windows
+    drive paths (case-insensitive filesystems).
+    """
+    norm, sep = _normalize_put_path(path)
+    if sep == "\\" or re.match(r"^[A-Za-z]:", norm):
+        return ntpath.normcase(norm).casefold()
+    return norm
 
 
 def _resolve_put_workspace(target, workspaces):
@@ -1189,6 +1226,38 @@ def _put_file_once(ws, relative, data, overwrite):
             f"PUT failed for {relative}: {type(e).__name__}: {e}") from e
 
 
+def _delete_workspace_file(ws, relative):
+    q = urllib.parse.urlencode({"path": relative})
+    path = (f"/api/machines/{MACHINE}/projects/"
+            f"{urllib.parse.quote(ws['projectId'], safe='')}/workspaces/"
+            f"{urllib.parse.quote(ws['workspaceId'], safe='')}/file?{q}")
+    try:
+        status, body = raw_call("DELETE", path)
+    except Exception as e:
+        raise PlacementError(
+            f"DELETE failed for {relative}: {type(e).__name__}: {e}") from e
+    if status != 200:
+        raise PlacementError(
+            f"DELETE for {relative} returned HTTP {status}: "
+            f"{(body[:200] or b'').decode('utf-8', 'replace')}")
+
+
+def _readback_info_identical(info, data, sha):
+    if not isinstance(info, dict):
+        return False
+    size = info.get("size")
+    if isinstance(size, bool) or not isinstance(size, int) \
+            or size != len(data):
+        return False
+    content = info.get("content")
+    if not isinstance(content, str):
+        return False
+    if info.get("truncated"):
+        prefix = content.encode("utf-8")
+        return len(prefix) <= len(data) and data.startswith(prefix)
+    return hashlib.sha256(content.encode("utf-8")).hexdigest() == sha
+
+
 def _readback_identical(ws, relative, data, sha):
     """Check an existing workspace file matches data. Aborts on read failure."""
     try:
@@ -1202,19 +1271,11 @@ def _readback_identical(ws, relative, data, sha):
     info = _json_body(body)
     if not isinstance(info, dict):
         raise PlacementError(f"readback for {relative} is malformed")
-    size = info.get("size")
-    if isinstance(size, bool) or not isinstance(size, int) \
-            or size != len(data):
-        return False
-    if info.get("truncated"):
-        return True
-    content = info.get("content")
-    if not isinstance(content, str):
-        return False
-    return hashlib.sha256(content.encode("utf-8")).hexdigest() == sha
+    return _readback_info_identical(info, data, sha)
 
 
 def _place_workspace_file(ws, relative, data, target, overwrite_allowed):
+    """Place one file; returns "created" | "already" | "overwritten"."""
     sha = hashlib.sha256(data).hexdigest()
     status, body = _put_file_once(ws, relative, data, False)
     if status == 200:
@@ -1225,7 +1286,8 @@ def _place_workspace_file(ws, relative, data, target, overwrite_allowed):
             raise PlacementError(
                 f"PUT response size did not match for {target}: "
                 f"expected {len(data)}, got {size!r}")
-        return
+        created = info.get("created") is True if isinstance(info, dict) else False
+        return "created" if created else "already"
     info = _json_body(body)
     already = status in (400, 409)
     if already and isinstance(info, dict):
@@ -1238,7 +1300,7 @@ def _place_workspace_file(ws, relative, data, target, overwrite_allowed):
             f"PUT for {target} returned HTTP {status}: "
             f"{(body[:200] or b'').decode('utf-8', 'replace')}")
     if _readback_identical(ws, relative, data, sha):
-        return
+        return "already"
     if not overwrite_allowed:
         raise PlacementError(
             f"existing file differs for {target}; use --put-overwrite to replace it")
@@ -1254,16 +1316,10 @@ def _place_workspace_file(ws, relative, data, target, overwrite_allowed):
         raise PlacementError(
             f"overwrite PUT response size did not match for {target}: "
             f"expected {len(data)}, got {size!r}")
+    return "overwritten"
 
 
-def place_put_first_files(entries, manifest_path, manifest_bytes,
-                          overwrite_allowed):
-    """Place entry + referenced files + manifest, in that order.
-
-    Returns the list of placed target paths. All targets are resolved
-    against registered workspaces before any PUT, so a target outside every
-    workspace aborts (ValidationError) with nothing placed.
-    """
+def _resolve_put_first_files(entries, manifest_path, manifest_bytes):
     workspaces = _workspace_catalog()
     all_files = [(target, data, sha)
                  for target, data, sha in entries]
@@ -1273,10 +1329,67 @@ def place_put_first_files(entries, manifest_path, manifest_bytes,
     for target, data, sha in all_files:
         ws, rel = _resolve_put_workspace(target, workspaces)
         resolved.append((target, data, sha, ws, rel))
-    placed = []
+    return resolved
+
+
+def validate_put_first_preview(entries, manifest_path, manifest_bytes,
+                               overwrite_allowed):
+    """Dry-run validation: resolve workspaces and check existing files
+    without PUT/DELETE (no placement side effects)."""
+    resolved = _resolve_put_first_files(entries, manifest_path, manifest_bytes)
     for target, data, sha, ws, rel in resolved:
-        _place_workspace_file(ws, rel, data, target, overwrite_allowed)
-        placed.append(target)
+        try:
+            status, body = raw_call("GET", _ws_file_path(ws, rel))
+        except Exception as e:
+            raise PlacementError(
+                f"workspace check failed for {target}: "
+                f"{type(e).__name__}: {e}") from e
+        if status == 404:
+            continue
+        if status != 200:
+            raise PlacementError(
+                f"workspace check GET for {target} returned HTTP {status}")
+        info = _json_body(body)
+        if not isinstance(info, dict):
+            raise PlacementError(
+                f"workspace check response for {target} is malformed")
+        if _readback_info_identical(info, data, sha):
+            continue
+        if not overwrite_allowed:
+            raise PlacementError(
+                f"existing file differs for {target}; use --put-overwrite to replace it")
+    return resolved
+
+
+def place_put_first_files(entries, manifest_path, manifest_bytes,
+                          overwrite_allowed):
+    """Place entry + referenced files + manifest, in that order.
+
+    Returns the list of placed target paths. All targets are resolved
+    against registered workspaces before any PUT, so a target outside every
+    workspace aborts (ValidationError) with nothing placed. If a later PUT
+    fails, files newly created by this run are deleted again; pre-existing
+    files (identical or overwritten) are never deleted.
+    """
+    resolved = _resolve_put_first_files(entries, manifest_path,
+                                        manifest_bytes)
+    placed = []
+    created = []
+    try:
+        for target, data, sha, ws, rel in resolved:
+            outcome = _place_workspace_file(
+                ws, rel, data, target, overwrite_allowed)
+            placed.append(target)
+            if outcome == "created":
+                created.append((target, ws, rel))
+    except Exception:
+        for target, ws, rel in reversed(created):
+            try:
+                _delete_workspace_file(ws, rel)
+            except Exception as e:
+                print(f"warning: could not roll back placed file {target}: "
+                      f"{type(e).__name__}: {e}", file=sys.stderr)
+        raise
     return placed
 
 
@@ -1290,20 +1403,23 @@ def put_first_conflict(states, targets):
     Overwriting files that another queued or running put-first dispatch
     still refers to would let its /goal execute this package instead.
     """
-    wanted = {t for t in targets if isinstance(t, str)}
+    wanted = {put_target_key(t) for t in targets if isinstance(t, str)}
     for did, st in states.items():
         if not isinstance(st, dict) \
                 or st.get("state") not in _PUT_FIRST_ACTIVE_STATES:
             continue
-        used = set()
+        used = {}
         placed = st.get("placed_targets")
         if isinstance(placed, list):
-            used.update(t for t in placed if isinstance(t, str))
+            for t in placed:
+                if isinstance(t, str):
+                    used[put_target_key(t)] = t
         if isinstance(st.get("manifest_path"), str):
-            used.add(st["manifest_path"])
-        overlap = wanted & used
+            used[put_target_key(st["manifest_path"])] = st["manifest_path"]
+        overlap = wanted & set(used)
         if overlap:
-            return did, sorted(overlap)[0]
+            key = sorted(overlap)[0]
+            return did, used[key]
     return None
 
 
@@ -1378,34 +1494,76 @@ def fetch_messages_page(session, cwd, limit=400, before=None):
         total = len(msgs)
     if isinstance(start, bool) or not isinstance(start, int) or start < 0:
         raise ValueError("messages response has invalid start")
+    if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+        raise ValueError("messages response has invalid total")
     return msgs, start, total
 
 
+MAX_MESSAGE_FETCH_PAGES = 1000
+
+
+def _message_contains_id_token(messages, dispatch_id):
+    pattern = re.compile(
+        rf"(?<![A-Za-z0-9_-]){re.escape(dispatch_id)}(?![A-Za-z0-9_-])")
+    return any(pattern.search(message_text(m)) for m in messages)
+
+
+def fetch_messages_for_dispatches(session, cwd, dispatch_ids, limit=400):
+    """Fetch from the tail, paging back once for several dispatch ids.
+
+    Each page is fetched at most once per session. For each dispatch id,
+    returns the accumulated history from the page where the id first
+    appears (as a whole token) through the tail; if an id is never found,
+    the full history is returned. A non-progressing page or too many pages
+    raises ValueError instead of looping forever.
+    """
+    ids = list(dict.fromkeys(dispatch_ids))
+    if not ids:
+        return {}
+    msgs, start, total = fetch_messages_page(
+        session, cwd, limit=limit)
+    results = {}
+    remaining = set(ids)
+    pages = 0
+    max_pages = min(MAX_MESSAGE_FETCH_PAGES,
+                    max(1, (total + limit - 1) // limit + 1))
+    seen_starts = set()
+    while True:
+        for did in list(remaining):
+            if _message_contains_id_token(msgs, did):
+                results[did] = msgs
+                remaining.remove(did)
+        if not remaining or start <= 0:
+            break
+        if start in seen_starts:
+            raise ValueError(
+                "messages paging did not progress (repeated start)")
+        if pages >= max_pages:
+            raise ValueError(
+                f"messages paging exceeded the page bound ({max_pages})")
+        seen_starts.add(start)
+        older, older_start, _ = fetch_messages_page(
+            session, cwd, limit=limit, before=start)
+        pages += 1
+        if older_start < 0 or older_start >= start:
+            raise ValueError(
+                "messages paging did not progress (start did not decrease)")
+        msgs = older + msgs
+        start = older_start
+    for did in remaining:
+        results[did] = msgs
+    return results
+
+
 def fetch_messages_for_dispatch(session, cwd, dispatch_id):
-    """Fetch from the tail, paging back until the dispatch id appears.
+    """Fetch from the tail, paging back until the dispatch id appears
+    as a whole token.
 
     Returns the accumulated history (oldest first). If the id is never
     found, the full history is returned so classification is unchanged.
     """
-    msgs, start, _total = fetch_messages_page(session, cwd, limit=400)
-
-    def includes_id(messages):
-        return any(dispatch_id in message_text(m) for m in messages)
-
-    seen_starts = set()
-    while start > 0 and not includes_id(msgs):
-        if start in seen_starts:
-            break
-        seen_starts.add(start)
-        older, older_start, _ = fetch_messages_page(
-            session, cwd, limit=400, before=start)
-        if older_start >= start:
-            if older:
-                msgs = older + msgs
-            break
-        msgs = older + msgs
-        start = older_start
-    return msgs
+    return fetch_messages_for_dispatches(
+        session, cwd, [dispatch_id])[dispatch_id]
 
 
 def fetch_statuses():
@@ -2261,22 +2419,16 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id,
             if not inline:
                 break
             name, value = inline.group(1), inline.group(2)
-            if name == "unresolved":
+            field_idx = _REPORT_FIELD_NAMES.index(name)
+            later_fields = _REPORT_FIELD_NAMES[field_idx + 1:]
+            if not later_fields:
                 report[name] = value.strip()
                 break
-            if name == "decisions":
-                # Decisions is free text (it can contain earlier field names
-                # such as "tests:"); only a following canonical unresolved
-                # field starts a new field on the same line.
-                nxt = re.search(r"\s+unresolved\s*:", value)
-                if nxt:
-                    report[name] = value[:nxt.start()].strip()
-                    rest = value[nxt.start():].strip()
-                    continue
-                report[name] = value.strip()
-                break
+            # Only the first occurrence of a later canonical field starts a
+            # new field on the same line; free-text values containing an
+            # earlier (or repeated) field name stay intact.
             nxt = re.search(
-                r"\s+(status|commits|tests|decisions|unresolved)\s*:", value)
+                r"\s+(?:" + "|".join(later_fields) + r")\s*:", value)
             if nxt:
                 report[name] = value[:nxt.start()].strip()
                 rest = value[nxt.start():].strip()
@@ -3413,25 +3565,20 @@ def _cmd_send_locked(args):
     if put_first:
         manifest_path = args.goal_path + ".manifest.json"
         validate_put_target(manifest_path)
-        seen_targets = {args.goal_path}
+        seen_targets = {put_target_key(args.goal_path)}
         put_entries.append((args.goal_path, body_bytes,
                             hashlib.sha256(body_bytes).hexdigest()))
         for spec in put_specs:
-            if not isinstance(spec, str) or "=" not in spec:
-                raise ValidationError(
-                    f"--put-file must be LOCAL=ABSOLUTE_PATH: {spec!r}")
-            local, target = spec.split("=", 1)
-            if not local or not target:
-                raise ValidationError(
-                    f"--put-file must be LOCAL=ABSOLUTE_PATH: {spec!r}")
+            local, target = _parse_put_file_spec(spec)
             validate_put_target(target)
-            if target in seen_targets:
+            target_key = put_target_key(target)
+            if target_key in seen_targets:
                 raise ValidationError(f"duplicate put target: {target!r}")
             data = _read_local_text_bytes(local, label="--put-file")
             sha = hashlib.sha256(data).hexdigest()
-            seen_targets.add(target)
+            seen_targets.add(target_key)
             put_entries.append((target, data, sha))
-        if manifest_path in seen_targets:
+        if put_target_key(manifest_path) in seen_targets:
             raise ValidationError(f"duplicate put target: {manifest_path!r}")
         put_manifest_path = manifest_path
         manifest_obj = {"files": [
@@ -3627,6 +3774,29 @@ def _cmd_send_locked(args):
                 print(f"session-message hash check: {'duplicate found' if hit else 'no duplicate'}")
         except Exception as e:
             print(f"preflight: unreachable ({e})")
+        if put_first:
+            try:
+                conflict = put_first_conflict(
+                    derive_states(read_ledger()), put_placed_targets)
+            except LedgerReadError as e:
+                print(f"ERROR: put-first conflict check failed: {e}",
+                      file=sys.stderr)
+                return 3
+            if conflict:
+                conflict_did, conflict_target = conflict
+                print(f"ERROR: put-first target {conflict_target} is in use "
+                      f"by unfinished dispatch {conflict_did}; wait for it "
+                      "to finish before placing files", file=sys.stderr)
+                return 3
+            try:
+                validate_put_first_preview(
+                    put_entries, put_manifest_path, put_manifest_bytes,
+                    put_overwrite)
+            except PlacementError as e:
+                print(f"ERROR: put-first placement failed: {e}",
+                      file=sys.stderr)
+                return 3
+            print("put-first: targets verified (no files placed)")
         print("--- package head ---")
         print("\n".join(package_text.splitlines()[:6]))
         return 0
@@ -3742,8 +3912,14 @@ def _cmd_send_locked(args):
                          require_history=send_started_with_history,
                       history_snapshot=send_history_snapshot,
                       detected_by="send")
+        if result == "record-failed-refused":
+            msg = (f"ERROR: steer dispatch {dispatch_id} was refused but the "
+                   "terminal state could not be recorded in the ledger; not "
+                   "reported as steered")
+            print(msg, file=sys.stderr)
+            return 5
         if result in ("record-failed", "record-failed-applied",
-                      "record-failed-unknown", "record-failed-refused"):
+                      "record-failed-unknown"):
             print(f"ERROR: steer dispatch {dispatch_id} was applied but could "
                   "not be recorded in the ledger; not reported as steered",
                   file=sys.stderr)
@@ -3826,11 +4002,23 @@ def _cmd_send_locked(args):
                      require_history=send_started_with_history,
                       history_snapshot=send_history_snapshot,
                       detected_by="send")
+    if result == "record-failed-refused":
+        msg = (f"ERROR: dispatch {dispatch_id} was refused but the terminal "
+               "state could not be recorded in the ledger; not reported as "
+               "sent")
+        if put_first:
+            msg += ("; put-first files are placed but the ledger has no "
+                    "record, so the target-conflict check cannot see them")
+        print(msg, file=sys.stderr)
+        return 5
     if result in ("record-failed", "record-failed-applied",
-                  "record-failed-unknown", "record-failed-refused"):
-        print(f"ERROR: dispatch {dispatch_id} was applied but could not be "
-              "recorded in the ledger; not reported as sent",
-              file=sys.stderr)
+                  "record-failed-unknown"):
+        msg = (f"ERROR: dispatch {dispatch_id} was applied but could not be "
+               "recorded in the ledger; not reported as sent")
+        if put_first:
+            msg += ("; put-first files are placed but the ledger has no "
+                    "record, so the target-conflict check cannot see them")
+        print(msg, file=sys.stderr)
         return 5
     if result == "refused":
         print(f"REFUSED: dispatch {dispatch_id} was refused by pi-web; "
@@ -3906,25 +4094,47 @@ def cmd_collect(args):
     rows = []
     had_ledger_error = False
 
-    def prefetch_messages(st):
-        did = st["dispatch_id"]
-        proj = get_project(registry, st["project"])
-        session = st.get("session") or proj.get("session")
-        return fetch_messages_for_dispatch(session, proj["cwd"], did)
+    def prefetch_group(session, cwd, dispatch_ids):
+        if len(dispatch_ids) == 1:
+            did = dispatch_ids[0]
+            return {did: fetch_messages_for_dispatch(session, cwd, did)}
+        return fetch_messages_for_dispatches(session, cwd, dispatch_ids)
 
     prefetched = {}
     prefetch_targets = [s for s in targets
                         if s.get("state") in ("sent", "unknown")]
-    if prefetch_targets:
+    groups = {}
+    for st in prefetch_targets:
+        did = st["dispatch_id"]
+        try:
+            proj = get_project(registry, st["project"])
+            session = st.get("session") or proj.get("session")
+            cwd = proj["cwd"]
+        except Exception as e:
+            prefetched[did] = e
+            continue
+        groups.setdefault((session, cwd), []).append(did)
+    if groups:
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            futures = {pool.submit(prefetch_messages, st):
-                       st["dispatch_id"] for st in prefetch_targets}
+            futures = {pool.submit(prefetch_group, key[0], key[1], dids):
+                       dids for key, dids in groups.items()}
             for fut in concurrent.futures.as_completed(futures):
-                did = futures[fut]
+                dids = futures[fut]
                 try:
-                    prefetched[did] = fut.result()
+                    result = fut.result()
+                    if not isinstance(result, dict):
+                        raise ValueError(
+                            "messages prefetch result is not an object")
                 except Exception as e:
-                    prefetched[did] = e
+                    for did in dids:
+                        prefetched[did] = e
+                else:
+                    for did in dids:
+                        if did in result:
+                            prefetched[did] = result[did]
+                        else:
+                            prefetched[did] = ValueError(
+                                "messages prefetch result is missing a dispatch")
     for st in sorted(targets, key=lambda s: s.get("state_ts") or 0):
         did = st["dispatch_id"]
         age = fmt_age(now - st["state_ts"]) if st.get("state_ts") else "-"

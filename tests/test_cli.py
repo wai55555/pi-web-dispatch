@@ -38,7 +38,9 @@ class FakeTransport:
              "label": "demo-app", "isMain": True}]}
         self.ws_files = {}
         self.ws_puts = []
+        self.ws_deletes = []
         self.ws_fail_put = False
+        self.ws_fail_put_paths = set()
         self.ws_truncate = False
 
     def add_session(self, sid, cwd="/home/user/projects/demo-app"):
@@ -93,7 +95,8 @@ class FakeTransport:
                     self.ws_puts.append({"pid": pid, "wid": wid, "path": rel,
                                          "overwrite": overwrite,
                                          "bytes": data})
-                    if self.ws_fail_put:
+                    if self.ws_fail_put \
+                            or rel in self.ws_fail_put_paths:
                         return 500, json.dumps({"error": "disk full"}).encode()
                     existed = key in self.ws_files
                     if existed and not overwrite:
@@ -105,6 +108,13 @@ class FakeTransport:
                         {"path": rel, "size": len(data),
                          "modifiedAt": "2026-12-29T00:00:00.000Z",
                          "created": not existed}).encode("utf-8")
+                if method == "DELETE":
+                    self.ws_deletes.append({"pid": pid, "wid": wid,
+                                            "path": rel})
+                    existed = key in self.ws_files
+                    self.ws_files.pop(key, None)
+                    return 200, json.dumps(
+                        {"path": rel, "existed": existed}).encode("utf-8")
         raise AssertionError(f"unexpected raw call: {method} {path}")
 
     def __call__(self, method, path, body=None):
@@ -736,6 +746,170 @@ def test_put_first_truncated_readback_identical_size_accepted(env):
     assert env["fake"].apply_count == 1
 
 
+def test_put_first_truncated_readback_compares_prefix(env):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("new specification text", encoding="utf-8")
+    target = "/home/user/projects/demo-app/spec.md"
+    env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] = b"old specification text"
+    env["fake"].ws_truncate = True
+    rc = pd.main(put_first_args(env, [(spec, target)]))
+    assert rc == 3
+    assert env["fake"].apply_count == 0
+    assert env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] == \
+        b"old specification text"
+
+
+def test_put_first_partial_placement_rolls_back_created_files(env):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec body", encoding="utf-8")
+    env["fake"].ws_fail_put_paths.add("goal-package.md.manifest.json")
+    rc = pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")]))
+    assert rc == 3
+    assert env["fake"].apply_count == 0
+    assert env["fake"].ws_files == {}
+    deleted = [d["path"] for d in env["fake"].ws_deletes]
+    assert "spec.md" in deleted and "goal-package.md" in deleted
+
+
+def test_put_first_rollback_keeps_preexisting_identical_file(env):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec body", encoding="utf-8")
+    spec_key = ("proj-1", "ws-1", "spec.md")
+    env["fake"].ws_files[spec_key] = spec.read_bytes()
+    env["fake"].ws_fail_put_paths.add("goal-package.md.manifest.json")
+    assert pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")])) == 3
+    assert env["fake"].ws_files[spec_key] == spec.read_bytes()
+    deleted = [d["path"] for d in env["fake"].ws_deletes]
+    assert "goal-package.md" in deleted
+    assert "spec.md" not in deleted
+
+
+@pytest.mark.parametrize("targets", [
+    ("/home/user/projects/demo-app/sub//spec.md",
+     "/home/user/projects/demo-app/sub/spec.md"),
+    ("/home/user/projects/demo-app/sub/./spec.md",
+     "/home/user/projects/demo-app/sub/spec.md"),
+    ("C:/Repo/Spec.md", "c:\\repo\\spec.md"),
+])
+def test_put_first_duplicate_targets_normalized(env, targets):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+    rc = pd.main(put_first_args(env, [(spec, targets[0]), (spec, targets[1])]))
+    assert rc == 6
+    assert env["fake"].ws_puts == []
+    assert env["fake"].apply_count == 0
+
+
+def test_put_first_put_file_local_path_with_equals(env):
+    local = env["tmp"] / "a=b.md"
+    local.write_text("equals in local filename", encoding="utf-8")
+    target = "/home/user/projects/demo-app/spec.md"
+    assert pd.main(put_first_args(env, [(local, target)])) == 0
+    assert env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] == local.read_bytes()
+    assert pd.main(send_args(env["body"]) + [
+        "--goal", "--goal-path", PUT_GOAL, "--put-first",
+        "--put-file", "local=relative.md"]) == 6
+    assert env["fake"].apply_count == 1
+
+
+def test_put_first_dry_run_validates_targets_without_placing(env, capsys):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+    args = put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")]) + ["--dry-run"]
+    assert pd.main(args) == 0
+    assert "targets verified" in capsys.readouterr().out
+    assert env["fake"].ws_puts == []
+    assert env["fake"].ws_deletes == []
+    assert env["fake"].apply_count == 0
+    # outside workspace -> exit 6, still nothing placed
+    outside = put_first_args(
+        env, [(spec, "/home/user/projects/other/spec.md")]) + ["--dry-run"]
+    assert pd.main(outside) == 6
+    assert env["fake"].ws_puts == []
+    # differing existing without --put-overwrite -> exit 3, nothing placed
+    env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] = b"different"
+    assert pd.main(args) == 3
+    assert env["fake"].ws_puts == []
+    # with --put-overwrite the dry-run validates cleanly
+    overwrite_args = put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")],
+        overwrite=True) + ["--dry-run"]
+    assert pd.main(overwrite_args) == 0
+    assert env["fake"].ws_puts == []
+
+
+def test_refused_record_failure_wording(env, monkeypatch, capsys):
+    env["fake"].refused_sessions.add("sess-1")
+
+    def boom(*a, **kw):
+        raise RuntimeError("ledger full")
+
+    monkeypatch.setattr(pd, "append_ledger_if_clean", boom)
+    rc = pd.main(send_args(env["body"]))
+    assert rc == 5
+    err = capsys.readouterr().err
+    assert "was refused" in err
+    assert "could not be recorded" in err
+    assert "was applied" not in err
+
+
+def test_put_first_record_failed_warns_conflict_blind_spot(env, monkeypatch,
+                                                          capsys):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+
+    def boom(*a, **kw):
+        raise RuntimeError("ledger full")
+
+    monkeypatch.setattr(pd, "append_ledger_if_clean", boom)
+    rc = pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")]))
+    assert rc == 5
+    err = capsys.readouterr().err
+    assert "target-conflict check cannot see them" in err
+
+
+def test_put_first_conflict_blocks_for_sent_and_unknown(env, capsys):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec v1", encoding="utf-8")
+    target = "/home/user/projects/demo-app/spec.md"
+    # sent first dispatch conflicts
+    assert pd.main(put_first_args(env, [(spec, target)])) == 0
+    assert len(env["fake"].ws_puts) == 3
+    spec.write_text("spec v2", encoding="utf-8")
+    assert pd.main(put_first_args(env, [(spec, target)], overwrite=True)) == 3
+    assert len(env["fake"].ws_puts) == 3
+    assert env["fake"].apply_count == 1
+    # unknown first dispatch (ledger detail carries placed targets) conflicts
+    did = "5" * 16
+    pd.append_ledger(did, "demo-app", "sess-1", "unknown",
+                     {"content_hash": "h" * 64, "base": "b",
+                      "type": "spec-impl", "mode": "goal",
+                      "goal_path": PUT_GOAL,
+                      "manifest_path": PUT_MANIFEST,
+                      "placed_targets": [PUT_GOAL, target, PUT_MANIFEST]})
+    assert pd.main(put_first_args(env, [(spec, target)], overwrite=True)) == 3
+    assert len(env["fake"].ws_puts) == 3
+    assert "unfinished dispatch" in capsys.readouterr().err
+
+
+def test_put_first_model_mismatch_places_nothing(env):
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["demo-app"]["expected_model"] = "provider-a/model-x"
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    env["fake"].statuses["sess-1"]["model"] = {
+        "provider": "provider-b", "id": "model-y"}
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+    assert pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")])) == 3
+    assert env["fake"].ws_puts == []
+    assert env["fake"].apply_count == 0
+
+
 # ---------------------------------------------------------------- message tail fetch
 def test_fetch_messages_passes_limit_only_when_given(env, monkeypatch):
     seen = []
@@ -858,6 +1032,44 @@ def test_parse_report_single_line_stops_at_next_marker():
     assert pd.parse_report(bad, did) is None
 
 
+def test_parse_report_single_line_canonical_field_order():
+    did = "0123456789abcdef"
+    # unresolved is the last field: an earlier field name in its value stays
+    rep = pd.parse_report(
+        f"[pi-dispatch-report] id:{did} status: done "
+        "unresolved: status: unknown", did)
+    assert rep["status"] == "done"
+    assert rep["unresolved"] == "status: unknown"
+    # repeated / earlier field names inside a value are not split off
+    rep2 = pd.parse_report(
+        f"[pi-dispatch-report] id:{did} status: done "
+        "commits: see status: unknown tests: ok decisions: none "
+        "unresolved: none", did)
+    assert rep2["status"] == "done"
+    assert rep2["commits"] == "see status: unknown"
+    assert rep2["tests"] == "ok"
+    rep3 = pd.parse_report(
+        f"[pi-dispatch-report] id:{did} status: done "
+        "commits: fixes commits: more tests: ok decisions: none "
+        "unresolved: none", did)
+    assert rep3["commits"] == "fixes commits: more"
+    assert rep3["tests"] == "ok"
+    # later fields still split in canonical order
+    rep4 = pd.parse_report(
+        f"[pi-dispatch-report] id:{did} status: done commits: abc "
+        "tests: ok decisions: none unresolved: status: unknown", did)
+    assert rep4["status"] == "done" and rep4["tests"] == "ok"
+    assert rep4["decisions"] == "none"
+    assert rep4["unresolved"] == "status: unknown"
+    # out-of-order fields are not promoted into new fields
+    rep5 = pd.parse_report(
+        f"[pi-dispatch-report] id:{did} status: done tests: ok "
+        "commits: later", did)
+    assert rep5["status"] == "done"
+    assert rep5["tests"] == "ok commits: later"
+    assert "commits" not in rep5
+
+
 def test_collect_single_line_report_replied(env):
     assert pd.main(send_args(env["body"])) == 0
     did = _sent_dispatch_id(env)
@@ -960,6 +1172,97 @@ def test_collect_finds_dispatch_deep_in_history(env):
     env["fake"].messages["sess-1"] = messages
     assert pd.main(["collect"]) == 0
     assert pd.derive_states(pd.read_ledger())[did]["state"] == "replied"
+
+
+def test_fetch_messages_paging_non_progress_raises(env, monkeypatch):
+    def stuck_call(method, path, body=None):
+        return {"messages": [
+            {"role": "assistant",
+             "content": [{"type": "text", "text": "row"}]}],
+            "start": 500, "total": 900}
+
+    monkeypatch.setattr(pd, "call", stuck_call)
+    with pytest.raises(ValueError, match="did not progress"):
+        pd.fetch_messages_for_dispatch(
+            "sess-1", "/home/user/projects/demo-app", "a" * 16)
+
+
+def test_fetch_messages_paging_page_bound_raises(env, monkeypatch):
+    monkeypatch.setattr(pd, "MAX_MESSAGE_FETCH_PAGES", 5)
+    calls = []
+
+    def slow_call(method, path, body=None):
+        calls.append(path)
+        query = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(path).query)
+        before = int(query.get("before", ["100000"])[0])
+        start = max(0, before - 1) if before < 100000 else 99000
+        if before >= 99999:
+            start = 99000
+        return {"messages": [
+            {"role": "assistant",
+             "content": [{"type": "text", "text": f"r{before}"}]}],
+            "start": start, "total": 100000}
+
+    monkeypatch.setattr(pd, "call", slow_call)
+    with pytest.raises(ValueError, match="page bound"):
+        pd.fetch_messages_for_dispatch(
+            "sess-1", "/home/user/projects/demo-app", "b" * 16)
+
+
+def test_fetch_messages_for_dispatch_requires_whole_id_token(env):
+    did = "abcd1234abcd1234"
+    messages = [{"role": "assistant",
+                 "content": [{"type": "text", "text": f"row {i}"}]}
+                for i in range(900)]
+    messages[100] = _msg("user", f"id:{did} dispatch")
+    # partial mention in the tail must not stop paging early
+    messages[-1] = _msg("assistant", f"prefix{did}suffix")
+    env["fake"].messages["sess-1"] = messages
+    got = pd.fetch_messages_for_dispatch(
+        "sess-1", "/home/user/projects/demo-app", did)
+    assert got == messages[100:]
+
+
+def test_collect_dedupes_prefetch_per_session(env, monkeypatch):
+    did1, did2 = "a" * 16, "b" * 16
+    for did in (did1, did2):
+        pd.append_ledger(did, "demo-app", "sess-1", "sent",
+                         {"content_hash": "h" * 64, "base": "b",
+                          "type": "review-fix"})
+        env["fake"].messages["sess-1"].append(
+            _msg("assistant", REPORT.format(did=did)))
+    paths = []
+    real_call = env["fake"].__call__
+
+    def spy(method, path, body=None):
+        if "/messages" in path:
+            paths.append(path)
+        return real_call(method, path, body)
+
+    monkeypatch.setattr(pd, "call", spy)
+    assert pd.main(["collect"]) == 0
+    states = pd.derive_states(pd.read_ledger())
+    assert states[did1]["state"] == "replied"
+    assert states[did2]["state"] == "replied"
+    assert len(paths) == 1
+    assert "limit=400" in paths[0]
+
+
+def test_collect_prefetch_state_change_window_is_safe(env, monkeypatch):
+    did = "c" * 16
+    pd.append_ledger(did, "demo-app", "sess-1", "sent",
+                     {"content_hash": "h" * 64, "base": "b",
+                      "type": "review-fix"})
+    real_fetch = pd.fetch_messages_for_dispatch
+
+    def sneaky_fetch(session, cwd, dispatch_id):
+        pd.append_ledger(did, "demo-app", "sess-1", "cancelled", {})
+        return real_fetch(session, cwd, dispatch_id)
+
+    monkeypatch.setattr(pd, "fetch_messages_for_dispatch", sneaky_fetch)
+    assert pd.main(["collect"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "cancelled"
 
 
 def test_collect_prefetches_in_parallel_and_settles_all(env, monkeypatch):
