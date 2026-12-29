@@ -33,13 +33,27 @@ Non-goals:
 
 - Create session: `POST /api/machines/local/sessions` (body: `cwd`)
 - Read messages: `GET /api/machines/local/sessions/<id>/messages?cwd=...`
+  (optional `limit` returns the tail, optional `before` pages older; the
+  response carries `messages`, `start`, and `total`)
 - Send: `POST /api/machines/local/sessions/<id>/operations/apply`
   - body: `{cwd, deviceId, ackedThrough, operations: [{kind: "message",
     seq, clientMessageId, text, sentAt}]}`
   - `seq` is a per-device sequence number kept by this tool. If it drifts,
     the response's `standing.appliedThrough` resynchronizes it (up to 4 tries).
+  - `results[0].status` may also be `refused` (for example an archived
+    read-only session, observed with `httpStatus` 400 and error text):
+    deterministic non-delivery, recorded as `abandoned`/`refused` without
+    advancing the saved seq.
 - Read statuses: `GET /api/machines/local/sessions/statuses`
   → `{sessionId, isStreaming, activity.phase, model}`
+- Workspace file placement (put-first):
+  `GET /api/machines/local/projects`, then
+  `GET /api/machines/local/projects/<projectId>/workspaces`, then
+  `PUT /api/machines/local/projects/<projectId>/workspaces/<workspaceId>/file?path=<relative>&overwrite=false`
+  with raw bytes, and `GET .../file?path=<relative>` for readback. Success
+  requires HTTP 200 with the response `size` equal to the byte length; an
+  already-exists answer is verified by readback (same size and matching
+  sha256, or a truncated readback).
 - Version: `GET /api/pi-web/status` (used by `doctor`)
 
 These routes are PI WEB's internal client protocol, not a documented public
@@ -67,7 +81,22 @@ Subcommands:
   default: returns once PI WEB accepts the package. `--wait N` waits for the
   structured reply (interactive use).
 - `collect`: check uncollected dispatches against the session's messages and
-  advance the ledger.
+  advance the ledger. It reads the tail 400 and pages back with
+  `before=start` until the dispatch id appears as a whole token (or the
+  head is reached), returning the accumulated full history if the id is
+  never found; watch's reconcile uses the same fetch when messages are not
+  supplied. Paging rejects non-progressing pages (`start` not decreasing),
+  repeated starts, and more than `MAX_MESSAGE_FETCH_PAGES` (1000) pages.
+  `collect` prefetches messages for all sent/unknown targets with a thread
+  pool of 8 workers, grouping targets by session so each page is fetched
+  once per session; ledger transitions in reconcile stay serial and a
+  prefetch failure is isolated per dispatch by the existing per-dispatch
+  error handling so the rest of the collect continues. States are read
+  before the parallel prefetch; a dispatch settled or changed while
+  prefetch is in flight is protected by the conditional ledger appends
+  (`append_ledger_if_current` expected states), so stale prefetch data
+  cannot overwrite a concurrent transition (the row may show a stale note
+  until the next cycle).
 - `status`: list unfinished dispatches.
 - `flush`: send queued packages whose destination is now idle.
 - `register-session`: create a project's fixed session once and record it.
@@ -131,6 +160,21 @@ Report contract: ...
   content hash over project + base + body.
 - `decisions` is where Pi reports, per finding, whether a suggestion sent as
   a proposal was adopted or rejected with a reason.
+- All fields may also sit on one line after the marker, for example
+  `[pi-dispatch-report] id:<id> status: done commits: <sha> tests: ...
+  decisions: ... unresolved: ...`. The segment after the marker is split by
+  field name (`status|commits|tests|decisions|unresolved`), stopping at the
+  next marker, so a single-line report produces the same fields as the
+  multi-line form. Splitting honors only the canonical field order
+  (status → commits → tests → decisions → unresolved): a field name
+  earlier than or equal to the current field inside a value (for example
+  `unresolved: status: unknown` or a repeated `commits:`) stays in that
+  value, and each field is taken at its first occurrence in that order.
+  Closing and id-bearing markers, literal-`\n` fallback,
+  other-id rejection, template-echo rejection (status containing `|` or
+  `<`), status synonyms, and unknown status with filled fields as partial
+  all still apply. `decisions`/`unresolved` remain free text on a line of
+  their own (earlier field names inside their value are not split off).
 - `collect` advances a dispatch to `replied` only when this block is present
   with a single status value. The contract template itself
   (`status: <exactly one of done|partial|blocked>`, or the copied choice
@@ -218,7 +262,11 @@ retroactively considered.
    mode because the header prevents the extension from firing).
 2. Idempotency check against the ledger, then against the destination
    session's existing messages (hash marker). Identical unfinished content
-   is not sent again.
+   is not sent again. The ledger check is primary; the in-session marker
+   search is only a fallback and fetch-only tail reads (`limit=400`; `--wait`
+   polls `limit=400`; preflight existence `limit=1`) mean a marker older
+   than the tail may be missed. Collect/reconcile history reads are paged
+   from the tail; their classification semantics remain unchanged.
 3. Preflight: session registered and existing, expected model matches,
    session idle, unfinished count below `max_active`. Busy or full means
    queue, not interrupt.
@@ -230,6 +278,15 @@ retroactively considered.
    resend**. The next `collect` settles it by looking for the dispatch id in
    the session. An unknown send may or may not have landed; resending risks
    doing the work twice, while the session transcript is ground truth.
+7. If the endpoint explicitly refuses the apply (`results[0].status ==
+   `refused``), non-delivery is confirmed: keep the package copy for audit
+   and record terminal `abandoned` with `reason_code: refused`, the apply
+   response as evidence, and `detected_by` (`send` or `flush`). `send` and
+   steer print `REFUSED` and exit 3; `flush` deletes the queue file and
+   reports refused. A refused dispatch frees `max_active` and does not block
+   a same-content resend; `collect` also settles a legacy `unknown` whose
+   recorded apply detail shows a refusal immediately, without the idle guard
+   or the 30-minute grace.
 
 PI WEB unreachable at send time queues the package instead of failing, so a
 scheduler loop can simply retry on its next cycle.
@@ -506,6 +563,11 @@ but only on conclusive evidence:
 - **queue-lost**: a `queued` dispatch whose queue file is gone (it was
   invalidated or cleaned up). A queue file in a terminal state is never
   sent by `flush`.
+- **refused**: an `operations/apply` result with `status: refused`
+  (deterministic non-delivery). Settles immediately; no idle guard and no
+  grace period apply, including for a legacy `unknown` whose recorded
+  apply detail contains the refused result and whose message is absent
+  from the session.
 
 The ledger event carries `reason_code`, the measured `evidence`
 (session phase, last activity, dispatch/tail message positions and stop
@@ -559,12 +621,86 @@ Design points, each from an observed failure mode:
   is queued, fails, or its completion report cannot be confirmed, `/goal`
   is not sent; rerunning resumes, with the already-saved package passing
   via duplicate detection.
+- `--put-first` places the files directly through the PI WEB workspace file
+  API instead of transcribing them: the entry file (`--body-file` to
+  `--goal-path`), each `--put-file LOCAL=ABSOLUTE_PATH`, then
+  `<goal-path>.manifest.json` last as the commit point (the manifest lists
+  each placed file's `path`, raw-byte `sha256`, and `bytes`). A local path
+  containing `=` is handled by splitting on the last `=` that yields an
+  absolute target (ambiguous specs are validation errors). Targets must
+  be absolute, whitespace-free, have no dotfile/dot-folder component, and
+  use `.md/.txt/.json/.yaml/.yml/.toml/.csv`; local files must be strict
+  UTF-8 and pass the secret scan. Duplicate targets are compared after
+  path normalization (collapsing `.`/redundant separators and folding case
+  for Windows drive paths) so `a/./b.md`/`a/b.md` or case variants cannot
+  both be placed. The longest registered workspace path containing a
+  target wins; a target outside every workspace is a validation error
+  (exit 6) with all targets resolved before any PUT so nothing is placed.
+  Placement happens only after preflight (missing session or model
+  mismatch aborts without placing anything), and an unfinished
+  (queued/sent/unknown) put-first dispatch that already uses any target
+  path (compared normalized) blocks a new placement before any PUT. If a
+  later PUT fails, files newly created by this run are deleted again
+  (DELETE workspace file); pre-existing files (identical or overwritten)
+  are never deleted. Placement failure aborts (exit 3) without sending
+  `/goal` and never falls back to save-first. An existing differing file
+  aborts unless `--put-overwrite` is given; an identical readback with
+  matching size and sha256 counts as already placed, and a truncated
+  readback is accepted only when its returned content is a prefix of the
+  local bytes. `--dry-run` validates target restrictions, workspace
+  resolution, target conflicts, and existing-file conflicts without any
+  PUT/DELETE. The `/goal` message is short and instructs verifying
+  every manifest entry's sha256 and byte count before starting (mismatch or
+  absence means no work and `status: blocked`). The content hash includes
+  each placed target path and its sha256, and the ledger detail records
+  `manifest_path` and the placed targets. `--put-first` requires `--goal`
+  and cannot be combined with `--save-first` or `--steer`.
 - The ledger records `mode: goal` and `goal_path`, preserved through
   queue → flush. The body file is hashed and validated but not sent; the
   content hash includes the goal path, so goal and normal dispatches of the
   same body are distinct.
 - Prerequisite: the pi-goal extension is installed for the target session.
   The model follows the session's settings; `expected_model` is the guard.
+
+## Known limitations
+
+- **Flush active-goal check is tail-bounded.** `flush` checks for an
+  unfinished `/goal` using only the message tail (`limit=400`). An active
+  goal whose markers (goal injection/continuation) are older than the
+  last 400 messages can be missed; the check is a performance trade-off
+  and does not page back over the whole session.
+- **`--wait` is tail-bounded.** `--wait` polls the message tail
+  (`limit=400`); a very long-running dispatch that produces more than 400
+  messages after the dispatch message (or after the report) can push the
+  awaited report out of the tail, so interactive `--wait` may time out
+  even though `collect` later finds the report by paging back.
+- **Put-first target-conflict check scope.** The check blocks a new
+  put-first placement when an unfinished (`queued`/`sent`/`unknown`)
+  put-first dispatch in this ledger uses the same normalized target. It
+  treats `replied`/`blocked`/`verified`/`closed`/
+  `cancelled`/`abandoned`/`steered` as terminal and does not prove that a
+  goal actually stopped (a goal may still be running outside the tool),
+  and goals started outside this tool or recorded in another ledger are
+  outside the check. `blocked`/`abandoned`/`cancelled` dispatches may
+  therefore share target paths with a new throw; verify the target machine
+  state before reusing paths.
+- **Unrecorded put-first files.** If a put-first dispatch places files
+  but the ledger append fails (for example a refused/applied result that
+  could not be recorded, or a queue append failure), those files exist on
+  the target machine but no ledger record is visible to the target-conflict
+  check. The failure message says the terminal state was not recorded and
+  warns that the target-conflict check cannot see those files; repair the
+  ledger and inspect/remove the placed files as needed.
+- **Partial placement rollback scope.** Rollback deletes only files newly
+  created by the failed run. A pre-existing file that was successfully
+  overwritten with `--put-overwrite` before a later failure is left
+  overwritten (the original content is not restored).
+- **Send-side reads are tail-bounded, collect paging is bounded.**
+  Send-side idempotency checks and `flush` package checks read the tail
+  (`limit=400`), so a session marker older than the tail may be missed;
+  the ledger duplicate check remains primary. Collect paging back has a
+  page bound (`MAX_MESSAGE_FETCH_PAGES`, 1000) and raises on
+  non-progressing pages, so a misbehaving API cannot loop forever.
 
 ## Error handling
 
@@ -575,7 +711,9 @@ Design points, each from an observed failure mode:
 | Session does not exist | Stop and report; never recreate automatically |
 | Model differs from `expected_model` | Stop; nothing sent |
 | Unfinished `/goal` in session | Stop (send) / hold (flush) |
+| put-first placement failure | Abort with exit 3; no `/goal` sent; never fall back to save-first |
 | `apply` not `applied` | Resync seq up to the limit, then `unknown` |
+| `apply` result `refused` | Non-delivery confirmed: terminal `abandoned` (`refused`), no seq advance, exit 3 on send/steer, queue file deleted on flush |
 | Send outcome unconfirmed | No resend; `collect` settles by dispatch id |
 | Pi does not reply for a long time | State stays `sent` during the 30-minute grace; then `abandoned` (no-report); no automatic nudging |
 | Reply lacks the structured block | State does not advance during the 30-minute grace; then `abandoned` (no-report) |

@@ -7,6 +7,93 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `send --goal --put-first` places goal files directly through PI WEB's
+  workspace file API (entry file, `--put-file` files, then
+  `<goal-path>.manifest.json` last as the commit point) and sends a short
+  `/goal` message that verifies every manifest file's sha256 and byte
+  count. Targets must be absolute, whitespace-free, free of dotfile or
+  dot-folder components, and use an allowed text extension; local files
+  must be strict UTF-8 and pass the secret scan. Targets outside every
+  registered workspace are validation errors (exit 6) with no placement;
+  placement failures abort with exit 3 and no `/goal`. An identical existing
+  file (matching size and sha256, or a truncated readback whose returned
+  content matches the local prefix) counts as already placed; differing
+  existing files require `--put-overwrite`. The content hash includes each placed
+  target path and its sha256, and the ledger detail records
+  `manifest_path` and the placed targets. `--save-first` remains the
+  small-file fallback.
+
+### Fixed
+
+- `--put-first` now rolls back files newly created by a failed run (a
+  later PUT failing deletes earlier files created by this run; pre-existing
+  files are never deleted), compares truncated readbacks' returned prefix
+  against the local bytes instead of accepting size alone, normalizes
+  targets before duplicate detection (including Windows drive case),
+  splits `--put-file` on the last `=` yielding an absolute target, and
+  validates workspace resolution, restrictions, target conflicts, and
+  existing-file conflicts in `--dry-run` without placing anything.
+- The target-conflict check now also covers normalized target paths and
+  is exercised for sent/unknown/mismatched-preflight cases; refused and
+  other ledger-recording failures no longer claim the terminal state was
+  recorded, and put-first record failures warn that the target-conflict
+  check cannot see the placed files. Known limitations of the check and
+  tail-bounded reads are documented.
+- Paging now matches dispatch ids as whole tokens, deduplicates prefetch
+  per session, guards against non-progressing pages and repeated starts,
+  and caps paging at 1000 pages. The collect parallel-prefetch snapshot
+  window stays safe through conditional ledger transitions and is
+  documented.
+- Single-line report fields only split on later canonical field names
+  (`status`/`commits`/`tests`/`decisions`/`unresolved`), so a value
+  containing an earlier or repeated field name stays intact.
+- `--put-first` now places files only after preflight (a missing session or
+  model mismatch aborts without placing anything) and refuses before
+  placement when an unfinished (queued/sent/unknown) put-first dispatch
+  already uses any of the same target paths, so a second send cannot
+  overwrite the files or manifest that a queued first dispatch will run.
+- `collect` now prefetches messages for all sent/unknown targets with a
+  thread pool of 8 workers using the tail-paging fetch, so several slow
+  sessions are fetched in parallel instead of sequentially. Ledger
+  transitions in reconcile remain serial, and a prefetch failure is
+  isolated per dispatch through the existing per-dispatch error handling
+  without aborting the rest of the collect.
+- `collect` and `watch` now page back from the message tail instead of
+  reading full session history: `fetch_messages_page` returns
+  `(messages, start, total)` (defaulting `start` to 0 and `total` to the
+  message count when omitted), and `fetch_messages_for_dispatch` fetches
+  the tail 400 and pages older with `before=start` until the dispatch id
+  appears or the head is reached, returning the accumulated full history
+  if the id is never found. Terminal judgement semantics are unchanged.
+- A report whose fields all sit on one line after the marker (for example
+  `[pi-dispatch-report] id:<id> status: done commits: <sha> tests: ...
+  decisions: ... unresolved: ...`) now parses into the same fields as
+  the multi-line form instead of being treated as no report and settled
+  as abandoned/no-report after the grace period. Fields are split by field
+  name within the segment after the marker, stopping at the next marker,
+  preserving closing/id-bearing markers, literal-`\n` fallback, other-id
+  rejection, template-echo rejection, status synonyms, and unknown status
+  with filled fields as partial.
+- Send-side message reads now request only the tail (`limit=400` for the
+  idempotency marker search in send/dry-run and `--wait` polls, and
+  `limit=400` for the flush unfinished-goal check), with `limit=1` for the
+  preflight existence check, so fixed sessions with thousands of messages
+  no longer time out on send/dry-run. The ledger duplicate check stays
+  primary and the in-session marker search is a fallback, so a marker
+  older than the tail may be missed. Collect/reconcile history reads are
+  paged from the tail with the same classification semantics.
+- An `operations/apply` response whose result status is `refused`
+  (deterministic non-delivery, e.g. an archived read-only session) is now
+  terminalized as `abandoned` with `reason_code: refused` and the apply
+  response as evidence instead of `unknown`. `send`/steer print a
+  `REFUSED` message and exit 3; `flush` deletes the queue file and
+  reports refused. Refused dispatches occupy no `max_active` slot and do
+  not block a same-content resend, and a legacy `unknown` dispatch whose
+  recorded apply detail shows a refusal settles without the idle guard
+  or 30-minute grace.
+
 ## [0.5.0] - 2026-12-26
 
 ### Changed

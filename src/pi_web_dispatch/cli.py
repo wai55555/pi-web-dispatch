@@ -13,7 +13,9 @@ Usage:
        extension fires. --body-file is the local copy of the goal package on
        the target machine; it is hashed and validated, not sent.
        Add --save-first to save the package to the target machine, confirm
-       completion, and then send /goal, all in one command.)
+       completion, and then send /goal, all in one command. Add --put-first
+       to place the entry file and --put-file targets through the pi-web
+       workspace file API, write a manifest last, and send a short /goal.)
   pi-web-dispatch collect
   pi-web-dispatch status
   pi-web-dispatch flush
@@ -35,13 +37,16 @@ Exit codes:
   1  watch cycle recorded errors (details in its JSON output)
   2  --wait timed out (the dispatch itself was accepted; state stays "sent")
   3  configuration error (unknown project, unregistered/missing session,
-     model mismatch, active /goal, doctor could not reach pi-web)
+     model mismatch, active /goal, doctor could not reach pi-web), an
+     apply refused (non-delivery confirmed; restore or replace the
+     session before resending), or a put-first placement failure
   4  queued (destination busy, or max_active reached, or pi-web unreachable)
   5  send outcome unknown (recorded as "unknown"; never resent automatically)
-  6  package validation error
+  6  package validation error (including put-first target/local file checks)
   7  steer not sent (pi-web unreachable; --steer is never queued)
 """
 import argparse
+import concurrent.futures
 import contextlib
 import datetime
 import fcntl
@@ -49,11 +54,14 @@ import hashlib
 import json
 import stat
 import math
+import ntpath
 import os
+import posixpath
 import re
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -100,6 +108,32 @@ def call(method, path, body=None):
                                  headers=headers)
     with _opener().open(req, timeout=120) as r:
         return json.loads(r.read().decode())
+
+
+def raw_call(method, path, data=None, content_type=None):
+    """Call the pi-web API with raw bytes; returns (status, body_bytes).
+
+    Non-2xx HTTP responses are returned instead of raised so callers can
+    inspect the status (for example a workspace file that already exists).
+    Network errors still raise. Tests replace this function.
+    """
+    headers = {}
+    if content_type:
+        headers["Content-Type"] = content_type
+    token = os.environ.get("PI_WEB_ACCESS_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(base_url() + path, data=data, method=method,
+                                 headers=headers)
+    try:
+        with _opener().open(req, timeout=120) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read()
+        except Exception:
+            body = b""
+        return e.code, body
 
 
 # ---------------------------------------------------------------- data directory
@@ -804,7 +838,9 @@ def derive_states(events):
         st["state_ts"] = parse_ts(ev.get("ts"))
         st.setdefault("first_ts", st["state_ts"])
         det = ev.get("detail") or {}
-        for k in ("content_hash", "base", "type", "mode", "goal_path"):
+        st["detail"] = det
+        for k in ("content_hash", "base", "type", "mode", "goal_path",
+                  "manifest_path", "placed_targets"):
             if k in det:
                 st[k] = det[k]
         if ev["event"] == "replied":
@@ -879,6 +915,10 @@ class LockPathError(OSError):
     pass
 
 
+class PlacementError(Exception):
+    """Workspace file placement failed (put-first); the /goal is not sent."""
+
+
 class ValidationError(Exception):
     pass
 
@@ -894,6 +934,13 @@ def compute_content_hash(project, base, body):
     return h.hexdigest()
 
 
+def _scan_secrets(text):
+    for pat in SECRET_PATTERNS:
+        if pat.search(text):
+            raise ValidationError(
+                f"possible secret detected in body: {pat.pattern}")
+
+
 def validate_body(body, dtype, allowed_types):
     """Validate a package body; raise ValidationError on any problem."""
     if not isinstance(allowed_types, list) \
@@ -905,9 +952,7 @@ def validate_body(body, dtype, allowed_types):
             f"type {dtype!r} is not allowed for this project (allowed: {sorted(allowed_types)})")
     if not body or not body.strip():
         raise ValidationError("body is empty")
-    for pat in SECRET_PATTERNS:
-        if pat.search(body):
-            raise ValidationError(f"possible secret detected in body: {pat.pattern}")
+    _scan_secrets(body)
 
 
 def build_package(dispatch_id, dtype, project, base, content_hash, body):
@@ -983,6 +1028,416 @@ def build_goal_message(dispatch_id, goal_path, content_hash, body=""):
     )
 
 
+PUT_TARGET_EXTENSIONS = (".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".csv")
+
+
+def validate_put_target(path):
+    """Validate a put-first target path.
+
+    Absolute, no whitespace, no dotfile/dot-folder component (covers .git
+    and .env), and a text extension from a small allowlist.
+    """
+    if not isinstance(path, str) or not path:
+        raise ValidationError("put target path is empty")
+    if "\x00" in path or any(c.isspace() for c in path):
+        raise ValidationError(f"put target must not contain whitespace: {path!r}")
+    is_win = re.match(r"^[A-Za-z]:[\\/]", path) is not None
+    if not is_win and not path.startswith("/"):
+        raise ValidationError(f"put target must be an absolute path: {path!r}")
+    body = path[2:] if is_win else path
+    parts = [c for c in re.split(r"[\\/]+", body)
+             if c not in ("", ".")]
+    if not parts:
+        raise ValidationError(f"put target must name a file: {path!r}")
+    for comp in parts:
+        if comp.startswith("."):
+            raise ValidationError(
+                f"put target must not contain a dotfile or dot-folder component: {path!r}")
+    base = parts[-1]
+    if "." not in base:
+        raise ValidationError(f"put target must have an allowed extension: {path!r}")
+    ext = "." + base.rsplit(".", 1)[1]
+    if ext not in PUT_TARGET_EXTENSIONS:
+        raise ValidationError(
+            f"put target extension {ext!r} is not allowed "
+            f"(allowed: {' '.join(PUT_TARGET_EXTENSIONS)}): {path!r}")
+    return path
+
+
+def _parse_put_file_spec(spec):
+    """Split a --put-file LOCAL=ABSOLUTE_PATH spec.
+
+    Local paths and targets may contain '='; choose the last '=' that
+    yields an absolute target path. Reject ambiguous/unparseable specs.
+    """
+    if not isinstance(spec, str) or "=" not in spec:
+        raise ValidationError(
+            f"--put-file must be LOCAL=ABSOLUTE_PATH: {spec!r}")
+    idx = len(spec)
+    while True:
+        idx = spec.rfind("=", 0, idx)
+        if idx <= 0:
+            break
+        local, target = spec[:idx], spec[idx + 1:]
+        if local and target and (
+                target.startswith("/")
+                or re.match(r"^[A-Za-z]:[\\/]", target)):
+            return local, target
+    raise ValidationError(
+        f"--put-file must be LOCAL=ABSOLUTE_PATH with an absolute target: "
+        f"{spec!r}")
+
+
+def build_goal_put_first_message(dispatch_id, goal_path, manifest_path,
+                                 content_hash):
+    """Short /goal message for put-first: the files are already placed."""
+    return (
+        f"/goal Read {goal_path} and complete the work exactly as instructed there.\n\n"
+        f"Before starting, read {manifest_path} and verify that every listed "
+        "file exists with the recorded sha256 and byte count. If the manifest "
+        "is missing, or any file is absent or does not match, do no work and "
+        "finish blocked with the reason.\n\n"
+        "On completion, include the following structured block, filled in "
+        "with values and keeping the exact line format, in the goal_complete "
+        "summary (not in final text). If you cannot complete the work or need "
+        "a decision, write status: blocked with the reason in the summary "
+        "and stop:\n"
+        + REPORT_BLOCK_SPEC.format(dispatch_id=dispatch_id).replace("  ", "")
+        + f"\n(hash:{content_hash[:12]})\n"
+    )
+
+
+def _normalize_put_path(path):
+    if re.match(r"^[A-Za-z]:[\\/]", path):
+        return ntpath.normpath(path), "\\"
+    return posixpath.normpath(path), "/"
+
+
+def put_target_key(path):
+    """Comparison key for duplicate target detection.
+
+    Normalizes redundant separators/dot segments and folds case for Windows
+    drive paths (case-insensitive filesystems).
+    """
+    norm, sep = _normalize_put_path(path)
+    if sep == "\\" or re.match(r"^[A-Za-z]:", norm):
+        return ntpath.normcase(norm).casefold()
+    return norm
+
+
+def _resolve_put_workspace(target, workspaces):
+    """Resolve the longest registered workspace path containing target."""
+    t_norm, sep = _normalize_put_path(target)
+    best = None
+    for ws in workspaces:
+        wpath = ws.get("path")
+        if not isinstance(wpath, str) or not wpath:
+            continue
+        r_norm, r_sep = _normalize_put_path(wpath)
+        if r_sep != sep:
+            continue
+        prefix = r_norm if r_norm.endswith(r_sep) else r_norm + r_sep
+        if not t_norm.startswith(prefix) or len(t_norm) <= len(prefix):
+            continue
+        rel = t_norm[len(prefix):]
+        if not rel or rel.startswith(r_sep) or ".." in rel.split(r_sep):
+            continue
+        if best is None or len(r_norm) > len(best[0]):
+            best = (r_norm, rel, ws)
+    if best is None:
+        raise ValidationError(
+            f"put target is outside every registered workspace: {target!r}")
+    rel = best[1].replace("\\", "/")
+    return best[2], rel
+
+
+def _json_body(body):
+    try:
+        return json.loads(body.decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _workspace_catalog():
+    """Fetch all registered workspaces through the pi-web workspace API."""
+    def get_json(path):
+        try:
+            status, body = raw_call("GET", path)
+        except Exception as e:
+            raise PlacementError(
+                f"could not reach pi-web workspace API ({path}): "
+                f"{type(e).__name__}: {e}") from e
+        if status != 200:
+            raise PlacementError(
+                f"workspace API GET {path} returned HTTP {status}")
+        data = _json_body(body)
+        if data is None:
+            raise PlacementError(f"workspace API GET {path} returned invalid JSON")
+        return data
+
+    projects = get_json(f"/api/machines/{MACHINE}/projects")
+    if isinstance(projects, dict) and "projects" in projects:
+        projects = projects.get("projects")
+    if not isinstance(projects, list):
+        raise PlacementError("workspace API projects response is malformed")
+    workspaces = []
+    for proj in projects:
+        if not isinstance(proj, dict):
+            raise PlacementError("workspace API project entry is malformed")
+        pid = proj.get("id")
+        if not isinstance(pid, str) or not pid:
+            raise PlacementError("workspace API project entry has no id")
+        data = get_json(
+            f"/api/machines/{MACHINE}/projects/"
+            f"{urllib.parse.quote(pid, safe='')}/workspaces")
+        ws_list = data.get("workspaces") if isinstance(data, dict) else data
+        if not isinstance(ws_list, list):
+            raise PlacementError(
+                f"workspace API workspaces response for project {pid} is malformed")
+        for ws in ws_list:
+            if not isinstance(ws, dict):
+                raise PlacementError("workspace API workspace entry is malformed")
+            wid = ws.get("id")
+            wpath = ws.get("path")
+            if not isinstance(wid, str) or not wid \
+                    or not isinstance(wpath, str) or not wpath:
+                raise PlacementError("workspace API workspace entry is malformed")
+            workspaces.append({"projectId": pid, "workspaceId": wid,
+                               "path": wpath})
+    return workspaces
+
+
+def _ws_file_path(ws, relative, overwrite=None):
+    params = {"path": relative}
+    if overwrite is not None:
+        params["overwrite"] = "true" if overwrite else "false"
+    q = urllib.parse.urlencode(params)
+    return (f"/api/machines/{MACHINE}/projects/"
+            f"{urllib.parse.quote(ws['projectId'], safe='')}/workspaces/"
+            f"{urllib.parse.quote(ws['workspaceId'], safe='')}/file?{q}")
+
+
+def _put_file_once(ws, relative, data, overwrite):
+    try:
+        return raw_call("PUT", _ws_file_path(ws, relative, overwrite),
+                        data, content_type="application/octet-stream")
+    except Exception as e:
+        raise PlacementError(
+            f"PUT failed for {relative}: {type(e).__name__}: {e}") from e
+
+
+def _delete_workspace_file(ws, relative):
+    q = urllib.parse.urlencode({"path": relative})
+    path = (f"/api/machines/{MACHINE}/projects/"
+            f"{urllib.parse.quote(ws['projectId'], safe='')}/workspaces/"
+            f"{urllib.parse.quote(ws['workspaceId'], safe='')}/file?{q}")
+    try:
+        status, body = raw_call("DELETE", path)
+    except Exception as e:
+        raise PlacementError(
+            f"DELETE failed for {relative}: {type(e).__name__}: {e}") from e
+    if status != 200:
+        raise PlacementError(
+            f"DELETE for {relative} returned HTTP {status}: "
+            f"{(body[:200] or b'').decode('utf-8', 'replace')}")
+
+
+def _readback_info_identical(info, data, sha):
+    if not isinstance(info, dict):
+        return False
+    size = info.get("size")
+    if isinstance(size, bool) or not isinstance(size, int) \
+            or size != len(data):
+        return False
+    content = info.get("content")
+    if not isinstance(content, str):
+        return False
+    if info.get("truncated"):
+        prefix = content.encode("utf-8")
+        return len(prefix) <= len(data) and data.startswith(prefix)
+    return hashlib.sha256(content.encode("utf-8")).hexdigest() == sha
+
+
+def _readback_identical(ws, relative, data, sha):
+    """Check an existing workspace file matches data. Aborts on read failure."""
+    try:
+        status, body = raw_call("GET", _ws_file_path(ws, relative))
+    except Exception as e:
+        raise PlacementError(
+            f"readback failed for {relative}: {type(e).__name__}: {e}") from e
+    if status != 200:
+        raise PlacementError(
+            f"readback GET for {relative} returned HTTP {status}")
+    info = _json_body(body)
+    if not isinstance(info, dict):
+        raise PlacementError(f"readback for {relative} is malformed")
+    return _readback_info_identical(info, data, sha)
+
+
+def _place_workspace_file(ws, relative, data, target, overwrite_allowed):
+    """Place one file; returns "created" | "already" | "overwritten"."""
+    sha = hashlib.sha256(data).hexdigest()
+    status, body = _put_file_once(ws, relative, data, False)
+    if status == 200:
+        info = _json_body(body)
+        size = info.get("size") if isinstance(info, dict) else None
+        if isinstance(size, bool) or not isinstance(size, int) \
+                or size != len(data):
+            raise PlacementError(
+                f"PUT response size did not match for {target}: "
+                f"expected {len(data)}, got {size!r}")
+        created = info.get("created") is True if isinstance(info, dict) else False
+        return "created" if created else "already"
+    info = _json_body(body)
+    already = status in (400, 409)
+    if already and isinstance(info, dict):
+        err = str(info.get("error") or info.get("code") or "").lower()
+        already = status == 409 or "exist" in err or "already" in err
+    else:
+        already = status == 409
+    if not already:
+        raise PlacementError(
+            f"PUT for {target} returned HTTP {status}: "
+            f"{(body[:200] or b'').decode('utf-8', 'replace')}")
+    if _readback_identical(ws, relative, data, sha):
+        return "already"
+    if not overwrite_allowed:
+        raise PlacementError(
+            f"existing file differs for {target}; use --put-overwrite to replace it")
+    status, body = _put_file_once(ws, relative, data, True)
+    if status != 200:
+        raise PlacementError(
+            f"overwrite PUT for {target} returned HTTP {status}: "
+            f"{(body[:200] or b'').decode('utf-8', 'replace')}")
+    info = _json_body(body)
+    size = info.get("size") if isinstance(info, dict) else None
+    if isinstance(size, bool) or not isinstance(size, int) \
+            or size != len(data):
+        raise PlacementError(
+            f"overwrite PUT response size did not match for {target}: "
+            f"expected {len(data)}, got {size!r}")
+    return "overwritten"
+
+
+def _resolve_put_first_files(entries, manifest_path, manifest_bytes):
+    workspaces = _workspace_catalog()
+    all_files = [(target, data, sha)
+                 for target, data, sha in entries]
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    all_files.append((manifest_path, manifest_bytes, manifest_sha))
+    resolved = []
+    for target, data, sha in all_files:
+        ws, rel = _resolve_put_workspace(target, workspaces)
+        resolved.append((target, data, sha, ws, rel))
+    return resolved
+
+
+def validate_put_first_preview(entries, manifest_path, manifest_bytes,
+                               overwrite_allowed):
+    """Dry-run validation: resolve workspaces and check existing files
+    without PUT/DELETE (no placement side effects)."""
+    resolved = _resolve_put_first_files(entries, manifest_path, manifest_bytes)
+    for target, data, sha, ws, rel in resolved:
+        try:
+            status, body = raw_call("GET", _ws_file_path(ws, rel))
+        except Exception as e:
+            raise PlacementError(
+                f"workspace check failed for {target}: "
+                f"{type(e).__name__}: {e}") from e
+        if status == 404:
+            continue
+        if status != 200:
+            raise PlacementError(
+                f"workspace check GET for {target} returned HTTP {status}")
+        info = _json_body(body)
+        if not isinstance(info, dict):
+            raise PlacementError(
+                f"workspace check response for {target} is malformed")
+        if _readback_info_identical(info, data, sha):
+            continue
+        if not overwrite_allowed:
+            raise PlacementError(
+                f"existing file differs for {target}; use --put-overwrite to replace it")
+    return resolved
+
+
+def place_put_first_files(entries, manifest_path, manifest_bytes,
+                          overwrite_allowed):
+    """Place entry + referenced files + manifest, in that order.
+
+    Returns the list of placed target paths. All targets are resolved
+    against registered workspaces before any PUT, so a target outside every
+    workspace aborts (ValidationError) with nothing placed. If a later PUT
+    fails, files newly created by this run are deleted again; pre-existing
+    files (identical or overwritten) are never deleted.
+    """
+    resolved = _resolve_put_first_files(entries, manifest_path,
+                                        manifest_bytes)
+    placed = []
+    created = []
+    try:
+        for target, data, sha, ws, rel in resolved:
+            outcome = _place_workspace_file(
+                ws, rel, data, target, overwrite_allowed)
+            placed.append(target)
+            if outcome == "created":
+                created.append((target, ws, rel))
+    except Exception:
+        for target, ws, rel in reversed(created):
+            try:
+                _delete_workspace_file(ws, rel)
+            except Exception as e:
+                print(f"warning: could not roll back placed file {target}: "
+                      f"{type(e).__name__}: {e}", file=sys.stderr)
+        raise
+    return placed
+
+
+_PUT_FIRST_ACTIVE_STATES = ("queued", "sent", "unknown")
+
+
+def put_first_conflict(states, targets):
+    """Return (dispatch_id, target) when an unfinished put-first dispatch
+    already uses any of the target paths, else None.
+
+    Overwriting files that another queued or running put-first dispatch
+    still refers to would let its /goal execute this package instead.
+    """
+    wanted = {put_target_key(t) for t in targets if isinstance(t, str)}
+    for did, st in states.items():
+        if not isinstance(st, dict) \
+                or st.get("state") not in _PUT_FIRST_ACTIVE_STATES:
+            continue
+        used = {}
+        placed = st.get("placed_targets")
+        if isinstance(placed, list):
+            for t in placed:
+                if isinstance(t, str):
+                    used[put_target_key(t)] = t
+        if isinstance(st.get("manifest_path"), str):
+            used[put_target_key(st["manifest_path"])] = st["manifest_path"]
+        overlap = wanted & set(used)
+        if overlap:
+            key = sorted(overlap)[0]
+            return did, used[key]
+    return None
+
+
+def _read_local_text_bytes(path, label="file"):
+    """Read a local put-first file as strict UTF-8 text bytes."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError as e:
+        raise ValidationError(f"could not read {label} {path}: {e}") from e
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValidationError(
+            f"{label} {path} is not valid UTF-8: {e}") from e
+    _scan_secrets(text)
+    return data
+
+
 # ---------------------------------------------------------------- pi-web helpers
 def message_text(msg):
     """Extract plain text from a pi-web message object."""
@@ -995,17 +1450,120 @@ def message_text(msg):
     return "".join(parts)
 
 
-def fetch_messages(session, cwd):
+def fetch_messages(session, cwd, limit=None):
     if not _valid_session_id(session):
         raise ValueError("invalid session id")
     if not isinstance(cwd, str) or not cwd:
         raise ValueError("invalid cwd")
-    q = urllib.parse.urlencode({"cwd": cwd})
+    params = {"cwd": cwd}
+    if limit is not None:
+        params["limit"] = limit
+    q = urllib.parse.urlencode(params)
     res = call("GET", f"/api/machines/{MACHINE}/sessions/{session}/messages?{q}")
     if not isinstance(res, dict) or "messages" not in res \
             or not isinstance(res["messages"], list):
         raise ValueError("messages response is malformed")
     return res["messages"]
+
+
+def fetch_messages_page(session, cwd, limit=400, before=None):
+    """Fetch one page of messages, returning (messages, start, total).
+
+    The messages API pages from the tail: limit returns the last messages
+    and start/total give the page position. start defaults to 0 and total to
+    the message count when the response omits them.
+    """
+    if not _valid_session_id(session):
+        raise ValueError("invalid session id")
+    if not isinstance(cwd, str) or not cwd:
+        raise ValueError("invalid cwd")
+    params = {"cwd": cwd, "limit": limit}
+    if before is not None:
+        params["before"] = before
+    q = urllib.parse.urlencode(params)
+    res = call("GET", f"/api/machines/{MACHINE}/sessions/{session}/messages?{q}")
+    if not isinstance(res, dict) or "messages" not in res \
+            or not isinstance(res["messages"], list):
+        raise ValueError("messages response is malformed")
+    msgs = res["messages"]
+    start = res.get("start", 0)
+    total = res.get("total", len(msgs))
+    if start is None:
+        start = 0
+    if total is None:
+        total = len(msgs)
+    if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+        raise ValueError("messages response has invalid start")
+    if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+        raise ValueError("messages response has invalid total")
+    return msgs, start, total
+
+
+MAX_MESSAGE_FETCH_PAGES = 1000
+
+
+def _message_contains_id_token(messages, dispatch_id):
+    pattern = re.compile(
+        rf"(?<![A-Za-z0-9_-]){re.escape(dispatch_id)}(?![A-Za-z0-9_-])")
+    return any(pattern.search(message_text(m)) for m in messages)
+
+
+def fetch_messages_for_dispatches(session, cwd, dispatch_ids, limit=400):
+    """Fetch from the tail, paging back once for several dispatch ids.
+
+    Each page is fetched at most once per session. For each dispatch id,
+    returns the accumulated history from the page where the id first
+    appears (as a whole token) through the tail; if an id is never found,
+    the full history is returned. A non-progressing page or too many pages
+    raises ValueError instead of looping forever.
+    """
+    ids = list(dict.fromkeys(dispatch_ids))
+    if not ids:
+        return {}
+    msgs, start, total = fetch_messages_page(
+        session, cwd, limit=limit)
+    results = {}
+    remaining = set(ids)
+    pages = 0
+    max_pages = min(MAX_MESSAGE_FETCH_PAGES,
+                    max(1, (total + limit - 1) // limit + 1))
+    seen_starts = set()
+    while True:
+        for did in list(remaining):
+            if _message_contains_id_token(msgs, did):
+                results[did] = msgs
+                remaining.remove(did)
+        if not remaining or start <= 0:
+            break
+        if start in seen_starts:
+            raise ValueError(
+                "messages paging did not progress (repeated start)")
+        if pages >= max_pages:
+            raise ValueError(
+                f"messages paging exceeded the page bound ({max_pages})")
+        seen_starts.add(start)
+        older, older_start, _ = fetch_messages_page(
+            session, cwd, limit=limit, before=start)
+        pages += 1
+        if older_start < 0 or older_start >= start:
+            raise ValueError(
+                "messages paging did not progress (start did not decrease)")
+        msgs = older + msgs
+        start = older_start
+    for did in remaining:
+        results[did] = msgs
+    return results
+
+
+def fetch_messages_for_dispatch(session, cwd, dispatch_id):
+    """Fetch from the tail, paging back until the dispatch id appears
+    as a whole token.
+
+    Returns the accumulated history (oldest first). If the id is never
+    found, the full history is returned so classification is unchanged.
+    """
+    return fetch_messages_for_dispatches(
+        session, cwd, [dispatch_id])[dispatch_id]
 
 
 def fetch_statuses():
@@ -1123,12 +1681,19 @@ def _seq_lock():
 
 
 # ---------------------------------------------------------------- sending
-def apply_message(session, cwd, text, streaming_behavior=None):
-    """Send one message via operations/apply. Returns "applied" | "unknown".
+_apply_response_state = threading.local()
 
-    Seq state is read/written under a per-session lock. On communication
-    errors or repeated non-applied results, return "unknown" without
-    resending (see docs/design.md).
+
+def apply_message(session, cwd, text, streaming_behavior=None,
+                  response_out=None):
+    """Send one message via operations/apply.
+
+    Returns "applied" | "refused" | "unknown". "refused" is the endpoint's
+    explicit, deterministic non-delivery result (results[0].status ==
+    "refused"); the saved seq is not advanced. On communication errors or
+    repeated non-applied results, return "unknown" without resending (see
+    docs/design.md). When response_out is a dict, the raw apply response is
+    stored under "response".
     """
     if not _valid_session_id(session):
         raise ValueError("invalid session id")
@@ -1159,7 +1724,15 @@ def apply_message(session, cwd, text, streaming_behavior=None):
                 if not isinstance(results, list) or not results \
                         or not isinstance(results[0], dict):
                     return "unknown"
+                if results[0].get("status") == "refused":
+                    _apply_response_state.response = res
+                    if response_out is not None:
+                        response_out["response"] = res
+                    return "refused"
                 if results[0].get("status") == "applied":
+                    _apply_response_state.response = res
+                    if response_out is not None:
+                        response_out["response"] = res
                     try:
                         with _seq_lock():
                             current = load_seq()
@@ -1209,9 +1782,9 @@ def preflight(project_key, proj, states, steer=False):
     statuses = fetch_statuses()  # raises if unreachable; caller handles it
     entry = statuses.get(session)
     if entry is None:
-        # Not in statuses: confirm existence by fetching messages
+        # Not in statuses: confirm existence by fetching messages (tail only)
         try:
-            fetch_messages(session, proj["cwd"])
+            fetch_messages(session, proj["cwd"], limit=1)
         except Exception:
             return "missing", "session does not exist"
     elif not isinstance(entry, dict):
@@ -1296,6 +1869,28 @@ def _sanitize_queue_extra(extra, strict=False):
                 raise ValueError("goal extra has invalid goal_path")
             raise ValidationError("goal extra has invalid goal_path")
         out = {"mode": "goal", "goal_path": goal_path}
+        if "manifest_path" in extra or "placed_targets" in extra:
+            manifest_path = extra.get("manifest_path")
+            placed = extra.get("placed_targets")
+            valid = (isinstance(manifest_path, str)
+                     and isinstance(placed, list) and bool(placed)
+                     and all(isinstance(t, str) for t in placed)
+                     and placed[0] == goal_path
+                     and placed[-1] == manifest_path
+                     and manifest_path == goal_path + ".manifest.json")
+            if valid:
+                try:
+                    validate_put_target(manifest_path)
+                    for t in placed:
+                        validate_put_target(t)
+                except ValidationError:
+                    valid = False
+            if not valid:
+                if strict:
+                    raise ValueError("goal extra has invalid put-first metadata")
+                raise ValidationError("goal extra has invalid put-first metadata")
+            out["manifest_path"] = manifest_path
+            out["placed_targets"] = list(placed)
     return out
 
 
@@ -1351,7 +1946,7 @@ def queue_package(dispatch_id, project_key, proj, dtype, base, content_hash, pac
 def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_text,
             extra=None, streaming_behavior=None, event="sent",
             expected_states=None, require_history=None,
-            history_snapshot=None):
+            history_snapshot=None, detected_by="send"):
     """Actually send, assuming preflight passed. Returns event | "unknown" |
     "state-changed" (when expected_states no longer matches after apply)."""
     if not _valid_dispatch_id(dispatch_id):
@@ -1371,8 +1966,43 @@ def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_t
     else:
         started_with_history = bool(require_history) \
             or history_snapshot is not None
+    _apply_response_state.response = None
     outcome = apply_message(proj["session"], proj["cwd"], package_text,
                             streaming_behavior=streaming_behavior)
+    apply_response = {"response": getattr(_apply_response_state,
+                                           "response", None)}
+    if outcome == "refused":
+        _ensure_dirs()
+        try:
+            _atomic_write_text(
+                packages_dir() / f"{dispatch_id}.txt", package_text)
+        except Exception as e:
+            print(f"warning: could not save package copy for {dispatch_id}: "
+                  f"{type(e).__name__}: {e}", file=sys.stderr)
+        detail = {**(extra or {}), "content_hash": content_hash,
+                  "base": base, "type": dtype,
+                  "reason_code": "refused",
+                  "evidence": {"apply_response": apply_response.get("response")},
+                  "detected_by": detected_by}
+        try:
+            if expected_states is not None:
+                if not append_ledger_if_current(
+                        dispatch_id, project_key, proj["session"], "abandoned",
+                        detail, expected_states=expected_states,
+                        require_history=started_with_history,
+                        history_snapshot=history_snapshot):
+                    return "state-changed"
+            else:
+                append_ledger_if_clean(
+                    dispatch_id, project_key, proj["session"], "abandoned",
+                    detail, require_history=started_with_history,
+                    history_snapshot=history_snapshot)
+        except Exception as e:
+            print(f"ERROR: dispatch {dispatch_id} was refused but could not "
+                  f"be recorded in the ledger: {type(e).__name__}: {e}",
+                  file=sys.stderr)
+            return "record-failed-refused"
+        return "refused"
     if outcome == "applied":
         _ensure_dirs()
         try:
@@ -1777,6 +2407,11 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id,
         rest = _strip_marker_header_prefix(rest)
         rest = re.sub(rf"{id_re}[.,;:)!?]*", "", rest,
                       flags=re.IGNORECASE).strip().lstrip(".,;:)!? \t").strip()
+        # The segment after the marker ends at the next marker (which may
+        # sit on the same physical line in a single-line report block).
+        next_marker = rest.find(REPORT_MARKER)
+        if next_marker >= 0:
+            rest = rest[:next_marker].rstrip()
         while rest:
             inline = re.match(
                 r"^(status|commits|tests|decisions|unresolved)\s*:\s*(.*)$",
@@ -1784,11 +2419,16 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id,
             if not inline:
                 break
             name, value = inline.group(1), inline.group(2)
-            if name in ("unresolved", "decisions"):
+            field_idx = _REPORT_FIELD_NAMES.index(name)
+            later_fields = _REPORT_FIELD_NAMES[field_idx + 1:]
+            if not later_fields:
                 report[name] = value.strip()
                 break
+            # Only the first occurrence of a later canonical field starts a
+            # new field on the same line; free-text values containing an
+            # earlier (or repeated) field name stay intact.
             nxt = re.search(
-                r"\s+(status|commits|tests|decisions|unresolved)\s*:", value)
+                r"\s+(?:" + "|".join(later_fields) + r")\s*:", value)
             if nxt:
                 report[name] = value[:nxt.start()].strip()
                 rest = value[nxt.start():].strip()
@@ -2262,7 +2902,7 @@ def wait_for_reply(session, cwd, dispatch_id, wait_seconds):
             entry = statuses.get(session)
             if entry is not None and session_busy(entry):
                 continue
-            msgs = fetch_messages(session, cwd)
+            msgs = fetch_messages(session, cwd, limit=400)
             if find_report(msgs, dispatch_id):
                 for msg in msgs:
                     if msg.get("role") not in ("assistant", "toolResult"):
@@ -2366,6 +3006,27 @@ def _idle_guards_ok(status_entry, status_absent=False):
     return True
 
 
+def _find_refused_result(node):
+    """Find an apply response with results[0].status == "refused" in a
+    recorded ledger detail (retroactive detection for legacy unknowns)."""
+    if isinstance(node, dict):
+        results = node.get("results")
+        if isinstance(results, list) and results \
+                and isinstance(results[0], dict) \
+                and results[0].get("status") == "refused":
+            return node
+        for v in node.values():
+            found = _find_refused_result(v)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for v in node:
+            found = _find_refused_result(v)
+            if found is not None:
+                return found
+    return None
+
+
 def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
                       status_absent=False):
     """Pure decision function: may this dispatch be abandoned?
@@ -2425,6 +3086,11 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
 
     # unknown and the id is nowhere in the session: undelivered check
     if state == "unknown" and idx is None:
+        refused = _find_refused_result(st.get("detail"))
+        if refused is not None:
+            evidence["apply_response"] = refused
+            return abandoned("refused",
+                             "apply was refused; non-delivery confirmed")
         if not _idle_guards_ok(status_entry, status_absent):
             return keep("session not idle; undelivered check deferred")
         state_ts = st.get("state_ts")
@@ -2569,7 +3235,7 @@ def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
         return cur, decision["note"]
 
     if msgs is None:
-        msgs = fetch_messages(session, proj["cwd"])
+        msgs = fetch_messages_for_dispatch(session, proj["cwd"], did)
     status_absent = False
     if statuses is None and refetch_statuses:
         try:
@@ -2603,7 +3269,8 @@ def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
             decision = classify_dispatch(
                 st, msgs, status_entry, now, status_absent=status_absent)
             if decision["action"] == "abandoned":
-                if not allow_abandonment:
+                if not allow_abandonment \
+                        and decision["reason_code"] != "refused":
                     return cur, decision["note"]
                 if append_ledger_if_current(
                         did, st["project"], session, "abandoned",
@@ -2629,7 +3296,8 @@ def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
             decision = classify_dispatch(
                 st, msgs, status_entry, now, status_absent=status_absent)
             if decision["action"] == "abandoned":
-                if not allow_abandonment:
+                if not allow_abandonment \
+                        and decision["reason_code"] != "refused":
                     return cur, decision["note"]
                 if append_ledger_if_current(
                         did, st["project"], session, "abandoned",
@@ -2849,16 +3517,40 @@ def _cmd_send_locked(args):
         runtime_error = _project_runtime_error(proj)
         if runtime_error:
             raise ConfigError(runtime_error)
-    body = Path(args.body_file).read_text(encoding="utf-8")
-    validate_body(body, args.type, proj.get("allowed_types", []))
     steer = getattr(args, "steer", False)
-    if steer and (args.goal or getattr(args, "save_first", False)
+    save_first = getattr(args, "save_first", False)
+    put_first = getattr(args, "put_first", False)
+    put_specs = list(getattr(args, "put_file", None) or [])
+    put_overwrite = getattr(args, "put_overwrite", False)
+    if put_first:
+        if not args.goal:
+            raise ValidationError("--put-first must be combined with --goal")
+        if save_first or steer:
+            raise ValidationError(
+                "--put-first cannot be combined with --save-first / --steer")
+    elif put_specs or put_overwrite:
+        raise ValidationError(
+            "--put-file / --put-overwrite require --put-first")
+    if steer and (args.goal or save_first
                   or getattr(args, "wait", 0)):
         raise ValidationError("--steer cannot be combined with --goal / --save-first / --wait")
-    if getattr(args, "save_first", False) and not args.goal:
+    if save_first and not args.goal:
         raise ValidationError("--save-first must be combined with --goal")
+    try:
+        body_bytes = Path(args.body_file).read_bytes()
+    except OSError as e:
+        raise ValidationError(f"could not read --body-file: {e}") from e
+    try:
+        body_decoded = body_bytes.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValidationError(f"--body-file is not valid UTF-8: {e}") from e
+    body = (body_decoded if put_first
+            else body_decoded.replace("\r\n", "\n").replace("\r", "\n"))
+    validate_body(body, args.type, proj.get("allowed_types", []))
     if args.goal:
         validate_goal_path(args.goal_path)
+        if put_first:
+            validate_put_target(args.goal_path)
     elif body.lstrip().startswith("/goal"):
         # A normal package puts the body first, so a body starting with
         # /goal would fire the pi-goal extension unintentionally.
@@ -2866,7 +3558,43 @@ def _cmd_send_locked(args):
             "body starts with /goal; a normal dispatch puts the body first "
             "and would fire the goal extension. Use --goal --goal-path <path>")
 
-    hash_body = body + "\n--goal--\n" + args.goal_path if args.goal else body
+    put_entries = []
+    put_manifest_path = ""
+    put_manifest_bytes = b""
+    put_placed_targets = []
+    if put_first:
+        manifest_path = args.goal_path + ".manifest.json"
+        validate_put_target(manifest_path)
+        seen_targets = {put_target_key(args.goal_path)}
+        put_entries.append((args.goal_path, body_bytes,
+                            hashlib.sha256(body_bytes).hexdigest()))
+        for spec in put_specs:
+            local, target = _parse_put_file_spec(spec)
+            validate_put_target(target)
+            target_key = put_target_key(target)
+            if target_key in seen_targets:
+                raise ValidationError(f"duplicate put target: {target!r}")
+            data = _read_local_text_bytes(local, label="--put-file")
+            sha = hashlib.sha256(data).hexdigest()
+            seen_targets.add(target_key)
+            put_entries.append((target, data, sha))
+        if put_target_key(manifest_path) in seen_targets:
+            raise ValidationError(f"duplicate put target: {manifest_path!r}")
+        put_manifest_path = manifest_path
+        manifest_obj = {"files": [
+            {"path": target, "sha256": sha, "bytes": len(data)}
+            for target, data, sha in put_entries]}
+        put_manifest_bytes = (json.dumps(manifest_obj, ensure_ascii=False,
+                                         indent=2) + "\n").encode("utf-8")
+        put_placed_targets = ([target for target, _, _ in put_entries]
+                              + [manifest_path])
+        all_for_hash = ([(target, sha) for target, _, sha in put_entries]
+                        + [(manifest_path,
+                            hashlib.sha256(put_manifest_bytes).hexdigest())])
+        hash_body = (body + "\n--put-first--\n"
+                     + "\n".join(f"{t}\n{s}" for t, s in all_for_hash))
+    else:
+        hash_body = body + "\n--goal--\n" + args.goal_path if args.goal else body
     content_hash = compute_content_hash(args.project, args.base, hash_body)
     def ledger_gate():
         try:
@@ -2987,15 +3715,51 @@ def _cmd_send_locked(args):
 
     dispatch_id = uuid.uuid4().hex[:16]
     extra = {"mode": "goal", "goal_path": args.goal_path} if args.goal else {}
+    if put_first:
+        extra = {"mode": "goal", "goal_path": args.goal_path,
+                 "manifest_path": put_manifest_path,
+                 "placed_targets": list(put_placed_targets)}
     if steer:
         extra = {"mode": "steer"}
         package_text = build_steer_message(dispatch_id, args.project,
                                            content_hash, body)
     elif args.goal:
-        package_text = build_goal_message(dispatch_id, args.goal_path, content_hash, body)
+        if put_first:
+            package_text = build_goal_put_first_message(
+                dispatch_id, args.goal_path, put_manifest_path, content_hash)
+        else:
+            package_text = build_goal_message(dispatch_id, args.goal_path, content_hash, body)
     else:
         package_text = build_package(dispatch_id, args.type, args.project,
                                      args.base, content_hash, body)
+
+    put_first_placed = False
+
+    def ensure_put_first_placed():
+        nonlocal put_first_placed
+        if not put_first or args.dry_run or put_first_placed:
+            return True
+        try:
+            conflict = put_first_conflict(
+                derive_states(read_ledger()), put_placed_targets)
+        except LedgerReadError as e:
+            print(f"ERROR: put-first conflict check failed: {e}",
+                  file=sys.stderr)
+            return False
+        if conflict:
+            conflict_did, conflict_target = conflict
+            print(f"ERROR: put-first target {conflict_target} is in use by "
+                  f"unfinished dispatch {conflict_did}; wait for it to "
+                  "finish before placing files", file=sys.stderr)
+            return False
+        try:
+            place_put_first_files(put_entries, put_manifest_path,
+                                  put_manifest_bytes, put_overwrite)
+        except PlacementError as e:
+            print(f"ERROR: put-first placement failed: {e}", file=sys.stderr)
+            return False
+        put_first_placed = True
+        return True
 
     if args.dry_run:
         print(f"DRY-RUN project={args.project} session={proj.get('session')} "
@@ -3005,11 +3769,34 @@ def _cmd_send_locked(args):
             print(f"preflight: {outcome} {reason}")
             # Also show the existing-message idempotency check
             if proj.get("session"):
-                msgs = fetch_messages(proj["session"], proj["cwd"])
+                msgs = fetch_messages(proj["session"], proj["cwd"], limit=400)
                 hit = any(session_hash_match(m) for m in msgs)
                 print(f"session-message hash check: {'duplicate found' if hit else 'no duplicate'}")
         except Exception as e:
             print(f"preflight: unreachable ({e})")
+        if put_first:
+            try:
+                conflict = put_first_conflict(
+                    derive_states(read_ledger()), put_placed_targets)
+            except LedgerReadError as e:
+                print(f"ERROR: put-first conflict check failed: {e}",
+                      file=sys.stderr)
+                return 3
+            if conflict:
+                conflict_did, conflict_target = conflict
+                print(f"ERROR: put-first target {conflict_target} is in use "
+                      f"by unfinished dispatch {conflict_did}; wait for it "
+                      "to finish before placing files", file=sys.stderr)
+                return 3
+            try:
+                validate_put_first_preview(
+                    put_entries, put_manifest_path, put_manifest_bytes,
+                    put_overwrite)
+            except PlacementError as e:
+                print(f"ERROR: put-first placement failed: {e}",
+                      file=sys.stderr)
+                return 3
+            print("put-first: targets verified (no files placed)")
         print("--- package head ---")
         print("\n".join(package_text.splitlines()[:6]))
         return 0
@@ -3022,9 +3809,12 @@ def _cmd_send_locked(args):
     if runtime_error:
         raise ConfigError(runtime_error)
 
-    # Idempotency (existing session messages): hash marker already present
+    # Idempotency (existing session messages): hash marker already present.
+    # Only the tail is fetched; the ledger duplicate check stays primary and
+    # the in-session marker search is a fallback, so a marker older than the
+    # tail may be missed.
     try:
-        msgs = fetch_messages(proj["session"], proj["cwd"])
+        msgs = fetch_messages(proj["session"], proj["cwd"], limit=400)
         if not isinstance(msgs, list):
             raise ValueError("messages response is not a list")
     except Exception as e:
@@ -3059,6 +3849,8 @@ def _cmd_send_locked(args):
             return 3
         if not ledger_gate():
             return 1
+        if not ensure_put_first_placed():
+            return 3
         queue_package(dispatch_id, args.project, proj, args.type, args.base,
                       content_hash, package_text,
                       f"could not verify session messages: {e}", extra,
@@ -3118,13 +3910,25 @@ def _cmd_send_locked(args):
                          content_hash, package_text, extra,
                          streaming_behavior="steer", event="steered",
                          require_history=send_started_with_history,
-                      history_snapshot=send_history_snapshot)
+                      history_snapshot=send_history_snapshot,
+                      detected_by="send")
+        if result == "record-failed-refused":
+            msg = (f"ERROR: steer dispatch {dispatch_id} was refused but the "
+                   "terminal state could not be recorded in the ledger; not "
+                   "reported as steered")
+            print(msg, file=sys.stderr)
+            return 5
         if result in ("record-failed", "record-failed-applied",
                       "record-failed-unknown"):
             print(f"ERROR: steer dispatch {dispatch_id} was applied but could "
                   "not be recorded in the ledger; not reported as steered",
                   file=sys.stderr)
             return 5
+        if result == "refused":
+            print(f"REFUSED: steer dispatch {dispatch_id} was refused by "
+                  "pi-web; non-delivery is confirmed. Restore or replace the "
+                  "session before resending", file=sys.stderr)
+            return 3
         if result == "unknown":
             print(f"UNKNOWN: could not confirm steer dispatch {dispatch_id}; "
                   "not resent. Settle it with collect", file=sys.stderr)
@@ -3139,6 +3943,8 @@ def _cmd_send_locked(args):
         # Unreachable: do not send; leave it in the queue
         if not ledger_gate():
             return 1
+        if not ensure_put_first_placed():
+            return 3
         queue_package(dispatch_id, args.project, proj, args.type, args.base,
                       content_hash, package_text, f"pi-web unreachable: {e}",
                       extra, require_history=send_started_with_history,
@@ -3161,6 +3967,8 @@ def _cmd_send_locked(args):
         except Exception as e:
             if not ledger_gate():
                 return 1
+            if not ensure_put_first_placed():
+                return 3
             queue_package(dispatch_id, args.project, proj, args.type, args.base,
                           content_hash, package_text,
                           f"pi-web unreachable: {e}", extra,
@@ -3176,6 +3984,8 @@ def _cmd_send_locked(args):
     if outcome == "queue":
         if not ledger_gate():
             return 1
+        if not ensure_put_first_placed():
+            return 3
         queue_package(dispatch_id, args.project, proj, args.type, args.base,
                       content_hash, package_text, reason, extra,
                       require_history=send_started_with_history,
@@ -3185,16 +3995,36 @@ def _cmd_send_locked(args):
 
     if not ledger_gate():
         return 1
+    if not ensure_put_first_placed():
+        return 3
     result = deliver(dispatch_id, args.project, proj, args.type, args.base,
                      content_hash, package_text, extra,
                      require_history=send_started_with_history,
-                      history_snapshot=send_history_snapshot)
+                      history_snapshot=send_history_snapshot,
+                      detected_by="send")
+    if result == "record-failed-refused":
+        msg = (f"ERROR: dispatch {dispatch_id} was refused but the terminal "
+               "state could not be recorded in the ledger; not reported as "
+               "sent")
+        if put_first:
+            msg += ("; put-first files are placed but the ledger has no "
+                    "record, so the target-conflict check cannot see them")
+        print(msg, file=sys.stderr)
+        return 5
     if result in ("record-failed", "record-failed-applied",
                   "record-failed-unknown"):
-        print(f"ERROR: dispatch {dispatch_id} was applied but could not be "
-              "recorded in the ledger; not reported as sent",
-              file=sys.stderr)
+        msg = (f"ERROR: dispatch {dispatch_id} was applied but could not be "
+               "recorded in the ledger; not reported as sent")
+        if put_first:
+            msg += ("; put-first files are placed but the ledger has no "
+                    "record, so the target-conflict check cannot see them")
+        print(msg, file=sys.stderr)
         return 5
+    if result == "refused":
+        print(f"REFUSED: dispatch {dispatch_id} was refused by pi-web; "
+              "non-delivery is confirmed. Restore or replace the session "
+              "before resending", file=sys.stderr)
+        return 3
     if result == "unknown":
         print(f"UNKNOWN: could not confirm the send result for dispatch "
               f"{dispatch_id}; not resending. Run collect to settle it",
@@ -3261,9 +4091,50 @@ def cmd_collect(args):
         print(f"collect: warning: statuses unavailable; abandonment deferred "
               f"({statuses_error})")
     now = time.time()
-    msg_cache = {}
     rows = []
     had_ledger_error = False
+
+    def prefetch_group(session, cwd, dispatch_ids):
+        if len(dispatch_ids) == 1:
+            did = dispatch_ids[0]
+            return {did: fetch_messages_for_dispatch(session, cwd, did)}
+        return fetch_messages_for_dispatches(session, cwd, dispatch_ids)
+
+    prefetched = {}
+    prefetch_targets = [s for s in targets
+                        if s.get("state") in ("sent", "unknown")]
+    groups = {}
+    for st in prefetch_targets:
+        did = st["dispatch_id"]
+        try:
+            proj = get_project(registry, st["project"])
+            session = st.get("session") or proj.get("session")
+            cwd = proj["cwd"]
+        except Exception as e:
+            prefetched[did] = e
+            continue
+        groups.setdefault((session, cwd), []).append(did)
+    if groups:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futures = {pool.submit(prefetch_group, key[0], key[1], dids):
+                       dids for key, dids in groups.items()}
+            for fut in concurrent.futures.as_completed(futures):
+                dids = futures[fut]
+                try:
+                    result = fut.result()
+                    if not isinstance(result, dict):
+                        raise ValueError(
+                            "messages prefetch result is not an object")
+                except Exception as e:
+                    for did in dids:
+                        prefetched[did] = e
+                else:
+                    for did in dids:
+                        if did in result:
+                            prefetched[did] = result[did]
+                        else:
+                            prefetched[did] = ValueError(
+                                "messages prefetch result is missing a dispatch")
     for st in sorted(targets, key=lambda s: s.get("state_ts") or 0):
         did = st["dispatch_id"]
         age = fmt_age(now - st["state_ts"]) if st.get("state_ts") else "-"
@@ -3272,9 +4143,13 @@ def cmd_collect(args):
             session = st.get("session") or proj.get("session")
             msgs = None
             if st["state"] in ("sent", "unknown"):
-                if session not in msg_cache:
-                    msg_cache[session] = fetch_messages(session, proj["cwd"])
-                msgs = msg_cache[session]
+                if did in prefetched:
+                    msgs = prefetched[did]
+                    if isinstance(msgs, Exception):
+                        raise msgs
+                else:
+                    msgs = fetch_messages_for_dispatch(
+                        session, proj["cwd"], did)
             cur, note = reconcile_dispatch(
                 st, proj, "collect", now=now, msgs=msgs, statuses=statuses,
                 refetch_statuses=False,
@@ -3879,6 +4754,14 @@ def _cmd_flush_locked_inner(args):
                         elif extra_mode == "goal" \
                                 and st.get("goal_path") != extra.get("goal_path"):
                             bad_meta = True
+                        elif extra_mode == "goal" \
+                                and "manifest_path" in extra \
+                                and st.get("manifest_path") != extra.get("manifest_path"):
+                            bad_meta = True
+                        elif extra_mode == "goal" \
+                                and "placed_targets" in extra \
+                                and st.get("placed_targets") != extra.get("placed_targets"):
+                            bad_meta = True
             except Exception:
                 bad_meta = True
         if not bad_meta:
@@ -4086,7 +4969,8 @@ def _cmd_flush_locked_inner(args):
             continue
         if (meta.get("extra") or {}).get("mode") == "goal":
             try:
-                active = active_goal_id(fetch_messages(proj["session"], proj["cwd"]))
+                active = active_goal_id(
+                    fetch_messages(proj["session"], proj["cwd"], limit=400))
             except Exception:
                 active = None
             if active:
@@ -4153,7 +5037,7 @@ def _cmd_flush_locked_inner(args):
             flush_had_error = True
             continue
         try:
-            msgs = fetch_messages(proj["session"], proj["cwd"])
+            msgs = fetch_messages(proj["session"], proj["cwd"], limit=400)
         except Exception as e:
             print(f"flush: {did} held (could not verify session messages: "
                   f"{type(e).__name__}: {e})")
@@ -4236,10 +5120,25 @@ def _cmd_flush_locked_inner(args):
                              package_text, meta.get("extra") or {},
                              expected_states=("queued",),
                              require_history=flush_history,
-                             history_snapshot=flush_history_snapshot)
+                             history_snapshot=flush_history_snapshot,
+                             detected_by="flush")
         except Exception as e:
             print(f"flush: ERROR: {meta['dispatch_id']} deliver failed: "
                   f"{type(e).__name__}: {e}", file=sys.stderr)
+            flush_had_error = True
+            continue
+        if result == "record-failed-refused":
+            blocked_content.add(content_key)
+            qname = _quarantine_queue_file(qf, meta["dispatch_id"],
+                                           recover_event="cancelled")
+            if qname is not None:
+                print(f"flush: ERROR: {meta['dispatch_id']} refused but ledger "
+                      f"record failed; quarantined queue file {qname}",
+                      file=sys.stderr)
+            else:
+                print(f"flush: ERROR: {meta['dispatch_id']} refused but ledger "
+                      "record failed and queue file could not be quarantined; "
+                      "manual intervention required", file=sys.stderr)
             flush_had_error = True
             continue
         if result.startswith("record-failed"):
@@ -4291,6 +5190,12 @@ def _cmd_flush_locked_inner(args):
                 states = derive_states(read_ledger())
                 print(f"flush: {meta['dispatch_id']} state changed while "
                       "sending; not recording sent")
+            elif result == "refused":
+                qf.unlink(missing_ok=True)
+                states = derive_states(read_ledger())
+                print(f"flush: {meta['dispatch_id']} refused (non-delivery "
+                      "confirmed; restore or replace the session before "
+                      "resending)")
             else:
                 qf.unlink(missing_ok=True)
                 states = derive_states(read_ledger())
@@ -4405,6 +5310,15 @@ def build_parser():
     p.add_argument("--save-first", action="store_true",
                    help="save the goal package to the target machine and "
                         "confirm completion before sending /goal")
+    p.add_argument("--put-first", action="store_true",
+                   help="place goal files through the workspace file API "
+                        "before sending /goal (requires --goal)")
+    p.add_argument("--put-file", action="append", default=[],
+                   metavar="LOCAL=ABSOLUTE_PATH",
+                   help="additional local file placed at the absolute target "
+                        "path with --put-first (repeatable)")
+    p.add_argument("--put-overwrite", action="store_true",
+                   help="allow --put-first to replace a differing existing file")
     p.add_argument("--save-wait", type=int, default=600,
                    help="--save-first save-completion wait limit in seconds (default 600)")
     p.set_defaults(func=cmd_send)

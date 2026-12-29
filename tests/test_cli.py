@@ -2,6 +2,7 @@
 with a fake transport."""
 import datetime
 import fcntl
+import hashlib
 import json
 import shlex
 import sys
@@ -28,6 +29,19 @@ class FakeTransport:
         self.apply_count = 0
         self.streaming = streaming
         self.created = 0
+        self.refused_sessions = set()
+        self.ws_projects = [{"id": "proj-1", "name": "demo-app",
+                             "path": "/home/user/projects/demo-app"}]
+        self.ws_workspaces = {"proj-1": [
+            {"id": "ws-1", "projectId": "proj-1",
+             "path": "/home/user/projects/demo-app",
+             "label": "demo-app", "isMain": True}]}
+        self.ws_files = {}
+        self.ws_puts = []
+        self.ws_deletes = []
+        self.ws_fail_put = False
+        self.ws_fail_put_paths = set()
+        self.ws_truncate = False
 
     def add_session(self, sid, cwd="/home/user/projects/demo-app"):
         self.messages.setdefault(sid, [])
@@ -45,6 +59,64 @@ class FakeTransport:
         self.messages[sid].append(
             {"role": "assistant", "content": [{"type": "text", "text": text}]})
 
+    def raw_call(self, method, path, data=None, content_type=None):
+        parsed = urllib.parse.urlsplit(path)
+        route = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+        parts = route.strip("/").split("/")
+        if parts[:4] == ["api", "machines", "local", "projects"]:
+            if len(parts) == 4 and method == "GET":
+                return 200, json.dumps(self.ws_projects).encode("utf-8")
+            if len(parts) == 6 and parts[5] == "workspaces" \
+                    and method == "GET":
+                pid = parts[4]
+                return 200, json.dumps(
+                    {"workspaces": self.ws_workspaces.get(pid, [])}
+                ).encode("utf-8")
+            if len(parts) == 8 and parts[5] == "workspaces" \
+                    and parts[7] == "file":
+                pid, wid = parts[4], parts[6]
+                rel = query.get("path", [""])[0]
+                key = (pid, wid, rel)
+                if method == "GET":
+                    if key not in self.ws_files:
+                        return 404, json.dumps({"error": "Path does not exist"}).encode()
+                    raw = self.ws_files[key]
+                    content = raw.decode("utf-8")
+                    truncated = False
+                    if self.ws_truncate:
+                        content = content[:max(0, len(content) // 2)]
+                        truncated = True
+                    return 200, json.dumps(
+                        {"path": rel, "size": len(raw), "content": content,
+                         "truncated": truncated}).encode("utf-8")
+                if method == "PUT":
+                    overwrite = query.get("overwrite", ["true"])[0] != "false"
+                    self.ws_puts.append({"pid": pid, "wid": wid, "path": rel,
+                                         "overwrite": overwrite,
+                                         "bytes": data})
+                    if self.ws_fail_put \
+                            or rel in self.ws_fail_put_paths:
+                        return 500, json.dumps({"error": "disk full"}).encode()
+                    existed = key in self.ws_files
+                    if existed and not overwrite:
+                        return 400, json.dumps(
+                            {"error": f"File already exists: {rel}"}
+                        ).encode("utf-8")
+                    self.ws_files[key] = data
+                    return 200, json.dumps(
+                        {"path": rel, "size": len(data),
+                         "modifiedAt": "2026-12-29T00:00:00.000Z",
+                         "created": not existed}).encode("utf-8")
+                if method == "DELETE":
+                    self.ws_deletes.append({"pid": pid, "wid": wid,
+                                            "path": rel})
+                    existed = key in self.ws_files
+                    self.ws_files.pop(key, None)
+                    return 200, json.dumps(
+                        {"path": rel, "existed": existed}).encode("utf-8")
+        raise AssertionError(f"unexpected raw call: {method} {path}")
+
     def __call__(self, method, path, body=None):
         if path.endswith("/api/pi-web/status"):
             return {"components": {"web": {
@@ -61,12 +133,28 @@ class FakeTransport:
             sid = path.split("/sessions/")[1].split("/")[0]
             if sid not in self.messages:
                 raise RuntimeError("no such session")
-            return {"messages": self.messages[sid]}
+            msgs = self.messages[sid]
+            total = len(msgs)
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(path).query)
+            if "limit" in query or "before" in query:
+                before = int(query.get("before", [total])[0])
+                limit = int(query.get("limit", ["100"])[0])
+                before = max(0, min(before, total))
+                start = max(0, before - limit)
+                return {"messages": msgs[start:before], "start": start,
+                        "total": total}
+            return {"messages": msgs, "start": 0, "total": total}
         if path.endswith("/operations/apply"):
             sid = path.split("/sessions/")[1].split("/")[0]
             if sid not in self.messages:
                 raise RuntimeError("no such session")
             self.apply_count += 1
+            if sid in self.refused_sessions:
+                return {
+                    "results": [{"status": "refused", "httpStatus": 400,
+                                 "error": "archived session is read-only"}],
+                    "standing": {"appliedThrough": body["ackedThrough"]}}
             op = body["operations"][0]
             self.messages[sid].append(
                 {"role": "user", "content": [{"type": "text", "text": op["text"]}]})
@@ -82,6 +170,7 @@ def env(tmp_path, monkeypatch):
     fake = FakeTransport()
     fake.add_session("sess-1")
     monkeypatch.setattr(pd, "call", fake)
+    monkeypatch.setattr(pd, "raw_call", fake.raw_call)
     registry = {"projects": {"demo-app": {
         "repo": "example/demo-app",
         "cwd": "/home/user/projects/demo-app",
@@ -363,6 +452,875 @@ def test_register_session(env):
     assert pd.main(["register-session", "--project", "demo-app"]) == 0
     reg2 = json.loads((env["tmp"] / "registry.json").read_text())
     assert reg2["projects"]["demo-app"]["session"] == "sess-new-1"
+
+
+# ---------------------------------------------------------------- refused applies
+def test_send_refused_terminalizes_and_allows_resend(env, capsys):
+    env["fake"].refused_sessions.add("sess-1")
+    rc = pd.main(send_args(env["body"]))
+    assert rc == 3
+    err = capsys.readouterr().err
+    assert "REFUSED" in err
+    assert "non-delivery" in err
+    events = pd.read_ledger()
+    last = events[-1]
+    did = last["dispatch_id"]
+    assert last["event"] == "abandoned"
+    assert last["detail"]["reason_code"] == "refused"
+    assert last["detail"]["detected_by"] == "send"
+    resp = last["detail"]["evidence"]["apply_response"]
+    assert resp["results"][0]["status"] == "refused"
+    st = pd.derive_states(events)[did]
+    assert st["state"] == "abandoned"
+    assert (env["tmp"] / "packages" / f"{did}.txt").exists()
+    # refused does not advance the saved seq
+    seq_file = env["tmp"] / "state" / "seq.json"
+    assert not seq_file.exists() or json.loads(seq_file.read_text()).get("sess-1", 0) == 0
+    # same content can be resent after the refused attempt
+    env["fake"].refused_sessions.clear()
+    assert pd.main(send_args(env["body"])) == 0
+    assert env["fake"].apply_count == 2
+    states = pd.derive_states(pd.read_ledger())
+    assert states[did]["state"] == "abandoned"
+    assert any(s["state"] == "sent" for s in states.values())
+
+
+def test_flush_refused_terminalizes_not_unknown(env, capsys):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    env["fake"].set_idle("sess-1")
+    env["fake"].refused_sessions.add("sess-1")
+    assert pd.main(["flush"]) == 0
+    out = capsys.readouterr().out
+    assert "refused" in out
+    assert "unknown" not in out
+    assert not list((env["tmp"] / "queue").glob("*.json"))
+    last = pd.read_ledger()[-1]
+    assert last["event"] == "abandoned"
+    assert last["detail"]["reason_code"] == "refused"
+    assert last["detail"]["detected_by"] == "flush"
+    assert pd.derive_states(pd.read_ledger())[last["dispatch_id"]]["state"] == "abandoned"
+
+
+def test_steer_refused_not_reported_as_steered(env, capsys):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    env["fake"].refused_sessions.add("sess-1")
+    rc = pd.main(send_args(env["body"]) + ["--steer"])
+    assert rc == 3
+    captured = capsys.readouterr()
+    assert "REFUSED" in captured.err
+    assert "STEERED" not in captured.out
+    last = pd.read_ledger()[-1]
+    assert last["event"] == "abandoned"
+    assert last["detail"]["reason_code"] == "refused"
+    assert last["detail"]["detected_by"] == "send"
+
+
+def test_collect_legacy_unknown_refused_without_grace(env):
+    did = "7" * 16
+    refused = {"results": [{"status": "refused", "httpStatus": 400,
+                            "error": "archived session is read-only"}],
+               "standing": {"appliedThrough": 0}}
+    pd.append_ledger(did, "demo-app", "sess-1", "unknown",
+                     {"content_hash": "h" * 64, "base": "b",
+                      "type": "review-fix",
+                      "evidence": {"apply_response": refused}})
+    # busy session and no grace elapse: refused still settles immediately
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(["collect"]) == 0
+    last = [e for e in pd.read_ledger() if e["dispatch_id"] == did][-1]
+    assert last["event"] == "abandoned"
+    assert last["detail"]["reason_code"] == "refused"
+    assert last["detail"]["evidence"]["apply_response"] == refused
+
+
+# ---------------------------------------------------------------- put-first goal
+PUT_GOAL = "/home/user/projects/demo-app/goal-package.md"
+PUT_MANIFEST = PUT_GOAL + ".manifest.json"
+
+
+def put_first_args(env, put_files=(), overwrite=False,
+                   goal_path=PUT_GOAL):
+    args = ["send", "--project", "demo-app", "--type", "spec-impl",
+            "--base", "abc1234", "--body-file", str(env["body"]),
+            "--goal", "--goal-path", goal_path, "--put-first"]
+    for local, target in put_files:
+        args += ["--put-file", f"{local}={target}"]
+    if overwrite:
+        args += ["--put-overwrite"]
+    return args
+
+
+def test_put_first_places_files_then_sends_short_goal(env):
+    spec = env["tmp"] / "spec.md"
+    spec_text = "Specification body that must not be embedded in the /goal message."
+    spec.write_text(spec_text, encoding="utf-8")
+    spec_target = "/home/user/projects/demo-app/spec.md"
+    rc = pd.main(put_first_args(env, [(spec, spec_target)]))
+    assert rc == 0
+    assert env["fake"].apply_count == 1
+    # placement order: entry, referenced spec, manifest last
+    put_paths = [p["path"] for p in env["fake"].ws_puts]
+    assert put_paths == ["goal-package.md", "spec.md",
+                         "goal-package.md.manifest.json"]
+    assert all(p["overwrite"] is False for p in env["fake"].ws_puts)
+    entry_bytes = env["body"].read_bytes()
+    assert env["fake"].ws_puts[0]["bytes"] == entry_bytes
+    assert env["fake"].ws_puts[1]["bytes"] == spec.read_bytes()
+    manifest = json.loads(
+        env["fake"].ws_files[("proj-1", "ws-1", "goal-package.md.manifest.json")]
+        .decode("utf-8"))
+    assert manifest["files"] == [
+        {"path": PUT_GOAL, "sha256": hashlib.sha256(entry_bytes).hexdigest(),
+         "bytes": len(entry_bytes)},
+        {"path": spec_target, "sha256": hashlib.sha256(spec.read_bytes()).hexdigest(),
+         "bytes": len(spec.read_bytes())},
+    ]
+    sent = pd.message_text(env["fake"].messages["sess-1"][-1])
+    assert sent.startswith(f"/goal Read {PUT_GOAL}")
+    assert PUT_MANIFEST in sent
+    assert "sha256" in sent and "byte count" in sent
+    assert "blocked" in sent and "do no work" in sent
+    assert "[pi-dispatch-report] id:" in sent
+    assert spec_text not in sent
+    assert env["body"].read_text(encoding="utf-8") not in sent
+    states = pd.derive_states(pd.read_ledger())
+    did = next(iter(states.keys()))
+    detail = [e for e in pd.read_ledger() if e["dispatch_id"] == did][-1]["detail"]
+    assert detail["manifest_path"] == PUT_MANIFEST
+    assert detail["placed_targets"] == [PUT_GOAL, spec_target, PUT_MANIFEST]
+
+
+@pytest.mark.parametrize("target", [
+    "/home/user/projects/demo-app/.env",
+    "/home/user/projects/demo-app/.git/config",
+    "/home/user/projects/demo-app/notes.exe",
+    "/home/user/projects/other/spec.md",
+])
+def test_put_first_rejects_bad_or_outside_targets(env, target):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+    rc = pd.main(put_first_args(env, [(spec, target)]))
+    assert rc == 6
+    assert env["fake"].ws_puts == []
+    assert env["fake"].apply_count == 0
+    assert env["fake"].messages["sess-1"] == []
+
+
+def test_put_first_put_failure_aborts_without_goal(env, capsys):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+    env["fake"].ws_fail_put = True
+    rc = pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")]))
+    assert rc == 3
+    assert "placement failed" in capsys.readouterr().err
+    assert env["fake"].apply_count == 0
+    assert env["fake"].messages["sess-1"] == []
+
+
+def test_put_first_differing_existing_requires_overwrite(env):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("new specification", encoding="utf-8")
+    target = "/home/user/projects/demo-app/spec.md"
+    env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] = b"old specification"
+    args = put_first_args(env, [(spec, target)])
+    assert pd.main(args) == 3
+    assert env["fake"].apply_count == 0
+    assert env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] == b"old specification"
+    env["fake"].ws_puts.clear()
+    assert pd.main(put_first_args(env, [(spec, target)], overwrite=True)) == 0
+    assert env["fake"].apply_count == 1
+    assert env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] == spec.read_bytes()
+    spec_puts = [p for p in env["fake"].ws_puts if p["path"] == "spec.md"]
+    assert [p["overwrite"] for p in spec_puts] == [False, True]
+
+
+def test_put_first_identical_existing_counts_as_placed(env):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("same specification", encoding="utf-8")
+    env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] = spec.read_bytes()
+    rc = pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")]))
+    assert rc == 0
+    assert env["fake"].apply_count == 1
+    spec_puts = [p for p in env["fake"].ws_puts if p["path"] == "spec.md"]
+    assert [p["overwrite"] for p in spec_puts] == [False]
+
+
+def test_put_first_changing_referenced_file_changes_content_hash(env):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec version one", encoding="utf-8")
+    target = "/home/user/projects/demo-app/spec.md"
+    assert pd.main(put_first_args(env, [(spec, target)])) == 0
+    assert env["fake"].apply_count == 1
+    # identical content is a duplicate (no new dispatch, no apply)
+    assert pd.main(put_first_args(env, [(spec, target)])) == 0
+    assert env["fake"].apply_count == 1
+    states = pd.derive_states(pd.read_ledger())
+    assert len(states) == 1
+    # close the first dispatch so the same targets can be reused
+    first_did = next(iter(states.keys()))
+    pd.append_ledger(first_did, "demo-app", "sess-1", "closed", {})
+    # changing the referenced file changes the hash (new dispatch applies)
+    spec.write_text("spec version two", encoding="utf-8")
+    assert pd.main(put_first_args(env, [(spec, target)], overwrite=True)) == 0
+    assert env["fake"].apply_count == 2
+    assert len(pd.derive_states(pd.read_ledger())) == 2
+
+
+def test_put_first_does_not_overwrite_files_of_unfinished_dispatch(env, capsys):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec version one", encoding="utf-8")
+    target = "/home/user/projects/demo-app/spec.md"
+    assert pd.main(put_first_args(env, [(spec, target)])) == 4
+    assert len(env["fake"].ws_puts) == 3
+    manifest_key = ("proj-1", "ws-1", "goal-package.md.manifest.json")
+    first_manifest = env["fake"].ws_files[manifest_key]
+    first_spec = env["fake"].ws_files[("proj-1", "ws-1", "spec.md")]
+    env["fake"].set_idle("sess-1")
+    spec.write_text("spec version two", encoding="utf-8")
+    rc = pd.main(put_first_args(env, [(spec, target)], overwrite=True))
+    assert rc == 3
+    assert "unfinished dispatch" in capsys.readouterr().err
+    assert len(env["fake"].ws_puts) == 3
+    assert env["fake"].ws_files[manifest_key] == first_manifest
+    assert env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] == first_spec
+    assert env["fake"].apply_count == 0
+    assert len(pd.derive_states(pd.read_ledger())) == 1
+
+
+def test_put_first_missing_session_does_not_place_files(env):
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["demo-app"]["session"] = "sess-missing"
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+    assert pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")])) == 3
+    assert env["fake"].ws_puts == []
+    assert env["fake"].apply_count == 0
+
+
+def test_put_first_requires_goal_and_excludes_save_first_and_steer(env):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+    base = ["send", "--project", "demo-app", "--type", "spec-impl",
+            "--base", "abc1234", "--body-file", str(env["body"]),
+            "--put-first"]
+    assert pd.main(base) == 6
+    assert pd.main(base + ["--goal", "--goal-path", PUT_GOAL,
+                           "--save-first"]) == 6
+    assert pd.main(base + ["--goal", "--goal-path", PUT_GOAL,
+                           "--steer"]) == 6
+    assert env["fake"].ws_puts == []
+    assert env["fake"].apply_count == 0
+
+
+def test_put_first_rejects_local_non_utf8_and_secrets(env):
+    binary = env["tmp"] / "bad.md"
+    binary.write_bytes(b"\xff\xfe bad")
+    assert pd.main(put_first_args(
+        env, [(binary, "/home/user/projects/demo-app/bad.md")])) == 6
+    secret = env["tmp"] / "secret.md"
+    secret.write_text("token ghp_1234567890abcdefghijklmnopqrst", encoding="utf-8")
+    assert pd.main(put_first_args(
+        env, [(secret, "/home/user/projects/demo-app/secret.md")])) == 6
+    assert env["fake"].ws_puts == []
+    assert env["fake"].apply_count == 0
+
+
+def test_put_first_truncated_readback_identical_size_accepted(env):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("a specification longer than a prefix", encoding="utf-8")
+    env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] = spec.read_bytes()
+    env["fake"].ws_truncate = True
+    rc = pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")]))
+    assert rc == 0
+    assert env["fake"].apply_count == 1
+
+
+def test_put_first_truncated_readback_compares_prefix(env):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("new specification text", encoding="utf-8")
+    target = "/home/user/projects/demo-app/spec.md"
+    env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] = b"old specification text"
+    env["fake"].ws_truncate = True
+    rc = pd.main(put_first_args(env, [(spec, target)]))
+    assert rc == 3
+    assert env["fake"].apply_count == 0
+    assert env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] == \
+        b"old specification text"
+
+
+def test_put_first_partial_placement_rolls_back_created_files(env):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec body", encoding="utf-8")
+    env["fake"].ws_fail_put_paths.add("goal-package.md.manifest.json")
+    rc = pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")]))
+    assert rc == 3
+    assert env["fake"].apply_count == 0
+    assert env["fake"].ws_files == {}
+    deleted = [d["path"] for d in env["fake"].ws_deletes]
+    assert "spec.md" in deleted and "goal-package.md" in deleted
+
+
+def test_put_first_rollback_keeps_preexisting_identical_file(env):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec body", encoding="utf-8")
+    spec_key = ("proj-1", "ws-1", "spec.md")
+    env["fake"].ws_files[spec_key] = spec.read_bytes()
+    env["fake"].ws_fail_put_paths.add("goal-package.md.manifest.json")
+    assert pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")])) == 3
+    assert env["fake"].ws_files[spec_key] == spec.read_bytes()
+    deleted = [d["path"] for d in env["fake"].ws_deletes]
+    assert "goal-package.md" in deleted
+    assert "spec.md" not in deleted
+
+
+@pytest.mark.parametrize("targets", [
+    ("/home/user/projects/demo-app/sub//spec.md",
+     "/home/user/projects/demo-app/sub/spec.md"),
+    ("/home/user/projects/demo-app/sub/./spec.md",
+     "/home/user/projects/demo-app/sub/spec.md"),
+    ("C:/Repo/Spec.md", "c:\\repo\\spec.md"),
+])
+def test_put_first_duplicate_targets_normalized(env, targets):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+    rc = pd.main(put_first_args(env, [(spec, targets[0]), (spec, targets[1])]))
+    assert rc == 6
+    assert env["fake"].ws_puts == []
+    assert env["fake"].apply_count == 0
+
+
+def test_put_first_put_file_local_path_with_equals(env):
+    local = env["tmp"] / "a=b.md"
+    local.write_text("equals in local filename", encoding="utf-8")
+    target = "/home/user/projects/demo-app/spec.md"
+    assert pd.main(put_first_args(env, [(local, target)])) == 0
+    assert env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] == local.read_bytes()
+    assert pd.main(send_args(env["body"]) + [
+        "--goal", "--goal-path", PUT_GOAL, "--put-first",
+        "--put-file", "local=relative.md"]) == 6
+    assert env["fake"].apply_count == 1
+
+
+def test_put_first_dry_run_validates_targets_without_placing(env, capsys):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+    args = put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")]) + ["--dry-run"]
+    assert pd.main(args) == 0
+    assert "targets verified" in capsys.readouterr().out
+    assert env["fake"].ws_puts == []
+    assert env["fake"].ws_deletes == []
+    assert env["fake"].apply_count == 0
+    # outside workspace -> exit 6, still nothing placed
+    outside = put_first_args(
+        env, [(spec, "/home/user/projects/other/spec.md")]) + ["--dry-run"]
+    assert pd.main(outside) == 6
+    assert env["fake"].ws_puts == []
+    # differing existing without --put-overwrite -> exit 3, nothing placed
+    env["fake"].ws_files[("proj-1", "ws-1", "spec.md")] = b"different"
+    assert pd.main(args) == 3
+    assert env["fake"].ws_puts == []
+    # with --put-overwrite the dry-run validates cleanly
+    overwrite_args = put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")],
+        overwrite=True) + ["--dry-run"]
+    assert pd.main(overwrite_args) == 0
+    assert env["fake"].ws_puts == []
+
+
+def test_refused_record_failure_wording(env, monkeypatch, capsys):
+    env["fake"].refused_sessions.add("sess-1")
+
+    def boom(*a, **kw):
+        raise RuntimeError("ledger full")
+
+    monkeypatch.setattr(pd, "append_ledger_if_clean", boom)
+    rc = pd.main(send_args(env["body"]))
+    assert rc == 5
+    err = capsys.readouterr().err
+    assert "was refused" in err
+    assert "could not be recorded" in err
+    assert "was applied" not in err
+
+
+def test_put_first_record_failed_warns_conflict_blind_spot(env, monkeypatch,
+                                                          capsys):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+
+    def boom(*a, **kw):
+        raise RuntimeError("ledger full")
+
+    monkeypatch.setattr(pd, "append_ledger_if_clean", boom)
+    rc = pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")]))
+    assert rc == 5
+    err = capsys.readouterr().err
+    assert "target-conflict check cannot see them" in err
+
+
+def test_put_first_conflict_blocks_for_sent_and_unknown(env, capsys):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec v1", encoding="utf-8")
+    target = "/home/user/projects/demo-app/spec.md"
+    # sent first dispatch conflicts
+    assert pd.main(put_first_args(env, [(spec, target)])) == 0
+    assert len(env["fake"].ws_puts) == 3
+    spec.write_text("spec v2", encoding="utf-8")
+    assert pd.main(put_first_args(env, [(spec, target)], overwrite=True)) == 3
+    assert len(env["fake"].ws_puts) == 3
+    assert env["fake"].apply_count == 1
+    # unknown first dispatch (ledger detail carries placed targets) conflicts
+    did = "5" * 16
+    pd.append_ledger(did, "demo-app", "sess-1", "unknown",
+                     {"content_hash": "h" * 64, "base": "b",
+                      "type": "spec-impl", "mode": "goal",
+                      "goal_path": PUT_GOAL,
+                      "manifest_path": PUT_MANIFEST,
+                      "placed_targets": [PUT_GOAL, target, PUT_MANIFEST]})
+    assert pd.main(put_first_args(env, [(spec, target)], overwrite=True)) == 3
+    assert len(env["fake"].ws_puts) == 3
+    assert "unfinished dispatch" in capsys.readouterr().err
+
+
+def test_put_first_model_mismatch_places_nothing(env):
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["demo-app"]["expected_model"] = "provider-a/model-x"
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    env["fake"].statuses["sess-1"]["model"] = {
+        "provider": "provider-b", "id": "model-y"}
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+    assert pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")])) == 3
+    assert env["fake"].ws_puts == []
+    assert env["fake"].apply_count == 0
+
+
+# ---------------------------------------------------------------- message tail fetch
+def test_fetch_messages_passes_limit_only_when_given(env, monkeypatch):
+    seen = []
+
+    def spy(method, path, body=None):
+        seen.append(path)
+        assert "/messages" in path
+        return {"messages": []}
+
+    monkeypatch.setattr(pd, "call", spy)
+    assert pd.fetch_messages("sess-1", "/home/user/projects/demo-app") == []
+    assert "limit=" not in seen[-1]
+    assert pd.fetch_messages("sess-1", "/home/user/projects/demo-app",
+                             limit=400) == []
+    assert "limit=400" in seen[-1]
+
+
+def test_send_and_dry_run_fetch_only_message_tail(env, monkeypatch):
+    paths = []
+    real_call = env["fake"].__call__
+
+    def spy(method, path, body=None):
+        if "/messages" in path:
+            paths.append(path)
+        return real_call(method, path, body)
+
+    monkeypatch.setattr(pd, "call", spy)
+    assert pd.main(send_args(env["body"]) + ["--dry-run"]) == 0
+    assert paths and all("limit=400" in p for p in paths)
+    paths.clear()
+    assert pd.main(send_args(env["body"])) == 0
+    assert paths and all("limit=400" in p for p in paths)
+
+
+def test_preflight_existence_check_fetches_limit_one(env, monkeypatch):
+    env["fake"].statuses.clear()
+    paths = []
+    real_call = env["fake"].__call__
+
+    def spy(method, path, body=None):
+        if "/messages" in path:
+            paths.append(path)
+        return real_call(method, path, body)
+
+    monkeypatch.setattr(pd, "call", spy)
+    assert pd.main(send_args(env["body"])) == 0
+    assert any("limit=1" in p for p in paths)
+    assert any("limit=400" in p for p in paths)
+
+
+def test_wait_polling_fetches_only_message_tail(env, monkeypatch):
+    did = "a" * 16
+    env["fake"].messages["sess-1"].append(
+        _msg("assistant", REPORT.format(did=did)))
+    env["fake"].set_idle("sess-1")
+    monkeypatch.setattr(pd.time, "sleep", lambda _: None)
+    paths = []
+    real_call = env["fake"].__call__
+
+    def spy(method, path, body=None):
+        if "/messages" in path:
+            paths.append(path)
+        return real_call(method, path, body)
+
+    monkeypatch.setattr(pd, "call", spy)
+    reply = pd.wait_for_reply("sess-1", "/home/user/projects/demo-app", did, 10)
+    assert reply is not None
+    assert paths and all("limit=400" in p for p in paths)
+
+
+# ---------------------------------------------------------------- single-line reports
+def test_parse_report_single_line_all_fields():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did} status: done "
+            "commits: abc1234, def5678 tests: 446 passed "
+            "decisions: F-1=adopted ; F-2=rejected:weak "
+            "unresolved: none")
+    rep = pd.parse_report(text, did)
+    assert rep == {
+        "status": "done",
+        "commits": "abc1234, def5678",
+        "tests": "446 passed",
+        "decisions": "F-1=adopted ; F-2=rejected:weak",
+        "unresolved": "none",
+    }
+
+
+def test_parse_report_single_line_status_synonym_and_partial():
+    did = "0123456789abcdef"
+    rep = pd.parse_report(
+        f"[pi-dispatch-report] id:{did} status: completed commits: abc "
+        "tests: ok decisions: none unresolved: none", did)
+    assert rep["status"] == "done" and rep["unresolved"] == "none"
+    partial = pd.parse_report(
+        f"[pi-dispatch-report] id:{did} status: in-review commits: abc "
+        "tests: ok decisions: none unresolved: none", did)
+    assert partial["status"] == "partial"
+    assert partial["status_raw"] == "in-review"
+    assert partial["tests"] == "ok" and partial["unresolved"] == "none"
+
+
+def test_parse_report_single_line_template_echo_rejected():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did} status: done|partial "
+            "commits: abc tests: ok decisions: none unresolved: none")
+    assert pd.parse_report(text, did) is None
+
+
+def test_parse_report_single_line_stops_at_next_marker():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did} status: done commits: abc "
+            "tests: ok decisions: none unresolved: none "
+            "[pi-dispatch-report]")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done" and rep["tests"] == "ok"
+    assert rep["unresolved"] == "none"
+    other = "fedcba9876543210"
+    bad = (f"[pi-dispatch-report] id:{did} status: done commits: abc "
+           f"[pi-dispatch-report] id:{other} status: blocked")
+    assert pd.parse_report(bad, did) is None
+
+
+def test_parse_report_single_line_canonical_field_order():
+    did = "0123456789abcdef"
+    # unresolved is the last field: an earlier field name in its value stays
+    rep = pd.parse_report(
+        f"[pi-dispatch-report] id:{did} status: done "
+        "unresolved: status: unknown", did)
+    assert rep["status"] == "done"
+    assert rep["unresolved"] == "status: unknown"
+    # repeated / earlier field names inside a value are not split off
+    rep2 = pd.parse_report(
+        f"[pi-dispatch-report] id:{did} status: done "
+        "commits: see status: unknown tests: ok decisions: none "
+        "unresolved: none", did)
+    assert rep2["status"] == "done"
+    assert rep2["commits"] == "see status: unknown"
+    assert rep2["tests"] == "ok"
+    rep3 = pd.parse_report(
+        f"[pi-dispatch-report] id:{did} status: done "
+        "commits: fixes commits: more tests: ok decisions: none "
+        "unresolved: none", did)
+    assert rep3["commits"] == "fixes commits: more"
+    assert rep3["tests"] == "ok"
+    # later fields still split in canonical order
+    rep4 = pd.parse_report(
+        f"[pi-dispatch-report] id:{did} status: done commits: abc "
+        "tests: ok decisions: none unresolved: status: unknown", did)
+    assert rep4["status"] == "done" and rep4["tests"] == "ok"
+    assert rep4["decisions"] == "none"
+    assert rep4["unresolved"] == "status: unknown"
+    # out-of-order fields are not promoted into new fields
+    rep5 = pd.parse_report(
+        f"[pi-dispatch-report] id:{did} status: done tests: ok "
+        "commits: later", did)
+    assert rep5["status"] == "done"
+    assert rep5["tests"] == "ok commits: later"
+    assert "commits" not in rep5
+
+
+def test_collect_single_line_report_replied(env):
+    assert pd.main(send_args(env["body"])) == 0
+    did = _sent_dispatch_id(env)
+    env["fake"].inject_assistant(
+        "sess-1",
+        f"[pi-dispatch-report] id:{did} status: done commits: abc1234 "
+        "tests: 446 passed decisions: none unresolved: none")
+    assert pd.main(["collect"]) == 0
+    st = pd.derive_states(pd.read_ledger())[did]
+    assert st["state"] == "replied"
+    assert st["report"]["commits"] == "abc1234"
+    assert st["report"]["unresolved"] == "none"
+
+
+# ---------------------------------------------------------------- collect paging
+def test_fetch_messages_page_defaults_when_api_omits_start_total(env, monkeypatch):
+    monkeypatch.setattr(pd, "call",
+                        lambda method, path, body=None: {
+                            "messages": [{"role": "user"},
+                                         {"role": "assistant"}]})
+    msgs, start, total = pd.fetch_messages_page(
+        "sess-1", "/home/user/projects/demo-app")
+    assert len(msgs) == 2
+    assert start == 0 and total == 2
+
+
+def test_fetch_messages_for_dispatch_tail_found_stops_after_one_fetch(env, monkeypatch):
+    did = "d" * 16
+    messages = [{"role": "assistant",
+                 "content": [{"type": "text", "text": f"note {did}"}]}]
+    messages += [{"role": "assistant",
+                  "content": [{"type": "text", "text": f"row {i}"}]}
+                 for i in range(9)]
+    env["fake"].messages["sess-1"] = messages
+    paths = []
+    real_call = env["fake"].__call__
+
+    def spy(method, path, body=None):
+        if "/messages" in path:
+            paths.append(path)
+        return real_call(method, path, body)
+
+    monkeypatch.setattr(pd, "call", spy)
+    got = pd.fetch_messages_for_dispatch(
+        "sess-1", "/home/user/projects/demo-app", did)
+    assert got == messages
+    assert len(paths) == 1
+    assert "limit=400" in paths[0] and "before=" not in paths[0]
+
+
+def test_fetch_messages_for_dispatch_pages_back_in_order(env, monkeypatch):
+    did = "e" * 16
+    messages = []
+    for i in range(900):
+        text = f"row {i}"
+        if i == 100:
+            text = f"dispatch message id:{did}"
+        messages.append({"role": "assistant",
+                         "content": [{"type": "text", "text": text}]})
+    env["fake"].messages["sess-1"] = messages
+    paths = []
+    real_call = env["fake"].__call__
+
+    def spy(method, path, body=None):
+        if "/messages" in path:
+            paths.append(path)
+        return real_call(method, path, body)
+
+    monkeypatch.setattr(pd, "call", spy)
+    got = pd.fetch_messages_for_dispatch(
+        "sess-1", "/home/user/projects/demo-app", did)
+    assert got == messages[100:]
+    assert len(paths) == 2
+    assert "before=500" in paths[1]
+    assert [m["content"][0]["text"] for m in got] == [
+        m["content"][0]["text"] for m in messages[100:]]
+
+
+def test_fetch_messages_for_dispatch_missing_returns_full_history(env, monkeypatch):
+    messages = [{"role": "assistant",
+                 "content": [{"type": "text", "text": f"row {i}"}]}
+                for i in range(900)]
+    env["fake"].messages["sess-1"] = messages
+    got = pd.fetch_messages_for_dispatch(
+        "sess-1", "/home/user/projects/demo-app", "f" * 16)
+    assert got == messages
+
+
+def test_collect_finds_dispatch_deep_in_history(env):
+    did = "9" * 16
+    pd.append_ledger(did, "demo-app", "sess-1", "sent",
+                     {"content_hash": "h" * 64, "base": "b",
+                      "type": "review-fix"})
+    messages = [{"role": "assistant",
+                 "content": [{"type": "text", "text": f"row {i}"}]}
+                for i in range(900)]
+    messages[50] = _msg("user", pd.build_package(
+        did, "review-fix", "demo-app", "b", "h" * 64, "body"))
+    messages.append(_msg("assistant", REPORT.format(did=did)))
+    env["fake"].messages["sess-1"] = messages
+    assert pd.main(["collect"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "replied"
+
+
+def test_fetch_messages_paging_non_progress_raises(env, monkeypatch):
+    def stuck_call(method, path, body=None):
+        return {"messages": [
+            {"role": "assistant",
+             "content": [{"type": "text", "text": "row"}]}],
+            "start": 500, "total": 900}
+
+    monkeypatch.setattr(pd, "call", stuck_call)
+    with pytest.raises(ValueError, match="did not progress"):
+        pd.fetch_messages_for_dispatch(
+            "sess-1", "/home/user/projects/demo-app", "a" * 16)
+
+
+def test_fetch_messages_paging_page_bound_raises(env, monkeypatch):
+    monkeypatch.setattr(pd, "MAX_MESSAGE_FETCH_PAGES", 5)
+    calls = []
+
+    def slow_call(method, path, body=None):
+        calls.append(path)
+        query = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(path).query)
+        before = int(query.get("before", ["100000"])[0])
+        start = max(0, before - 1) if before < 100000 else 99000
+        if before >= 99999:
+            start = 99000
+        return {"messages": [
+            {"role": "assistant",
+             "content": [{"type": "text", "text": f"r{before}"}]}],
+            "start": start, "total": 100000}
+
+    monkeypatch.setattr(pd, "call", slow_call)
+    with pytest.raises(ValueError, match="page bound"):
+        pd.fetch_messages_for_dispatch(
+            "sess-1", "/home/user/projects/demo-app", "b" * 16)
+
+
+def test_fetch_messages_for_dispatch_requires_whole_id_token(env):
+    did = "abcd1234abcd1234"
+    messages = [{"role": "assistant",
+                 "content": [{"type": "text", "text": f"row {i}"}]}
+                for i in range(900)]
+    messages[100] = _msg("user", f"id:{did} dispatch")
+    # partial mention in the tail must not stop paging early
+    messages[-1] = _msg("assistant", f"prefix{did}suffix")
+    env["fake"].messages["sess-1"] = messages
+    got = pd.fetch_messages_for_dispatch(
+        "sess-1", "/home/user/projects/demo-app", did)
+    assert got == messages[100:]
+
+
+def test_collect_dedupes_prefetch_per_session(env, monkeypatch):
+    did1, did2 = "a" * 16, "b" * 16
+    for did in (did1, did2):
+        pd.append_ledger(did, "demo-app", "sess-1", "sent",
+                         {"content_hash": "h" * 64, "base": "b",
+                          "type": "review-fix"})
+        env["fake"].messages["sess-1"].append(
+            _msg("assistant", REPORT.format(did=did)))
+    paths = []
+    real_call = env["fake"].__call__
+
+    def spy(method, path, body=None):
+        if "/messages" in path:
+            paths.append(path)
+        return real_call(method, path, body)
+
+    monkeypatch.setattr(pd, "call", spy)
+    assert pd.main(["collect"]) == 0
+    states = pd.derive_states(pd.read_ledger())
+    assert states[did1]["state"] == "replied"
+    assert states[did2]["state"] == "replied"
+    assert len(paths) == 1
+    assert "limit=400" in paths[0]
+
+
+def test_collect_prefetch_state_change_window_is_safe(env, monkeypatch):
+    did = "c" * 16
+    pd.append_ledger(did, "demo-app", "sess-1", "sent",
+                     {"content_hash": "h" * 64, "base": "b",
+                      "type": "review-fix"})
+    real_fetch = pd.fetch_messages_for_dispatch
+
+    def sneaky_fetch(session, cwd, dispatch_id):
+        pd.append_ledger(did, "demo-app", "sess-1", "cancelled", {})
+        return real_fetch(session, cwd, dispatch_id)
+
+    monkeypatch.setattr(pd, "fetch_messages_for_dispatch", sneaky_fetch)
+    assert pd.main(["collect"]) == 0
+    assert pd.derive_states(pd.read_ledger())[did]["state"] == "cancelled"
+
+
+def test_collect_prefetches_in_parallel_and_settles_all(env, monkeypatch):
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["other"] = dict(
+        reg["projects"]["demo-app"], session="sess-2",
+        cwd="/home/user/projects/demo-other")
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    env["fake"].add_session("sess-2", "/home/user/projects/demo-other")
+    did1, did2 = "1" * 16, "2" * 16
+    _seed_sent(env, did=did1, project="demo-app", session="sess-1")
+    _seed_sent(env, did=did2, project="other", session="sess-2")
+    env["fake"].messages["sess-1"].append(
+        _msg("assistant", REPORT.format(did=did1)))
+    env["fake"].messages["sess-2"].append(
+        _msg("assistant", REPORT.format(did=did2)))
+    barrier = threading.Barrier(2)
+    real_fetch = pd.fetch_messages_for_dispatch
+    seen = []
+
+    def parallel_prefetch(session, cwd, did):
+        seen.append((session, did))
+        barrier.wait(timeout=5)
+        return real_fetch(session, cwd, did)
+
+    monkeypatch.setattr(pd, "fetch_messages_for_dispatch",
+                        parallel_prefetch)
+    assert pd.main(["collect"]) == 0
+    states = pd.derive_states(pd.read_ledger())
+    assert states[did1]["state"] == "replied"
+    assert states[did2]["state"] == "replied"
+    assert len(seen) == 2
+
+
+def test_collect_prefetch_failure_isolated(env, monkeypatch):
+    reg = json.loads((env["tmp"] / "registry.json").read_text())
+    reg["projects"]["other"] = dict(
+        reg["projects"]["demo-app"], session="sess-2",
+        cwd="/home/user/projects/demo-other")
+    (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+    env["fake"].add_session("sess-2", "/home/user/projects/demo-other")
+    did1, did2 = "3" * 16, "4" * 16
+    _seed_sent(env, did=did1, project="demo-app", session="sess-1")
+    _seed_sent(env, did=did2, project="other", session="sess-2")
+    env["fake"].messages["sess-1"].append(
+        _msg("assistant", REPORT.format(did=did1)))
+    real_fetch = pd.fetch_messages_for_dispatch
+
+    def flaky_prefetch(session, cwd, did):
+        if session == "sess-2":
+            raise RuntimeError("messages down")
+        return real_fetch(session, cwd, did)
+
+    monkeypatch.setattr(pd, "fetch_messages_for_dispatch", flaky_prefetch)
+    assert pd.main(["collect"]) == 0
+    states = pd.derive_states(pd.read_ledger())
+    assert states[did1]["state"] == "replied"
+    assert states[did2]["state"] == "sent"
 
 
 # ---------------------------------------------------------------- /goal mode
@@ -3573,7 +4531,7 @@ def test_quarantine_triple_failure_fetch_error_holds(env, monkeypatch):
     assert pd.main(["flush"]) == 1
     assert env["fake"].apply_count == 1
 
-    def fail_fetch(session, cwd):
+    def fail_fetch(session, cwd, **kw):
         raise RuntimeError("messages down")
 
     monkeypatch.setattr(pd, "fetch_messages", fail_fetch)
@@ -3773,7 +4731,8 @@ def test_flush_holds_on_invalid_fetch_messages(env, monkeypatch, payload):
     env["fake"].add_session("sess-1")
     assert pd.main(send_args(env["body"])) == 4
     env["fake"].set_idle("sess-1")
-    monkeypatch.setattr(pd, "fetch_messages", lambda session, cwd: payload)
+    monkeypatch.setattr(pd, "fetch_messages",
+                        lambda session, cwd, **kw: payload)
     assert pd.main(["flush"]) == 0
     assert env["fake"].apply_count == 0
     assert list((env["tmp"] / "queue").glob("*.json"))
@@ -3781,7 +4740,7 @@ def test_flush_holds_on_invalid_fetch_messages(env, monkeypatch, payload):
 
 def test_send_fetch_failure_queues_instead_of_sending(env, monkeypatch):
     monkeypatch.setattr(pd, "fetch_messages",
-                        lambda session, cwd: (_ for _ in ()).throw(
+                        lambda session, cwd, **kw: (_ for _ in ()).throw(
                             RuntimeError("messages down")))
     rc = pd.main(send_args(env["body"]))
     assert rc == 4
@@ -3912,10 +4871,10 @@ def test_send_fetch_failure_then_flush_detects_existing_hash(env, monkeypatch):
     fail = [True]
     real_fetch = pd.fetch_messages
 
-    def flaky_fetch(session, cwd):
+    def flaky_fetch(session, cwd, **kw):
         if fail[0]:
             raise RuntimeError("messages down")
-        return real_fetch(session, cwd)
+        return real_fetch(session, cwd, **kw)
 
     monkeypatch.setattr(pd, "fetch_messages", flaky_fetch)
     assert pd.main(send_args(env["body"])) == 4
@@ -3971,7 +4930,7 @@ def test_send_fetch_failure_preflight_missing_or_model_mismatch(env, monkeypatch
     reg["projects"]["demo-app"]["session"] = "sess-missing"
     (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
     monkeypatch.setattr(pd, "fetch_messages",
-                        lambda session, cwd: (_ for _ in ()).throw(
+                        lambda session, cwd, **kw: (_ for _ in ()).throw(
                             RuntimeError("messages down")))
     assert pd.main(send_args(env["body"])) == 3
     assert env["fake"].apply_count == 0

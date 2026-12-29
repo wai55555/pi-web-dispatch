@@ -24,13 +24,29 @@ with any of them. What it adds over sending a raw message:
   instead of interrupting.
 - **Idempotency.** Identical content (project + base + body) is never sent
   twice while a previous dispatch is unfinished, checked against both the
-  ledger and the session's existing messages.
+  ledger and the session's existing messages. The ledger check is primary;
+  the session-message hash search is a fallback that reads only the tail
+  (`limit=400`), so a marker older than the tail may be missed.
 - **A ledger.** Every dispatch is an append-only JSONL event stream
   (`queued → sent → replied / blocked / unknown …`). State is derived from
   events; there is no overwrite-style state file to corrupt.
+- **Paged collection.** `collect` (and `watch`) reads the session message
+  tail (`limit=400`) and pages back with `before=start` until the dispatch
+  id is found as a whole token, returning the full accumulated history
+  when the id is absent, so long fixed-session histories do not make
+  collection slow. Paging is bounded (at most 1000 pages) and rejects
+  non-progressing pages. `collect` prefetches sent/unknown targets in
+  parallel (8 workers), grouping targets by session so each page is
+  fetched once per session; ledger transitions stay serial and one
+  session's prefetch failure is isolated to that dispatch.
 - **A report contract.** Each package ends with a required structured block
   (`status / commits / tests / decisions / unresolved`) that `collect`
-  parses mechanically. A reply without the block does not advance the state
+  parses mechanically. The block's fields may be on separate lines or all
+  on one line after the marker (fields are split by field name up to the
+  next marker, honoring only the canonical order
+  `status`/`commits`/`tests`/`decisions`/`unresolved` so an earlier field
+  name inside a free-text value is not split off). A reply without the
+  block does not advance the state
   during the grace period; once the grace elapses it is settled as
   `abandoned` (no-report).
 - **`/goal` mode.** For long spec-implementation work, dispatch a headerless
@@ -309,6 +325,63 @@ on the target machine matches before starting, and stop with
 `goal_complete` summary (final text may not appear after `goal_complete`),
 and a goal ending in `goal_blocked` is collected as `blocked`.
 
+With `--put-first`, the files are placed directly through PI WEB's
+workspace file API instead of being transcribed:
+
+```sh
+pi-web-dispatch send --project demo-app --type spec-impl \
+    --base <head-sha> --body-file goal-package.md \
+    --goal --put-first \
+    --goal-path /home/user/projects/demo-app/goal-package.md \
+    --put-file ./spec.md=/home/user/projects/demo-app/spec.md
+```
+
+Placement order is the entry file (`--body-file` to `--goal-path`), each
+`--put-file LOCAL=ABSOLUTE_PATH`, then `<goal-path>.manifest.json` last as
+the commit point; the manifest lists each placed file's `path`, raw-byte
+`sha256`, and `bytes`. Targets must be absolute, contain no whitespace,
+no dotfile or dot-folder component (`.git`, `.env`), and end in `.md`,
+`.txt`, `.json`, `.yaml`, `.yml`, `.toml`, or `.csv`. Local files must be
+strict UTF-8 text and pass the secret-pattern scan. A target outside every
+registered workspace is a validation error (exit 6) with no placement or
+dispatch; any placement failure aborts with exit 3 and sends no `/goal`.
+Placement happens after preflight, and a target path still used by an
+unfinished put-first dispatch blocks placement before any PUT. A local
+path containing `=` is handled by splitting on the last `=` that yields an
+absolute target (ambiguous specs are rejected). Duplicate targets are
+compared after path normalization (case-insensitive for Windows drive
+paths), and `--dry-run` validates target restrictions, workspace
+resolution, target conflicts, and existing-file conflicts without placing
+anything. An identical existing file (matching size and sha256, or a
+truncated readback whose returned content matches the local prefix)
+counts as already placed; a differing existing file aborts unless
+`--put-overwrite` is given. If a later PUT fails, files newly created by
+that run are deleted again (pre-existing files are never deleted).
+The short `/goal` message instructs verifying every manifest file's sha256
+and byte count before starting (mismatch or absence means no work and
+`status: blocked`). `--put-first` requires `--goal` and cannot be combined
+with `--save-first` or `--steer`. The ledger detail records
+`manifest_path` and the placed targets. `--save-first` remains the
+small-file fallback.
+
+### Known limitations
+
+- `flush`'s unfinished-`/goal` check and `--wait` polling read only the
+  message tail (`limit=400`); a goal marker or report pushed out of the
+  tail by a very long dispatch can be missed by those checks (collect
+  pages back and still settles the dispatch).
+- The put-first target-conflict check only sees unfinished
+  (`queued`/`sent`/`unknown`) put-first dispatches in this ledger.
+  Terminal states such as `blocked`/`abandoned`/`cancelled` do not prove
+  the goal stopped, and goals started outside this tool or in another
+  ledger are outside the check.
+- If a put-first dispatch places files but its ledger append fails, those
+  files are visible on the target machine but not to the target-conflict
+  check; repair the ledger and inspect/remove the files as needed.
+- Partial placement rollback deletes only files newly created by the
+  failed run; a pre-existing file overwritten with `--put-overwrite` is
+  not restored if a later file fails.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -316,10 +389,10 @@ and a goal ending in `goal_blocked` is collected as `blocked`.
 | 0 | ok (accepted, duplicate detected, dry-run, collect/status/flush/watch/doctor ok) |
 | 1 | errors recorded (`watch`/`status` cycle errors in JSON/stderr, including ledger read errors, orphan queue files, and queue-listing errors; `send` refuses non-dry-run applies when the ledger has read errors and reports dry-run ledger errors; `collect`/`flush` ledger read errors, queue-listing/quarantine errors, held queue files while the ledger is missing/empty, announced orphan removal, and invalid/malformed queue entries held or skipped with an error, including held bad-meta entries whose dispatch is still queued) |
 | 2 | `--wait` timed out; the dispatch was accepted and stays `sent` |
-| 3 | configuration error (unknown project, unregistered/missing session, model mismatch, active `/goal`, doctor unreachable) |
+| 3 | configuration errors on the `send` / `--steer` / `doctor` paths (unknown project, unregistered or missing session, `expected_model` mismatch, active `/goal`, doctor unreachable), an apply refused by PI WEB on send/steer (non-delivery confirmed; restore or replace the session before resending), or a put-first placement failure or target conflict on send or `--dry-run` (no `/goal` sent; tail/paging bounds still apply to message reads) |
 | 4 | queued (destination busy, `max_active` reached, or PI WEB unreachable) |
 | 5 | send outcome unknown; recorded as `unknown`, never resent automatically |
-| 6 | package validation error |
+| 6 | package validation error (including put-first target restrictions, local file UTF-8/secret checks, duplicate targets, ambiguous `--put-file` specs, and targets outside every registered workspace) |
 | 7 | `--steer` not sent because PI WEB was unreachable (steer is never queued) |
 
 ## Design

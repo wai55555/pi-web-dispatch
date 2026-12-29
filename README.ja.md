@@ -23,14 +23,28 @@ Claude Code、Grok Build、あるいは単なるスクリプトやスケジュ�
   宛先が稼働中なら割り込まずキューに入れます。
 - **冪等性。** 同一内容（プロジェクト＋base＋本文）は、前回の dispatch が
   未終了の間は二度送りません。台帳とセッション既存メッセージの両方で
-  確認します。
+  確認します。台帳の重複確認が主で、セッションの hash 検索はフォール
+  バックとして末尾だけ（`limit=400`）を読むため、末尾より古いマーカーは
+  見逃すことがあります。
 - **台帳。** すべての dispatch は追記専用 JSONL のイベント列
   （`queued → sent → replied / blocked / unknown …`）です。状態はイベント
   から導出し、上書き式の状態ファイルは持ちません。
+- **ページング収集。** `collect`（と `watch`）はセッションのメッセージ
+  末尾（`limit=400`）から読み始め、dispatch id が全体トークンとして
+  見つかるまで `before=start` で遡り、見つからない場合は蓄積した全履歴を
+  返すため、長い固定セッションでも収集が遅くなりません。ページングには
+  上限（最大1000ページ）と非進行ページの拒否があります。`collect` は
+  sent/unknown の全対象を並行（8ワーカー）で先読みし、セッション単位で
+  グループ化して各ページを1回だけ取得します。台帳遷移は直列のまま、
+  1セッションの先読み失敗はその dispatch に隔離されます。
 - **報告契約。** 各パッケージの末尾に構造化ブロック
   （`status / commits / tests / decisions / unresolved`）を必須とし、
-  `collect` が機械解析します。ブロックの無い返信では猶予期間中は状態が
-  進まず、猶予経過後に `abandoned`（no-report）へ終端化されます。
+  `collect` が機械解析します。各フィールドは別行でも、マーカー後の同じ
+  1行にすべて並んでも解析されます（次のマーカーまでをフィールド名で
+  分割し、`status`/`commits`/`tests`/`decisions`/`unresolved` の正規順
+  のみを採用するため、自由文値中の前のフィールド名は分割されません）。
+  ブロックの無い返信では猶予期間中は状態が進まず、猶予経過後に
+  `abandoned`（no-report）へ終端化されます。
 - **`/goal` モード。** 長い仕様実装向けに、ヘッダなしの `/goal <パス>`
   メッセージを送って pi-goal 拡張を実際に発火させます。ファイル同一性
   （sha256）の照合と、`goal_complete` からの報告回収を含みます。
@@ -274,6 +288,60 @@ pi-web-dispatch send --project demo-app --type spec-impl \
 summary から回収します（`goal_complete` 後は最終テキストが出ないことが
 あるため）。`goal_blocked` で終わった goal は `blocked` として回収します。
 
+`--put-first` は転記ではなく PI WEB の workspace ファイル API で直接
+ファイルを配置します。
+
+```sh
+pi-web-dispatch send --project demo-app --type spec-impl \
+    --base <head-sha> --body-file goal-package.md \
+    --goal --put-first \
+    --goal-path /home/user/projects/demo-app/goal-package.md \
+    --put-file ./spec.md=/home/user/projects/demo-app/spec.md
+```
+
+配置順はエントリファイル（`--body-file` を `--goal-path` へ）、各
+`--put-file LOCAL=ABSOLUTE_PATH`、そしてコミット点として最後に
+`<goal-path>.manifest.json` です。manifest は配置した各ファイルの
+`path`・生バイトの `sha256`・`bytes` を列挙します。ターゲットは絶対パスで
+空白を含まず、ドットファイル・ドットフォルダ（`.git`, `.env`）を含まず、
+拡張子が `.md` `.txt` `.json` `.yaml` `.yml` `.toml` `.csv` のいずれか
+である必要があります。ローカルファイルは厳密な UTF-8 テキストで、
+既存の秘密情報パターン検査を通る必要があります。登録済み workspace の
+いずれにも含まれないターゲットは検証エラー（終了コード 6、配置も送出も
+行わない）です。配置に失敗した場合は終了コード 3 で中止し、`/goal` は
+送りません。配置は preflight 後に行い、未終了の put-first dispatch が
+同じターゲットパスを使用中なら PUT 前に中止します。ローカルパスに `=` が
+含まれる場合は絶対ターゲットになる最後の `=` で分割し、曖昧な指定は
+拒否します。重複ターゲットはパス正規化後（Windows ドライブパスは
+大文字小文字を区別しない）に比較し、`--dry-run` はターゲット制約・
+workspace 解決・ターゲット競合・既存ファイル競合を配置せず検証します。
+既存ファイルが同一（サイズと sha256 が一致、または切り詰め読み戻しの
+内容がローカル先頭と一致）なら配置済みとして扱い、内容が異なる場合は
+`--put-overwrite` がない限り中止します。途中の PUT が失敗した場合は
+その実行が新規作成したファイルを削除します（既存ファイルは削除しません）。短い `/goal` メッセージは開始前に manifest の各ファイルの
+sha256 とバイト数を確認するよう指示します（不一致・不在なら作業せず
+`status: blocked`）。`--put-first` は `--goal` 必須で、`--save-first`・
+`--steer` とは併用できません。台帳の detail には `manifest_path` と配置
+ターゲット一覧を記録します。`--save-first` は小さいファイル用のフォール
+バックとして残ります。
+
+### 既知の制限
+
+- `flush` の未完了 `/goal` 確認と `--wait` ポーリングはメッセージ末尾
+  （`limit=400`）だけを読みます。非常に長い dispatch により末尾から
+  押し出された goal マーカーや報告はこれらの確認で見逃すことがあります
+  （collect は遡って取得し、dispatch を終端化できます）。
+- put-first のターゲット競合確認は、この台帳の未終了
+  （`queued`/`sent`/`unknown`）put-first dispatch だけを見ます。
+  `blocked`/`abandoned`/`cancelled` などの終端状態は goal が停止した
+  証明にはならず、このツール外や別台帳で開始された goal は対象外です。
+- put-first でファイルを配置した後に台帳追記が失敗した場合、ファイルは
+  対象マシンに存在しますがターゲット競合確認からは見えません。台帳を
+  修復し、必要に応じてファイルを確認・削除してください。
+- 部分配置のロールバックは失敗した実行が新規作成したファイルだけを
+  削除します。`--put-overwrite` で上書き済みの既存ファイルは、後続の
+  失敗で元の内容に戻りません。
+
 ### 終了コード
 
 | コード | 意味 |
@@ -281,10 +349,10 @@ summary から回収します（`goal_complete` 後は最終テキストが出�
 | 0 | 正常（受理・重複検出・dry-run・collect/status/flush/watch/doctor 正常） |
 | 1 | エラー記録（`watch`/`status` のエラーは JSON/stderr 出力で台帳読み取りエラー、orphan キュー、キュー一覧エラー含む。`send` は読み取りエラー時に非 dry-run の適用を拒否し dry-run でも明示エラー。`collect`/`flush` は台帳読み取りエラー、キュー一覧・隔離回復・マーカーエラー、台帳不在時のキュー保持、orphan 除去の明示、エラー付きで保持またはスキップした不正キュー項目、queued 状態が台帳に残る bad-meta 保持を含む） |
 | 2 | `--wait` タイムアウト。dispatch 自体は受理済みで `sent` のまま |
-| 3 | 設定エラー（未知のプロジェクト、セッション未登録・不存在、モデル不一致、未完了 `/goal`、doctor 到達不可） |
+| 3 | `send`／`--steer`／`doctor` 経路の設定エラー（未知のプロジェクト、セッション未登録・不存在、`expected_model` 不一致、未完了 `/goal`、doctor 到達不可）、send/steer での PI WEB による適用拒否（`refused`：未達が確定。再送前にセッションを復旧または置き換える）、または send／`--dry-run` での put-first 配置失敗・ターゲット競合（`/goal` は未送出。メッセージ読み取りには末尾・ページング上限が適用） |
 | 4 | キュー投入（宛先 busy、`max_active` 到達、PI WEB 到達不可） |
 | 5 | 送信結果不明。`unknown` として記録し、自動再送しない |
-| 6 | パッケージ検証エラー |
+| 6 | パッケージ検証エラー（put-first のターゲット制約、ローカルファイルの UTF-8・秘密情報検査、重複ターゲット、曖昧な `--put-file` 指定、登録済み workspace 外のターゲットを含む） |
 | 7 | PI WEB 到達不可により `--steer` を未送出（steer はキューに入らない） |
 
 ## 設計
