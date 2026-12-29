@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An `operations/apply` response whose result status is `refused`
+  (deterministic non-delivery, e.g. an archived read-only session) is now
+  terminalized as `abandoned` with `reason_code: refused` and the apply
+  response as evidence instead of `unknown`. `send`/steer print a
+  `REFUSED` message and exit 3; `flush` deletes the queue file and
+  reports refused. Refused dispatches occupy no `max_active` slot and do
+  not block a same-content resend, and a legacy `unknown` dispatch whose
+  recorded apply detail shows a refusal settles without the idle guard
+  or 30-minute grace.
+
 ## [0.5.0] - 2026-12-26
 
 ### Changed

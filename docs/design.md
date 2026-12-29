@@ -38,6 +38,10 @@ Non-goals:
     seq, clientMessageId, text, sentAt}]}`
   - `seq` is a per-device sequence number kept by this tool. If it drifts,
     the response's `standing.appliedThrough` resynchronizes it (up to 4 tries).
+  - `results[0].status` may also be `refused` (for example an archived
+    read-only session, observed with `httpStatus` 400 and error text):
+    deterministic non-delivery, recorded as `abandoned`/`refused` without
+    advancing the saved seq.
 - Read statuses: `GET /api/machines/local/sessions/statuses`
   → `{sessionId, isStreaming, activity.phase, model}`
 - Version: `GET /api/pi-web/status` (used by `doctor`)
@@ -230,6 +234,15 @@ retroactively considered.
    resend**. The next `collect` settles it by looking for the dispatch id in
    the session. An unknown send may or may not have landed; resending risks
    doing the work twice, while the session transcript is ground truth.
+7. If the endpoint explicitly refuses the apply (`results[0].status ==
+   `refused``), non-delivery is confirmed: keep the package copy for audit
+   and record terminal `abandoned` with `reason_code: refused`, the apply
+   response as evidence, and `detected_by` (`send` or `flush`). `send` and
+   steer print `REFUSED` and exit 3; `flush` deletes the queue file and
+   reports refused. A refused dispatch frees `max_active` and does not block
+   a same-content resend; `collect` also settles a legacy `unknown` whose
+   recorded apply detail shows a refusal immediately, without the idle guard
+   or the 30-minute grace.
 
 PI WEB unreachable at send time queues the package instead of failing, so a
 scheduler loop can simply retry on its next cycle.
@@ -506,6 +519,11 @@ but only on conclusive evidence:
 - **queue-lost**: a `queued` dispatch whose queue file is gone (it was
   invalidated or cleaned up). A queue file in a terminal state is never
   sent by `flush`.
+- **refused**: an `operations/apply` result with `status: refused`
+  (deterministic non-delivery). Settles immediately; no idle guard and no
+  grace period apply, including for a legacy `unknown` whose recorded
+  apply detail contains the refused result and whose message is absent
+  from the session.
 
 The ledger event carries `reason_code`, the measured `evidence`
 (session phase, last activity, dispatch/tail message positions and stop
@@ -576,6 +594,7 @@ Design points, each from an observed failure mode:
 | Model differs from `expected_model` | Stop; nothing sent |
 | Unfinished `/goal` in session | Stop (send) / hold (flush) |
 | `apply` not `applied` | Resync seq up to the limit, then `unknown` |
+| `apply` result `refused` | Non-delivery confirmed: terminal `abandoned` (`refused`), no seq advance, exit 3 on send/steer, queue file deleted on flush |
 | Send outcome unconfirmed | No resend; `collect` settles by dispatch id |
 | Pi does not reply for a long time | State stays `sent` during the 30-minute grace; then `abandoned` (no-report); no automatic nudging |
 | Reply lacks the structured block | State does not advance during the 30-minute grace; then `abandoned` (no-report) |

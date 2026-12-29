@@ -28,6 +28,7 @@ class FakeTransport:
         self.apply_count = 0
         self.streaming = streaming
         self.created = 0
+        self.refused_sessions = set()
 
     def add_session(self, sid, cwd="/home/user/projects/demo-app"):
         self.messages.setdefault(sid, [])
@@ -67,6 +68,11 @@ class FakeTransport:
             if sid not in self.messages:
                 raise RuntimeError("no such session")
             self.apply_count += 1
+            if sid in self.refused_sessions:
+                return {
+                    "results": [{"status": "refused", "httpStatus": 400,
+                                 "error": "archived session is read-only"}],
+                    "standing": {"appliedThrough": body["ackedThrough"]}}
             op = body["operations"][0]
             self.messages[sid].append(
                 {"role": "user", "content": [{"type": "text", "text": op["text"]}]})
@@ -363,6 +369,89 @@ def test_register_session(env):
     assert pd.main(["register-session", "--project", "demo-app"]) == 0
     reg2 = json.loads((env["tmp"] / "registry.json").read_text())
     assert reg2["projects"]["demo-app"]["session"] == "sess-new-1"
+
+
+# ---------------------------------------------------------------- refused applies
+def test_send_refused_terminalizes_and_allows_resend(env, capsys):
+    env["fake"].refused_sessions.add("sess-1")
+    rc = pd.main(send_args(env["body"]))
+    assert rc == 3
+    err = capsys.readouterr().err
+    assert "REFUSED" in err
+    assert "non-delivery" in err
+    events = pd.read_ledger()
+    last = events[-1]
+    did = last["dispatch_id"]
+    assert last["event"] == "abandoned"
+    assert last["detail"]["reason_code"] == "refused"
+    assert last["detail"]["detected_by"] == "send"
+    resp = last["detail"]["evidence"]["apply_response"]
+    assert resp["results"][0]["status"] == "refused"
+    st = pd.derive_states(events)[did]
+    assert st["state"] == "abandoned"
+    assert (env["tmp"] / "packages" / f"{did}.txt").exists()
+    # refused does not advance the saved seq
+    seq_file = env["tmp"] / "state" / "seq.json"
+    assert not seq_file.exists() or json.loads(seq_file.read_text()).get("sess-1", 0) == 0
+    # same content can be resent after the refused attempt
+    env["fake"].refused_sessions.clear()
+    assert pd.main(send_args(env["body"])) == 0
+    assert env["fake"].apply_count == 2
+    states = pd.derive_states(pd.read_ledger())
+    assert states[did]["state"] == "abandoned"
+    assert any(s["state"] == "sent" for s in states.values())
+
+
+def test_flush_refused_terminalizes_not_unknown(env, capsys):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    env["fake"].set_idle("sess-1")
+    env["fake"].refused_sessions.add("sess-1")
+    assert pd.main(["flush"]) == 0
+    out = capsys.readouterr().out
+    assert "refused" in out
+    assert "unknown" not in out
+    assert not list((env["tmp"] / "queue").glob("*.json"))
+    last = pd.read_ledger()[-1]
+    assert last["event"] == "abandoned"
+    assert last["detail"]["reason_code"] == "refused"
+    assert last["detail"]["detected_by"] == "flush"
+    assert pd.derive_states(pd.read_ledger())[last["dispatch_id"]]["state"] == "abandoned"
+
+
+def test_steer_refused_not_reported_as_steered(env, capsys):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    env["fake"].refused_sessions.add("sess-1")
+    rc = pd.main(send_args(env["body"]) + ["--steer"])
+    assert rc == 3
+    captured = capsys.readouterr()
+    assert "REFUSED" in captured.err
+    assert "STEERED" not in captured.out
+    last = pd.read_ledger()[-1]
+    assert last["event"] == "abandoned"
+    assert last["detail"]["reason_code"] == "refused"
+    assert last["detail"]["detected_by"] == "send"
+
+
+def test_collect_legacy_unknown_refused_without_grace(env):
+    did = "7" * 16
+    refused = {"results": [{"status": "refused", "httpStatus": 400,
+                            "error": "archived session is read-only"}],
+               "standing": {"appliedThrough": 0}}
+    pd.append_ledger(did, "demo-app", "sess-1", "unknown",
+                     {"content_hash": "h" * 64, "base": "b",
+                      "type": "review-fix",
+                      "evidence": {"apply_response": refused}})
+    # busy session and no grace elapse: refused still settles immediately
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(["collect"]) == 0
+    last = [e for e in pd.read_ledger() if e["dispatch_id"] == did][-1]
+    assert last["event"] == "abandoned"
+    assert last["detail"]["reason_code"] == "refused"
+    assert last["detail"]["evidence"]["apply_response"] == refused
 
 
 # ---------------------------------------------------------------- /goal mode

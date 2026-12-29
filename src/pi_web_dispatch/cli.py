@@ -35,7 +35,9 @@ Exit codes:
   1  watch cycle recorded errors (details in its JSON output)
   2  --wait timed out (the dispatch itself was accepted; state stays "sent")
   3  configuration error (unknown project, unregistered/missing session,
-     model mismatch, active /goal, doctor could not reach pi-web)
+     model mismatch, active /goal, doctor could not reach pi-web) or the
+     apply was refused (non-delivery confirmed; restore or replace the
+     session before resending)
   4  queued (destination busy, or max_active reached, or pi-web unreachable)
   5  send outcome unknown (recorded as "unknown"; never resent automatically)
   6  package validation error
@@ -804,6 +806,7 @@ def derive_states(events):
         st["state_ts"] = parse_ts(ev.get("ts"))
         st.setdefault("first_ts", st["state_ts"])
         det = ev.get("detail") or {}
+        st["detail"] = det
         for k in ("content_hash", "base", "type", "mode", "goal_path"):
             if k in det:
                 st[k] = det[k]
@@ -1123,12 +1126,19 @@ def _seq_lock():
 
 
 # ---------------------------------------------------------------- sending
-def apply_message(session, cwd, text, streaming_behavior=None):
-    """Send one message via operations/apply. Returns "applied" | "unknown".
+_apply_response_state = threading.local()
 
-    Seq state is read/written under a per-session lock. On communication
-    errors or repeated non-applied results, return "unknown" without
-    resending (see docs/design.md).
+
+def apply_message(session, cwd, text, streaming_behavior=None,
+                  response_out=None):
+    """Send one message via operations/apply.
+
+    Returns "applied" | "refused" | "unknown". "refused" is the endpoint's
+    explicit, deterministic non-delivery result (results[0].status ==
+    "refused"); the saved seq is not advanced. On communication errors or
+    repeated non-applied results, return "unknown" without resending (see
+    docs/design.md). When response_out is a dict, the raw apply response is
+    stored under "response".
     """
     if not _valid_session_id(session):
         raise ValueError("invalid session id")
@@ -1159,7 +1169,15 @@ def apply_message(session, cwd, text, streaming_behavior=None):
                 if not isinstance(results, list) or not results \
                         or not isinstance(results[0], dict):
                     return "unknown"
+                if results[0].get("status") == "refused":
+                    _apply_response_state.response = res
+                    if response_out is not None:
+                        response_out["response"] = res
+                    return "refused"
                 if results[0].get("status") == "applied":
+                    _apply_response_state.response = res
+                    if response_out is not None:
+                        response_out["response"] = res
                     try:
                         with _seq_lock():
                             current = load_seq()
@@ -1351,7 +1369,7 @@ def queue_package(dispatch_id, project_key, proj, dtype, base, content_hash, pac
 def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_text,
             extra=None, streaming_behavior=None, event="sent",
             expected_states=None, require_history=None,
-            history_snapshot=None):
+            history_snapshot=None, detected_by="send"):
     """Actually send, assuming preflight passed. Returns event | "unknown" |
     "state-changed" (when expected_states no longer matches after apply)."""
     if not _valid_dispatch_id(dispatch_id):
@@ -1371,8 +1389,43 @@ def deliver(dispatch_id, project_key, proj, dtype, base, content_hash, package_t
     else:
         started_with_history = bool(require_history) \
             or history_snapshot is not None
+    _apply_response_state.response = None
     outcome = apply_message(proj["session"], proj["cwd"], package_text,
                             streaming_behavior=streaming_behavior)
+    apply_response = {"response": getattr(_apply_response_state,
+                                           "response", None)}
+    if outcome == "refused":
+        _ensure_dirs()
+        try:
+            _atomic_write_text(
+                packages_dir() / f"{dispatch_id}.txt", package_text)
+        except Exception as e:
+            print(f"warning: could not save package copy for {dispatch_id}: "
+                  f"{type(e).__name__}: {e}", file=sys.stderr)
+        detail = {**(extra or {}), "content_hash": content_hash,
+                  "base": base, "type": dtype,
+                  "reason_code": "refused",
+                  "evidence": {"apply_response": apply_response.get("response")},
+                  "detected_by": detected_by}
+        try:
+            if expected_states is not None:
+                if not append_ledger_if_current(
+                        dispatch_id, project_key, proj["session"], "abandoned",
+                        detail, expected_states=expected_states,
+                        require_history=started_with_history,
+                        history_snapshot=history_snapshot):
+                    return "state-changed"
+            else:
+                append_ledger_if_clean(
+                    dispatch_id, project_key, proj["session"], "abandoned",
+                    detail, require_history=started_with_history,
+                    history_snapshot=history_snapshot)
+        except Exception as e:
+            print(f"ERROR: dispatch {dispatch_id} was refused but could not "
+                  f"be recorded in the ledger: {type(e).__name__}: {e}",
+                  file=sys.stderr)
+            return "record-failed-refused"
+        return "refused"
     if outcome == "applied":
         _ensure_dirs()
         try:
@@ -2366,6 +2419,27 @@ def _idle_guards_ok(status_entry, status_absent=False):
     return True
 
 
+def _find_refused_result(node):
+    """Find an apply response with results[0].status == "refused" in a
+    recorded ledger detail (retroactive detection for legacy unknowns)."""
+    if isinstance(node, dict):
+        results = node.get("results")
+        if isinstance(results, list) and results \
+                and isinstance(results[0], dict) \
+                and results[0].get("status") == "refused":
+            return node
+        for v in node.values():
+            found = _find_refused_result(v)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for v in node:
+            found = _find_refused_result(v)
+            if found is not None:
+                return found
+    return None
+
+
 def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
                       status_absent=False):
     """Pure decision function: may this dispatch be abandoned?
@@ -2425,6 +2499,11 @@ def classify_dispatch(st, msgs, status_entry, now, queue_file_exists=None,
 
     # unknown and the id is nowhere in the session: undelivered check
     if state == "unknown" and idx is None:
+        refused = _find_refused_result(st.get("detail"))
+        if refused is not None:
+            evidence["apply_response"] = refused
+            return abandoned("refused",
+                             "apply was refused; non-delivery confirmed")
         if not _idle_guards_ok(status_entry, status_absent):
             return keep("session not idle; undelivered check deferred")
         state_ts = st.get("state_ts")
@@ -2603,7 +2682,8 @@ def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
             decision = classify_dispatch(
                 st, msgs, status_entry, now, status_absent=status_absent)
             if decision["action"] == "abandoned":
-                if not allow_abandonment:
+                if not allow_abandonment \
+                        and decision["reason_code"] != "refused":
                     return cur, decision["note"]
                 if append_ledger_if_current(
                         did, st["project"], session, "abandoned",
@@ -2629,7 +2709,8 @@ def reconcile_dispatch(st, proj, detected_by, now=None, msgs=None,
             decision = classify_dispatch(
                 st, msgs, status_entry, now, status_absent=status_absent)
             if decision["action"] == "abandoned":
-                if not allow_abandonment:
+                if not allow_abandonment \
+                        and decision["reason_code"] != "refused":
                     return cur, decision["note"]
                 if append_ledger_if_current(
                         did, st["project"], session, "abandoned",
@@ -3118,13 +3199,19 @@ def _cmd_send_locked(args):
                          content_hash, package_text, extra,
                          streaming_behavior="steer", event="steered",
                          require_history=send_started_with_history,
-                      history_snapshot=send_history_snapshot)
+                      history_snapshot=send_history_snapshot,
+                      detected_by="send")
         if result in ("record-failed", "record-failed-applied",
-                      "record-failed-unknown"):
+                      "record-failed-unknown", "record-failed-refused"):
             print(f"ERROR: steer dispatch {dispatch_id} was applied but could "
                   "not be recorded in the ledger; not reported as steered",
                   file=sys.stderr)
             return 5
+        if result == "refused":
+            print(f"REFUSED: steer dispatch {dispatch_id} was refused by "
+                  "pi-web; non-delivery is confirmed. Restore or replace the "
+                  "session before resending", file=sys.stderr)
+            return 3
         if result == "unknown":
             print(f"UNKNOWN: could not confirm steer dispatch {dispatch_id}; "
                   "not resent. Settle it with collect", file=sys.stderr)
@@ -3188,13 +3275,19 @@ def _cmd_send_locked(args):
     result = deliver(dispatch_id, args.project, proj, args.type, args.base,
                      content_hash, package_text, extra,
                      require_history=send_started_with_history,
-                      history_snapshot=send_history_snapshot)
+                      history_snapshot=send_history_snapshot,
+                      detected_by="send")
     if result in ("record-failed", "record-failed-applied",
-                  "record-failed-unknown"):
+                  "record-failed-unknown", "record-failed-refused"):
         print(f"ERROR: dispatch {dispatch_id} was applied but could not be "
               "recorded in the ledger; not reported as sent",
               file=sys.stderr)
         return 5
+    if result == "refused":
+        print(f"REFUSED: dispatch {dispatch_id} was refused by pi-web; "
+              "non-delivery is confirmed. Restore or replace the session "
+              "before resending", file=sys.stderr)
+        return 3
     if result == "unknown":
         print(f"UNKNOWN: could not confirm the send result for dispatch "
               f"{dispatch_id}; not resending. Run collect to settle it",
@@ -4236,10 +4329,25 @@ def _cmd_flush_locked_inner(args):
                              package_text, meta.get("extra") or {},
                              expected_states=("queued",),
                              require_history=flush_history,
-                             history_snapshot=flush_history_snapshot)
+                             history_snapshot=flush_history_snapshot,
+                             detected_by="flush")
         except Exception as e:
             print(f"flush: ERROR: {meta['dispatch_id']} deliver failed: "
                   f"{type(e).__name__}: {e}", file=sys.stderr)
+            flush_had_error = True
+            continue
+        if result == "record-failed-refused":
+            blocked_content.add(content_key)
+            qname = _quarantine_queue_file(qf, meta["dispatch_id"],
+                                           recover_event="cancelled")
+            if qname is not None:
+                print(f"flush: ERROR: {meta['dispatch_id']} refused but ledger "
+                      f"record failed; quarantined queue file {qname}",
+                      file=sys.stderr)
+            else:
+                print(f"flush: ERROR: {meta['dispatch_id']} refused but ledger "
+                      "record failed and queue file could not be quarantined; "
+                      "manual intervention required", file=sys.stderr)
             flush_had_error = True
             continue
         if result.startswith("record-failed"):
@@ -4291,6 +4399,12 @@ def _cmd_flush_locked_inner(args):
                 states = derive_states(read_ledger())
                 print(f"flush: {meta['dispatch_id']} state changed while "
                       "sending; not recording sent")
+            elif result == "refused":
+                qf.unlink(missing_ok=True)
+                states = derive_states(read_ledger())
+                print(f"flush: {meta['dispatch_id']} refused (non-delivery "
+                      "confirmed; restore or replace the session before "
+                      "resending)")
             else:
                 qf.unlink(missing_ok=True)
                 states = derive_states(read_ledger())
