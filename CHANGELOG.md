@@ -18,15 +18,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   must be strict UTF-8 and pass the secret scan. Targets outside every
   registered workspace are validation errors (exit 6) with no placement;
   placement failures abort with exit 3 and no `/goal`. An identical existing
-  file (matching size and sha256, or a truncated readback of matching size)
-  counts as already placed; differing existing files require
-  `--put-overwrite`. The content hash includes each placed
+  file (matching size and sha256, or a truncated readback whose returned
+  content matches the local prefix) counts as already placed; differing
+  existing files require `--put-overwrite`. The content hash includes each placed
   target path and its sha256, and the ledger detail records
   `manifest_path` and the placed targets. `--save-first` remains the
   small-file fallback.
 
 ### Fixed
 
+- `--put-first` now rolls back files newly created by a failed run (a
+  later PUT failing deletes earlier files created by this run; pre-existing
+  files are never deleted), compares truncated readbacks' returned prefix
+  against the local bytes instead of accepting size alone, normalizes
+  targets before duplicate detection (including Windows drive case),
+  splits `--put-file` on the last `=` yielding an absolute target, and
+  validates workspace resolution, restrictions, target conflicts, and
+  existing-file conflicts in `--dry-run` without placing anything.
+- The target-conflict check now also covers normalized target paths and
+  is exercised for sent/unknown/mismatched-preflight cases; refused and
+  other ledger-recording failures no longer claim the terminal state was
+  recorded, and put-first record failures warn that the target-conflict
+  check cannot see the placed files. Known limitations of the check and
+  tail-bounded reads are documented.
+- Paging now matches dispatch ids as whole tokens, deduplicates prefetch
+  per session, guards against non-progressing pages and repeated starts,
+  and caps paging at 1000 pages. The collect parallel-prefetch snapshot
+  window stays safe through conditional ledger transitions and is
+  documented.
+- Single-line report fields only split on later canonical field names
+  (`status`/`commits`/`tests`/`decisions`/`unresolved`), so a value
+  containing an earlier or repeated field name stays intact.
 - `--put-first` now places files only after preflight (a missing session or
   model mismatch aborts without placing anything) and refuses before
   placement when an unfinished (queued/sent/unknown) put-first dispatch
