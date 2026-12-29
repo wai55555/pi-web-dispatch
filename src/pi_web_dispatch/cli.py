@@ -2163,6 +2163,11 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id,
         rest = _strip_marker_header_prefix(rest)
         rest = re.sub(rf"{id_re}[.,;:)!?]*", "", rest,
                       flags=re.IGNORECASE).strip().lstrip(".,;:)!? \t").strip()
+        # The segment after the marker ends at the next marker (which may
+        # sit on the same physical line in a single-line report block).
+        next_marker = rest.find(REPORT_MARKER)
+        if next_marker >= 0:
+            rest = rest[:next_marker].rstrip()
         while rest:
             inline = re.match(
                 r"^(status|commits|tests|decisions|unresolved)\s*:\s*(.*)$",
@@ -2170,7 +2175,18 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id,
             if not inline:
                 break
             name, value = inline.group(1), inline.group(2)
-            if name in ("unresolved", "decisions"):
+            if name == "unresolved":
+                report[name] = value.strip()
+                break
+            if name == "decisions":
+                # Decisions is free text (it can contain earlier field names
+                # such as "tests:"); only a following canonical unresolved
+                # field starts a new field on the same line.
+                nxt = re.search(r"\s+unresolved\s*:", value)
+                if nxt:
+                    report[name] = value[:nxt.start()].strip()
+                    rest = value[nxt.start():].strip()
+                    continue
                 report[name] = value.strip()
                 break
             nxt = re.search(

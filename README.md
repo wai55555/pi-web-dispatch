@@ -32,7 +32,9 @@ with any of them. What it adds over sending a raw message:
   events; there is no overwrite-style state file to corrupt.
 - **A report contract.** Each package ends with a required structured block
   (`status / commits / tests / decisions / unresolved`) that `collect`
-  parses mechanically. A reply without the block does not advance the state
+  parses mechanically. The block's fields may be on separate lines or all
+  on one line after the marker (fields are split by field name up to the
+  next marker). A reply without the block does not advance the state
   during the grace period; once the grace elapses it is settled as
   `abandoned` (no-report).
 - **`/goal` mode.** For long spec-implementation work, dispatch a headerless

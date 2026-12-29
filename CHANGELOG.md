@@ -25,6 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A report whose fields all sit on one line after the marker (for example
+  `[pi-dispatch-report] id:<id> status: done commits: <sha> tests: ...
+  decisions: ... unresolved: ...`) now parses into the same fields as
+  the multi-line form instead of being treated as no report and settled
+  as abandoned/no-report after the grace period. Fields are split by field
+  name within the segment after the marker, stopping at the next marker,
+  preserving closing/id-bearing markers, literal-`\n` fallback, other-id
+  rejection, template-echo rejection, status synonyms, and unknown status
+  with filled fields as partial.
 - Send-side message reads now request only the tail (`limit=400` for the
   idempotency marker search in send/dry-run and `--wait` polls, and
   `limit=400` for the flush unfinished-goal check), with `limit=1` for the

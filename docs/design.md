@@ -144,6 +144,16 @@ Report contract: ...
   content hash over project + base + body.
 - `decisions` is where Pi reports, per finding, whether a suggestion sent as
   a proposal was adopted or rejected with a reason.
+- All fields may also sit on one line after the marker, for example
+  `[pi-dispatch-report] id:<id> status: done commits: <sha> tests: ...
+  decisions: ... unresolved: ...`. The segment after the marker is split by
+  field name (`status|commits|tests|decisions|unresolved`), stopping at the
+  next marker, so a single-line report produces the same fields as the
+  multi-line form. Closing and id-bearing markers, literal-`\n` fallback,
+  other-id rejection, template-echo rejection (status containing `|` or
+  `<`), status synonyms, and unknown status with filled fields as partial
+  all still apply. `decisions`/`unresolved` remain free text on a line of
+  their own (earlier field names inside their value are not split off).
 - `collect` advances a dispatch to `replied` only when this block is present
   with a single status value. The contract template itself
   (`status: <exactly one of done|partial|blocked>`, or the copied choice

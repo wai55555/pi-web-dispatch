@@ -755,6 +755,72 @@ def test_wait_polling_fetches_only_message_tail(env, monkeypatch):
     assert paths and all("limit=400" in p for p in paths)
 
 
+# ---------------------------------------------------------------- single-line reports
+def test_parse_report_single_line_all_fields():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did} status: done "
+            "commits: abc1234, def5678 tests: 446 passed "
+            "decisions: F-1=adopted ; F-2=rejected:weak "
+            "unresolved: none")
+    rep = pd.parse_report(text, did)
+    assert rep == {
+        "status": "done",
+        "commits": "abc1234, def5678",
+        "tests": "446 passed",
+        "decisions": "F-1=adopted ; F-2=rejected:weak",
+        "unresolved": "none",
+    }
+
+
+def test_parse_report_single_line_status_synonym_and_partial():
+    did = "0123456789abcdef"
+    rep = pd.parse_report(
+        f"[pi-dispatch-report] id:{did} status: completed commits: abc "
+        "tests: ok decisions: none unresolved: none", did)
+    assert rep["status"] == "done" and rep["unresolved"] == "none"
+    partial = pd.parse_report(
+        f"[pi-dispatch-report] id:{did} status: in-review commits: abc "
+        "tests: ok decisions: none unresolved: none", did)
+    assert partial["status"] == "partial"
+    assert partial["status_raw"] == "in-review"
+    assert partial["tests"] == "ok" and partial["unresolved"] == "none"
+
+
+def test_parse_report_single_line_template_echo_rejected():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did} status: done|partial "
+            "commits: abc tests: ok decisions: none unresolved: none")
+    assert pd.parse_report(text, did) is None
+
+
+def test_parse_report_single_line_stops_at_next_marker():
+    did = "0123456789abcdef"
+    text = (f"[pi-dispatch-report] id:{did} status: done commits: abc "
+            "tests: ok decisions: none unresolved: none "
+            "[pi-dispatch-report]")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done" and rep["tests"] == "ok"
+    assert rep["unresolved"] == "none"
+    other = "fedcba9876543210"
+    bad = (f"[pi-dispatch-report] id:{did} status: done commits: abc "
+           f"[pi-dispatch-report] id:{other} status: blocked")
+    assert pd.parse_report(bad, did) is None
+
+
+def test_collect_single_line_report_replied(env):
+    assert pd.main(send_args(env["body"])) == 0
+    did = _sent_dispatch_id(env)
+    env["fake"].inject_assistant(
+        "sess-1",
+        f"[pi-dispatch-report] id:{did} status: done commits: abc1234 "
+        "tests: 446 passed decisions: none unresolved: none")
+    assert pd.main(["collect"]) == 0
+    st = pd.derive_states(pd.read_ledger())[did]
+    assert st["state"] == "replied"
+    assert st["report"]["commits"] == "abc1234"
+    assert st["report"]["unresolved"] == "none"
+
+
 # ---------------------------------------------------------------- /goal mode
 def goal_args(body, goal_path="/home/user/projects/demo-app/goal-package.md"):
     return ["send", "--project", "demo-app", "--type", "spec-impl",
