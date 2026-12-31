@@ -1217,6 +1217,24 @@ def test_parse_report_thin_excerpt_is_capped_with_ellipsis():
     assert rep["body_excerpt"] == "x" * 600 + "…"
 
 
+def test_parse_report_thin_with_hash_line_in_unresolved():
+    text = ("Summary result: 437,187 items total.\n\n"
+            "[pi-dispatch-report] id:0123456789abcdef\nstatus: done\n"
+            "commits:none\ntests:not-run\ndecisions:none\n"
+            "unresolved:none\n(hash:e3e4bb897c54)")
+    rep = pd.parse_report(text, "0123456789abcdef")
+    assert "437,187 items" in rep["body_excerpt"]
+
+
+def test_parse_report_rich_fields_with_hash_does_not_get_excerpt():
+    text = ("Body prose.\n\n"
+            "[pi-dispatch-report] id:0123456789abcdef\nstatus: done\n"
+            "commits: abc1234 tests: ok decisions: none\n"
+            "unresolved: none (hash:e3e4bb897c54)")
+    rep = pd.parse_report(text, "0123456789abcdef")
+    assert "body_excerpt" not in rep
+
+
 def test_collect_thin_report_keeps_body_excerpt_in_ledger(env):
     assert pd.main(send_args(env["body"])) == 0
     did = _sent_dispatch_id(env)

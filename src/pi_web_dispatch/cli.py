@@ -2330,10 +2330,16 @@ def _attach_body_excerpt(report, lines, idx):
     empty) are often investigation notes where the prose body is the real
     content; rich reports are left unchanged to avoid duplication.
     """
-    thin = (report.get("commits", "none") in ("none", "")
-            and report.get("decisions", "none") in ("none", "")
-            and report.get("unresolved", "none") in ("none", "")
-            and report.get("tests", "not-run") in ("not-run", "none", ""))
+    def bare(value):
+        # Models sometimes copy the trailing (hash:...) line into the last
+        # field; drop it before comparing field values.
+        return re.sub(r"\(hash:[0-9a-fA-F]+\)", "", value or "").strip()
+
+    thin = (bare(report.get("commits", "none")) in ("none", "")
+            and bare(report.get("decisions", "none")) in ("none", "")
+            and bare(report.get("unresolved", "none")) in ("none", "")
+            and bare(report.get("tests", "not-run")) in (
+                "not-run", "none", ""))
     if not thin:
         return
     marker_line = lines[idx] if 0 <= idx < len(lines) else ""

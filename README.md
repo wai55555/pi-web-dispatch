@@ -50,7 +50,8 @@ with any of them. What it adds over sending a raw message:
   name inside a free-text value is not split off). Thin reports
   (`commits`/`decisions`/`unresolved` none, `tests` not-run/empty) include
   the prose body before the block as `body_excerpt` (first 600 characters,
-  with an ellipsis when truncated). A reply without the
+  with an ellipsis when truncated; a copied `(hash:...)` line in a field
+  is ignored for this check). A reply without the
   block does not advance the state
   during the grace period; once the grace elapses it is settled as
   `abandoned` (no-report).

@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The thin-report check now strips a trailing `(hash:<hex>)` marker from
+  field values before comparing them, so a report copying the hash line
+  into `unresolved` still receives `body_excerpt`.
 - Thin reports (`commits`/`decisions`/`unresolved` none and `tests`
   not-run or empty) now attach the first 600 characters of the prose body
   before the structured block as `body_excerpt` (with an ellipsis when

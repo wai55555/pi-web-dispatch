@@ -182,7 +182,8 @@ Report contract: ...
   decisions, and unresolved all `none`; tests `not-run`, `none`, or empty)
   carries the first 600 characters of the prose before the block as
   `body_excerpt` (with `…` when longer); rich reports do not, to avoid
-  duplication. The excerpt is stored in the ledger report and included in
+  duplication. A trailing `(hash:...)` marker copied into a field value is
+  stripped before the thin check. The excerpt is stored in the ledger report and included in
   watch terminal payloads.
 - Bodies containing secret-like patterns (common token/key shapes) are
   rejected before sending. Credentials do not belong in packages.
