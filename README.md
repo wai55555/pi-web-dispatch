@@ -76,7 +76,9 @@ with any of them. What it adds over sending a raw message:
   stop has finished. It carries no report contract and occupies no
   `max_active` slot (terminal `steered` state). Missing-session and
   `expected_model` checks still apply (an `expected_model` that cannot be
-  verified because the session is absent from statuses stops a steer).
+  verified because the session is absent from statuses stops a steer). A
+  registry cwd mismatch (messages 404) stops a steer with exit 3; preflight
+  unreachability still stops it with exit 7.
 - **Fail-closed guards.** Bodies containing secret-like patterns are
   rejected. A send whose outcome cannot be confirmed is recorded as
   `unknown` and never resent automatically; `collect` settles it by looking
@@ -243,9 +245,14 @@ side runs `pi-web-dispatch watch ack <dispatch_id>...`; without an ack
 they renotify every 600 seconds with `renotify: true` and `emits`, and
 `--on-terminal` runs again. Ack only after relaying the alert or
 confirming it was processed; handing off a relay request without
-relaying leaves it pending. `watch ack` waits for the watch lock, does
-not mark ids that are not pending as notified, and treats a repeated ack
-as success. Sends and flushes are serialized by a shared send lock across idempotency
+relaying leaves it pending. Do not run `watch ack` from inside
+`--on-terminal` (the hook runs while the watch lock is held; the hook
+subprocess sets `PI_WEB_DISPATCH_WATCH_IN_HOOK`, and an inner ack fails
+immediately without waiting on the lock). `watch ack` waits for the watch
+lock outside hooks, does not mark ids that are not pending as notified,
+and treats a repeated ack as success. `watch ack` rejects `--dry-run`,
+`--on-terminal`, and an empty id list as validation errors; an unknown
+id or a missing/invalid state exits nonzero while preserving state. Sends and flushes are serialized by a shared send lock across idempotency
 checks, preflight, and delivery. `--wait` releases the send lock while
 waiting (including nested `--save-first` waits), and `--dry-run` skips the
 lock. Sessions without `lastActivityAt` use a shorter 60-second collection

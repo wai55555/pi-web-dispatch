@@ -1781,6 +1781,16 @@ def preflight(project_key, proj, states, steer=False):
         return "queue", runtime_error
     statuses = fetch_statuses()  # raises if unreachable; caller handles it
     entry = statuses.get(session)
+    if entry is not None and not isinstance(entry, dict):
+        return "queue", "session status entry is malformed"
+    if isinstance(entry, dict):
+        activity = entry.get("activity")
+        if activity is not None and not isinstance(activity, dict):
+            return "queue", "session status activity is malformed"
+        if isinstance(activity, dict):
+            phase = activity.get("phase")
+            if phase is not None and not isinstance(phase, str):
+                return "queue", "session status activity phase is malformed"
     # Even when the session is in statuses, verify messages can be fetched
     # with the registry cwd: a cwd mismatch yields 404 and would otherwise
     # dispatch into a state collect cannot read back.
@@ -1799,16 +1809,6 @@ def preflight(project_key, proj, states, steer=False):
         if entry is None:
             return "missing", "session does not exist"
         raise
-    if entry is not None and not isinstance(entry, dict):
-        return "queue", "session status entry is malformed"
-    if isinstance(entry, dict):
-        activity = entry.get("activity")
-        if activity is not None and not isinstance(activity, dict):
-            return "queue", "session status activity is malformed"
-        if isinstance(activity, dict):
-            phase = activity.get("phase")
-            if phase is not None and not isinstance(phase, str):
-                return "queue", "session status activity phase is malformed"
     expected_model = proj.get("expected_model")
     if expected_model:
         if entry is None:
@@ -2333,7 +2333,10 @@ def _attach_body_excerpt(report, lines, idx):
     def bare(value):
         # Models sometimes copy the trailing (hash:...) line into the last
         # field; drop it before comparing field values.
-        return re.sub(r"\(hash:[0-9a-fA-F]+\)", "", value or "").strip()
+        value = re.sub(r"\(hash:[0-9a-fA-F]+\)", "", value or "").strip()
+        if value.startswith("<") and value.endswith(">"):
+            return ""  # verbatim template placeholder, not real content
+        return value
 
     thin = (bare(report.get("commits", "none")) in ("none", "")
             and bare(report.get("decisions", "none")) in ("none", "")
@@ -2342,13 +2345,22 @@ def _attach_body_excerpt(report, lines, idx):
                 "not-run", "none", ""))
     if not thin:
         return
+    prefix_lines = list(lines[:idx])
+    # Do not let an earlier report block or a quote of the report template
+    # occupy the excerpt; only prose after the last report-like line counts.
+    start = 0
+    for j, line in enumerate(prefix_lines):
+        if REPORT_MARKER in line \
+                or _REPORT_FIELD_LINE_RE.match(line) \
+                or _dedicated_id_token(line) is not None:
+            start = j + 1
+    prefix_lines = prefix_lines[start:]
     marker_line = lines[idx] if 0 <= idx < len(lines) else ""
     pos = marker_line.find(REPORT_MARKER)
     prefix = marker_line[:pos] if pos > 0 else ""
-    parts = list(lines[:idx])
     if prefix.strip():
-        parts.append(prefix)
-    body = "\n".join(parts).strip()
+        prefix_lines.append(prefix)
+    body = "\n".join(prefix_lines).strip()
     if body:
         report["body_excerpt"] = body[:600] + ("…" if len(body) > 600 else "")
 
@@ -3958,7 +3970,9 @@ def _cmd_send_locked(args):
                       "retrying", file=sys.stderr)
                 return 3
         except Exception:
-            pass  # unreachable/other errors do not block a steer
+            # 404 stops a steer; other errors in this extra check do not
+            # block it (preflight already handled unreachable cases).
+            pass
         if not ledger_gate():
             return 1
         result = deliver(dispatch_id, args.project, proj, args.type, args.base,
@@ -5415,17 +5429,29 @@ def build_parser():
 def cmd_watch(args):
     from . import watch
     if getattr(args, "command", None) == "ack":
+        if getattr(args, "dry_run", False):
+            raise ValidationError("watch ack cannot be combined with --dry-run")
+        if getattr(args, "on_terminal", None) is not None:
+            raise ValidationError(
+                "watch ack cannot be combined with --on-terminal")
+        ids = list(getattr(args, "dispatch_ids", []) or [])
+        if not ids:
+            raise ValidationError("watch ack requires at least one dispatch id")
+        if watch.in_watch_hook():
+            print("ERROR: watch ack cannot run from inside --on-terminal "
+                  "hook; ack after the hook returns", file=sys.stderr)
+            return 1
         try:
             _ensure_dirs()
             lock_path = locks_dir() / "watch.lock"
             with _writer_lock(lock_path):
-                result = watch.ack(getattr(args, "dispatch_ids", []))
+                result = watch.ack(ids)
         except Exception as e:
             print(f"ERROR: watch ack failed: {type(e).__name__}: {e}",
                   file=sys.stderr)
             return 1
         print(json.dumps(result, ensure_ascii=True))
-        return 0
+        return 1 if result.get("not_pending") else 0
     if args.on_terminal is not None and not args.on_terminal.strip():
         raise ValidationError("--on-terminal must not be empty")
     result = watch.run_cycle(dry_run=args.dry_run,

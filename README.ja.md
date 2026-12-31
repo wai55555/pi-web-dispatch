@@ -68,7 +68,9 @@ Claude Code、Grok Build、あるいは単なるスクリプトやスケジュ�
   ことがありません。報告契約はなく、`max_active` 枠も占有しません
   （終端状態 `steered`）。セッション不存在・`expected_model` 不一致の
   検査は引き続き適用されます（セッションが statuses に無く
-  `expected_model` を確認できない場合も steer は止まります）。
+  `expected_model` を確認できない場合も steer は止まります）。registry
+  cwd 不一致（messages 404）は終了コード 3 で steer を止め、preflight
+  到達不可は従来どおり終了コード 7 で止まります。
 - **fail-closed なガード。** 秘密情報らしきパターンを含む本文は拒否します。
   結果を確認できない送信は `unknown` として記録し、自動再送しません
   （`collect` がセッション内の dispatch id で確定させます）。未完了の
@@ -213,8 +215,14 @@ idle なセッションから返信を collect し、
 移りません。ack が無ければ600秒ごとに `renotify: true` と `emits` 付きで
 再通知し、`--on-terminal` を再実行します。転送完了または処理済みを確認
 した後だけ ack してください。転送依頼を渡しただけで転送していない場合は
-pending のままにします。`watch ack` は watch ロックを待って取得し、
-pending に無い id を通知済みにせず、二重 ack は成功扱いです。
+pending のままにします。`--on-terminal` フックの内側から `watch ack` を
+実行しないでください（フック実行中は watch ロックが保持されており、
+フック子プロセスには `PI_WEB_DISPATCH_WATCH_IN_HOOK` が設定されるため、
+内側の ack はロック待ちに入らず即座にエラーになります）。フック外の
+`watch ack` は watch ロックを待って取得し、pending に無い id を通知済みに
+せず、二重 ack は成功扱いです。`watch ack` は `--dry-run`・
+`--on-terminal`・id なしを検証エラーとして拒否し、未知 id や状態ファイル
+不在・不正時は状態を変えずに非ゼロ終了します。
 flush は手動 `flush` とロックで排他されます。send と flush は冪等性確認・
 preflight・送出まで共通の send ロックで直列化されます（`--save-first` は
 再入可能、`--wait` 中は待機前にロックを解放（入れ子の save-first wait も

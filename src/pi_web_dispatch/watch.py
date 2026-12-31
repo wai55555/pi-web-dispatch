@@ -91,6 +91,12 @@ SHORT_THROTTLE_SENTINELS = (
 # happens only when transitions is non-empty, so each renotify wakes the
 # agent once.
 RENOTIFY_INTERVAL_SECONDS = 600
+WATCH_HOOK_ENV = "PI_WEB_DISPATCH_WATCH_IN_HOOK"
+
+
+def in_watch_hook():
+    """True when running inside an --on-terminal hook subprocess."""
+    return bool(os.environ.get(WATCH_HOOK_ENV))
 
 
 def _states():
@@ -290,8 +296,13 @@ def ack(dispatch_ids, state_path=None):
     An id that is not pending (and not already notified) is not marked as
     notified, so a mistaken ack cannot bury an unnotified terminal. A
     repeated ack of an already-notified id succeeds. The caller must hold
-    the watch lock.
+    the watch lock; calling from inside an --on-terminal hook is refused
+    immediately because the hook runs while the lock is held.
     """
+    if in_watch_hook():
+        raise RuntimeError(
+            "watch ack cannot run from inside --on-terminal hook; "
+            "ack after the hook returns")
     state_path = Path(state_path or _state_path())
     status, loaded = _load_watch_state(state_path)
     if status != "ok":
@@ -325,10 +336,12 @@ def ack(dispatch_ids, state_path=None):
 
 def _run_on_terminal(cmd, payload, timeout=None):
     timeout = ON_TERMINAL_TIMEOUT if timeout is None else timeout
+    env = dict(os.environ)
+    env[WATCH_HOOK_ENV] = "1"
     proc = subprocess.Popen(
         cmd, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-        start_new_session=True)
+        start_new_session=True, env=env)
     try:
         out, err = proc.communicate(input=payload, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -835,6 +848,7 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
     if state_valid and after_ok and not ledger_error_active:
         if now is None:
             now = (now_fn or time.time)()
+        transition_meta = {}
         for did, st in after.items():
             wire_state = _transition_state(st)
             if wire_state not in WATCH_TERMINAL or did in notified:
@@ -854,17 +868,27 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                 t["renotify"] = True
                 t["emits"] = emits
             result["transitions"].append(t)
+            transition_meta[did] = (pend, emits)
+
+        def mark_pending(did):
+            pend, emits = transition_meta.get(did, (None, 1))
             pending[did] = {
                 "first_emit_at": (pend or {}).get("first_emit_at") or now,
                 "last_emit_at": now,
                 "emits": emits,
             }
+
         if hook_invalid:
             pass
         elif not on_terminal:
             # Without --on-terminal the JSON consumer is responsible for
             # acking; transitions stay pending and renotify until acked.
-            hook_deferred = []
+            # Keep hook_deferred retries untouched for the next hook cycle.
+            for t in result["transitions"]:
+                did = t["dispatch_id"]
+                if did in hook_deferred:
+                    continue
+                mark_pending(did)
         elif on_terminal:
             order = {d: i for i, d in enumerate(hook_deferred)}
             result["transitions"].sort(
@@ -894,6 +918,7 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                                    dispatch_id=did)
                         deferred_front.append(did)
                         continue
+                    mark_pending(did)
                     try:
                         payload = json.dumps(t, ensure_ascii=True)
                         if default_run:

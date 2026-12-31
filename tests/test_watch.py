@@ -989,3 +989,82 @@ def test_invalid_pending_state_left_untouched(tmp_path):
                  registry_fn=lambda: REG, state_path=state)
     assert any(e["stage"] == "watch_state" for e in r["errors"])
     assert state.read_text() == payload
+
+
+def test_run_on_terminal_exports_hook_marker_env():
+    cmd = (f"{shlex.quote(sys.executable)} -c "
+           f"\"import os;print(os.environ.get('{pw.WATCH_HOOK_ENV}'))\"")
+    res = pw._run_on_terminal(cmd, "{}")
+    assert res.stdout.strip() == "1"
+
+
+def test_ack_inside_hook_raises_without_changing_state(tmp_path, monkeypatch):
+    did = "a" * 16
+    state = tmp_path / "s.json"
+    original = json.dumps({
+        "notified": [], "last_collect": {},
+        "pending": {did: {"first_emit_at": 1000.0,
+                          "last_emit_at": 1000.0, "emits": 1}},
+    })
+    state.write_text(original, encoding="utf-8")
+    monkeypatch.setenv(pw.WATCH_HOOK_ENV, "1")
+    with pytest.raises(RuntimeError, match="inside --on-terminal hook"):
+        pw.ack([did], state_path=state)
+    assert state.read_text() == original
+
+
+def test_deferred_hook_not_counted_as_emits_before_run(tmp_path, monkeypatch):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": [], "last_collect": {}}')
+    snap = {"a": dict(_st("a", "replied"), report={"status": "done"}),
+            "b": _st("b", "blocked")}
+    ran = []
+
+    def run(cmd, payload):
+        did = json.loads(payload)["dispatch_id"]
+        ran.append(did)
+        if did == "a":
+            time.sleep(0.08)
+
+    monkeypatch.setattr(pw, "ON_TERMINAL_TOTAL_BUDGET", 0.05)
+    kw = dict(states_fn=_seq(snap), statuses_fn=lambda: {},
+              registry_fn=lambda: REG, state_path=state,
+              on_terminal="notify", run_fn=run)
+    r1 = pw.cycle(**kw)
+    assert any(t["dispatch_id"] == "b"
+               and t.get("on_terminal_error") for t in r1["transitions"])
+    saved = json.loads(state.read_text())
+    assert "a" in saved["pending"]
+    assert "b" not in saved["pending"]
+    monkeypatch.setattr(pw, "ON_TERMINAL_TOTAL_BUDGET", 300)
+    r2 = pw.cycle(**kw)
+    b_trans = [t for t in r2["transitions"] if t["dispatch_id"] == "b"]
+    assert len(b_trans) == 1
+    assert "renotify" not in b_trans[0] and "emits" not in b_trans[0]
+    saved = json.loads(state.read_text())
+    assert saved["pending"]["b"]["emits"] == 1
+
+
+def test_manual_watch_preserves_hook_deferred_and_pending_timer(tmp_path):
+    state = tmp_path / "s.json"
+    state.write_text(json.dumps({
+        "notified": [], "last_collect": {}, "hook_deferred": ["a"],
+        "pending": {"a": {"first_emit_at": 1000.0,
+                          "last_emit_at": 1000.0, "emits": 1}}}))
+    snap = {"a": dict(_st("a", "replied"), report={"status": "done"})}
+    r_manual = pw.cycle(states_fn=_seq(snap), statuses_fn=lambda: {},
+                        registry_fn=lambda: REG, state_path=state,
+                        now_fn=lambda: 1010.0)
+    assert [t["dispatch_id"] for t in r_manual["transitions"]] == ["a"]
+    saved = json.loads(state.read_text())
+    assert saved["hook_deferred"] == ["a"]
+    assert saved["pending"]["a"]["last_emit_at"] == 1000.0
+    assert saved["pending"]["a"]["emits"] == 1
+    ran = []
+    r_hook = pw.cycle(states_fn=_seq(snap), statuses_fn=lambda: {},
+                      registry_fn=lambda: REG, state_path=state,
+                      on_terminal="notify", now_fn=lambda: 1010.0,
+                      run_fn=lambda cmd, payload: ran.append(
+                          json.loads(payload)["dispatch_id"]))
+    assert ran == ["a"]
+    assert [t["dispatch_id"] for t in r_hook["transitions"]] == ["a"]

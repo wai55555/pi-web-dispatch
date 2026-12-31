@@ -6465,9 +6465,109 @@ def test_watch_ack_cli_pending_only_and_double_ack(env, capsys):
     assert out == {"acked": [did], "not_pending": []}
     saved = json.loads(state_path.read_text())
     assert did in saved["notified"] and did not in saved["pending"]
-    # double ack succeeds; unknown id is not marked notified
-    assert pd.main(["watch", "ack", did, "b" * 16]) == 0
+    # double ack succeeds; an unknown id is reported and exits nonzero
+    assert pd.main(["watch", "ack", did]) == 0
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out == {"acked": [did], "not_pending": []}
+    assert pd.main(["watch", "ack", did, "b" * 16]) == 1
     out = json.loads(capsys.readouterr().out.strip())
     assert out == {"acked": [did], "not_pending": ["b" * 16]}
     saved = json.loads(state_path.read_text())
     assert "b" * 16 not in saved["notified"]
+
+
+def test_watch_ack_cli_rejects_combination_and_empty_ids(env, capsys):
+    did = "a" * 16
+    state_path = env["tmp"] / "watch_state.json"
+    original = json.dumps({
+        "notified": [], "last_collect": {},
+        "pending": {did: {"first_emit_at": 1000.0,
+                          "last_emit_at": 1000.0, "emits": 1}},
+    })
+    state_path.write_text(original, encoding="utf-8")
+    for args in (["watch", "--dry-run", "ack", did],
+                 ["watch", "ack", did, "--dry-run"],
+                 ["watch", "--on-terminal", "notify", "ack", did],
+                 ["watch", "ack", did, "--on-terminal", "notify"],
+                 ["watch", "ack"]):
+        assert pd.main(args) == 6
+        capsys.readouterr()
+        assert state_path.read_text() == original
+        assert did in json.loads(state_path.read_text())["pending"]
+
+
+def test_watch_ack_cli_state_missing_or_invalid_nonzero(env, capsys):
+    did = "a" * 16
+    state_path = env["tmp"] / "watch_state.json"
+    assert pd.main(["watch", "ack", did]) == 1
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out == {"acked": [], "not_pending": [did]}
+    assert not state_path.exists()
+    state_path.write_text("not json", encoding="utf-8")
+    assert pd.main(["watch", "ack", did]) == 1
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out == {"acked": [], "not_pending": [did]}
+    assert state_path.read_text() == "not json"
+
+
+def test_watch_ack_cli_refuses_inside_hook_without_locking(env, monkeypatch,
+                                                          capsys):
+    did = "a" * 16
+    state_path = env["tmp"] / "watch_state.json"
+    original = json.dumps({
+        "notified": [], "last_collect": {},
+        "pending": {did: {"first_emit_at": 1000.0,
+                          "last_emit_at": 1000.0, "emits": 1}},
+    })
+    state_path.write_text(original, encoding="utf-8")
+    monkeypatch.setenv("PI_WEB_DISPATCH_WATCH_IN_HOOK", "1")
+
+    def no_lock(*a, **kw):
+        raise AssertionError("ack must not wait for the watch lock "
+                             "inside a hook")
+
+    monkeypatch.setattr(pd, "_writer_lock", no_lock)
+    assert pd.main(["watch", "ack", did]) == 1
+    err = capsys.readouterr().err
+    assert "inside --on-terminal hook" in err
+    assert state_path.read_text() == original
+
+
+def test_preflight_malformed_status_entry_before_cwd_check(env, monkeypatch):
+    monkeypatch.setattr(pd, "fetch_statuses", lambda: {"sess-1": "oops"})
+
+    def _404(session, cwd, limit=None):
+        raise urllib.error.HTTPError("url", 404, "Not Found", None, None)
+
+    monkeypatch.setattr(pd, "fetch_messages", _404)
+    proj = {"session": "sess-1", "cwd": "/home/user/projects/demo-app",
+            "max_active": 1}
+    outcome, reason = pd.preflight("demo-app", proj, {})
+    assert outcome == "queue" and "malformed" in reason
+
+
+def test_parse_report_thin_ignores_previous_report_and_template_echo():
+    did = "0123456789abcdef"
+    text = ("old prose that should not be the excerpt\n\n"
+            f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+            "commits: old\ntests: old\ndecisions: none\nunresolved: none\n\n"
+            "Actual investigation body before the final block.\n\n"
+            f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+            "commits: none\ntests: not-run\ndecisions: none\nunresolved: none")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done"
+    assert "Actual investigation body" in rep["body_excerpt"]
+    assert "old prose" not in rep["body_excerpt"]
+    assert "commits: old" not in rep["body_excerpt"]
+
+
+def test_parse_report_placeholder_fields_are_thin_and_get_excerpt():
+    did = "0123456789abcdef"
+    text = ("Investigation prose for a template-echo report.\n\n"
+            f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+            "commits:<sha,...|none>\ntests:<summary|not-run>\n"
+            "decisions:<ID=adopted|ID=rejected:reason;...|none>\n"
+            "unresolved:<items;...|none>")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done"
+    assert "Investigation prose" in rep["body_excerpt"]

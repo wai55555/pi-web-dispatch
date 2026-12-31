@@ -40,6 +40,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `watch ack` rejects `--dry-run` / `--on-terminal` combinations and an
+  empty id list as validation errors (state untouched), exits nonzero when
+  any id is not pending or the state file is missing/invalid (still not
+  marking unknown ids notified), and fails immediately without waiting on
+  the watch lock when called from inside an `--on-terminal` hook
+  (signalled via `PI_WEB_DISPATCH_WATCH_IN_HOOK`).
+- Pending emit counts advance only when a hook actually runs: a transition
+  deferred to a later cycle still has its first delivery without
+  `renotify`/`emits`, and a hook-less manual watch preserves
+  `hook_deferred` and its pending timer for the next hook cycle.
+- Malformed status entries are reported as queue before the registry cwd
+  check, and thin-report `body_excerpt` ignores earlier report blocks and
+  template echoes (verbatim `<...>` placeholders count as empty).
 - The thin-report check now strips a trailing `(hash:<hex>)` marker from
   field values before comparing them, so a report copying the hash line
   into `unresolved` still receives `body_excerpt`.
@@ -54,8 +67,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (exit 3; put-first places nothing), while a session missing from
   statuses with a failed fetch remains `missing` and other fetch failures
   surface as unreachable. `--steer` checks the same before delivery (404
-  stops it; unreachable/other errors do not block corrections), and flush
-  holds mismatch queues.
+  stops it; after preflight succeeds, a non-404 error in the extra check
+  is ignored, while preflight itself exits 7 when PI WEB is unreachable),
+  and flush holds mismatch queues.
 - `--put-first` now rolls back files newly created by a failed run (a
   later PUT failing deletes earlier files created by this run; pre-existing
   files are never deleted), compares truncated readbacks' returned prefix

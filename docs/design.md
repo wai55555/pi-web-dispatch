@@ -110,9 +110,16 @@ Watch terminal alerts are ack-based: transitions emitted by `watch` enter
 `pending` (first_emit_at/last_emit_at/emits) and move to `notified` only
 after `pi-web-dispatch watch ack <dispatch_id>...`. Unacked alerts
 renotify every 600 seconds with `renotify`/`emits` and re-run
-`--on-terminal`; ack waits for the watch lock, ignores ids that are not
-pending (without marking them notified), and treats a repeated ack as
-success. Ack only after relaying the alert or confirming it was processed.
+`--on-terminal`; pending emits are only advanced when a hook actually
+runs (deferred/never-run hooks keep their first-delivery count), and a
+manual hook-less watch cycle preserves `hook_deferred` retries and their
+pending timer. Ack waits for the watch lock, ignores ids that are not
+pending (without marking them notified; the CLI exits nonzero when any id
+is not pending), rejects `--dry-run`/`--on-terminal`/no-id invocations as
+validation errors, and treats a repeated ack as success. `ack` from inside
+an `--on-terminal` hook is refused immediately (the hook subprocess has
+`PI_WEB_DISPATCH_WATCH_IN_HOOK` set) instead of deadlocking on the held
+watch lock; ack only after the hook returns.
 
 ## Registry
 
@@ -191,8 +198,10 @@ Report contract: ...
   carries the first 600 characters of the prose before the block as
   `body_excerpt` (with `…` when longer); rich reports do not, to avoid
   duplication. A trailing `(hash:...)` marker copied into a field value is
-  stripped before the thin check. The excerpt is stored in the ledger report and included in
-  watch terminal payloads.
+  stripped before the thin check, verbatim `<...>` template placeholders
+  count as empty, and only prose after the last earlier report-like line
+  (marker or field line) forms the excerpt. The excerpt is stored in the
+  ledger report and included in watch terminal payloads.
 - Bodies containing secret-like patterns (common token/key shapes) are
   rejected before sending. Credentials do not belong in packages.
 
@@ -283,13 +292,16 @@ retroactively considered.
    from the tail; their classification semantics remain unchanged.
 3. Preflight: session registered and existing, expected model matches,
    session idle, unfinished count below `max_active`, and messages are
-   fetchable with the registry cwd (`limit=1`). A 404 for a session that
-   is present in statuses is a `cwd-mismatch` (exit 3, nothing placed or
-   sent); a session absent from statuses with a failed fetch is `missing`,
-   and other fetch failures surface as unreachable. Busy or full means
-   queue, not interrupt. `--steer` runs the same check before delivery
-   (404 stops it, other errors do not block the correction), and flush
-   holds queued entries whose preflight returns `cwd-mismatch`.
+   fetchable with the registry cwd (`limit=1`). Malformed status entries
+   are reported as queue before the cwd fetch check. A 404 for a session
+   that is present in statuses is a `cwd-mismatch` (exit 3, nothing placed
+   or sent); a session absent from statuses with a failed fetch is
+   `missing`, and other fetch failures surface as unreachable. Busy or full
+   means queue, not interrupt. `--steer` runs the same check before
+   delivery (404 stops it; after preflight succeeds, a non-404 error in the
+   extra check is ignored, while preflight itself exits 7 when PI WEB is
+   unreachable), and flush holds queued entries whose preflight returns
+   `cwd-mismatch`.
 4. Take the per-session lock, read seq state, send via `operations/apply`.
    Seq drift resynchronizes from `standing.appliedThrough`. Seq state is
    written atomically (tmp + rename).
