@@ -45,6 +45,9 @@ Claude Code、Grok Build、あるいは単なるスクリプトやスケジュ�
   1行にすべて並んでも解析されます（次のマーカーまでをフィールド名で
   分割し、`status`/`commits`/`tests`/`decisions`/`unresolved` の正規順
   のみを採用するため、自由文値中の前のフィールド名は分割されません）。
+  薄い報告（`commits`/`decisions`/`unresolved` が none、`tests` が
+  not-run/空）にはブロック前の本文冒頭600字を `body_excerpt` として
+  添えます（超過時は省略記号）。
   ブロックの無い返信では猶予期間中は状態が進まず、猶予経過後に
   `abandoned`（no-report）へ終端化されます。
 - **`/goal` モード。** 長い仕様実装向けに、ヘッダなしの `/goal <パス>`

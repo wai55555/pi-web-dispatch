@@ -178,7 +178,12 @@ Report contract: ...
 - `collect` advances a dispatch to `replied` only when this block is present
   with a single status value. The contract template itself
   (`status: <exactly one of done|partial|blocked>`, or the copied choice
-  notation) is never mistaken for a reply.
+  notation) is never mistaken for a reply. A thin report (commits,
+  decisions, and unresolved all `none`; tests `not-run`, `none`, or empty)
+  carries the first 600 characters of the prose before the block as
+  `body_excerpt` (with `…` when longer); rich reports do not, to avoid
+  duplication. The excerpt is stored in the ledger report and included in
+  watch terminal payloads.
 - Bodies containing secret-like patterns (common token/key shapes) are
   rejected before sending. Credentials do not belong in packages.
 

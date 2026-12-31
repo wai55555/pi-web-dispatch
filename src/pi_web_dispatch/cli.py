@@ -2323,6 +2323,30 @@ def _marker_ctx_suffix(line):
                 or _CLOSING_SUFFIX_RE.fullmatch(stripped))
 
 
+def _attach_body_excerpt(report, lines, idx):
+    """Attach the report body excerpt for thin reports only.
+
+    Thin reports (commits/decisions/unresolved none, tests not-run or
+    empty) are often investigation notes where the prose body is the real
+    content; rich reports are left unchanged to avoid duplication.
+    """
+    thin = (report.get("commits", "none") in ("none", "")
+            and report.get("decisions", "none") in ("none", "")
+            and report.get("unresolved", "none") in ("none", "")
+            and report.get("tests", "not-run") in ("not-run", "none", ""))
+    if not thin:
+        return
+    marker_line = lines[idx] if 0 <= idx < len(lines) else ""
+    pos = marker_line.find(REPORT_MARKER)
+    prefix = marker_line[:pos] if pos > 0 else ""
+    parts = list(lines[:idx])
+    if prefix.strip():
+        parts.append(prefix)
+    body = "\n".join(parts).strip()
+    if body:
+        report["body_excerpt"] = body[:600] + ("…" if len(body) > 600 else "")
+
+
 def _parse_report_with_markers(lines, marker_indices, dispatch_id,
                                return_line=False):
     id_re = _report_id_re(dispatch_id)
@@ -2476,6 +2500,7 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id,
         norm = STATUS_SYNONYMS.get(raw.lower())
         if norm:
             report["status"] = norm
+            _attach_body_excerpt(report, lines, idx)
             result_report = report
             selected_line = idx
             prior_valid = True
@@ -2487,6 +2512,7 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id,
                ("commits", "tests", "decisions", "unresolved")):
             report["status_raw"] = raw
             report["status"] = "partial"
+            _attach_body_excerpt(report, lines, idx)
             result_report = report
             selected_line = idx
             prior_valid = True

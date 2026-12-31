@@ -1187,6 +1187,50 @@ def test_collect_single_line_report_replied(env):
     assert st["report"]["unresolved"] == "none"
 
 
+def test_parse_report_thin_fields_carry_body_excerpt():
+    text = ("Checked the live state. Usage is 39/10,000 and the original "
+            "is available.\n\n"
+            "[pi-dispatch-report] id:0123456789abcdef status: done "
+            "commits: none tests: not-run decisions: none unresolved: none")
+    rep = pd.parse_report(text, "0123456789abcdef")
+    assert rep["status"] == "done"
+    assert "Checked the live state" in rep["body_excerpt"]
+    assert "Usage is 39/10,000" in rep["body_excerpt"]
+
+
+def test_parse_report_rich_fields_no_body_excerpt():
+    text = ("Implemented the change.\n\n"
+            "[pi-dispatch-report] id:0123456789abcdef status: done "
+            "commits: abc1234 tests: pytest 10 passed decisions: none "
+            "unresolved: none")
+    rep = pd.parse_report(text, "0123456789abcdef")
+    assert "body_excerpt" not in rep
+
+
+def test_parse_report_thin_excerpt_is_capped_with_ellipsis():
+    body = "x" * 750
+    text = (f"{body}\n\n"
+            "[pi-dispatch-report] id:0123456789abcdef\nstatus: done\n"
+            "commits: none\ntests: not-run\ndecisions: none\n"
+            "unresolved: none")
+    rep = pd.parse_report(text, "0123456789abcdef")
+    assert rep["body_excerpt"] == "x" * 600 + "…"
+
+
+def test_collect_thin_report_keeps_body_excerpt_in_ledger(env):
+    assert pd.main(send_args(env["body"])) == 0
+    did = _sent_dispatch_id(env)
+    env["fake"].inject_assistant(
+        "sess-1",
+        "Investigation result: all checks passed.\n\n"
+        f"[pi-dispatch-report] id:{did} status: done "
+        "commits: none tests: not-run decisions: none unresolved: none")
+    assert pd.main(["collect"]) == 0
+    st = pd.derive_states(pd.read_ledger())[did]
+    assert st["state"] == "replied"
+    assert "Investigation result" in st["report"]["body_excerpt"]
+
+
 # ---------------------------------------------------------------- collect paging
 def test_fetch_messages_page_defaults_when_api_omits_start_total(env, monkeypatch):
     monkeypatch.setattr(pd, "call",

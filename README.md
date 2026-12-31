@@ -47,7 +47,10 @@ with any of them. What it adds over sending a raw message:
   on one line after the marker (fields are split by field name up to the
   next marker, honoring only the canonical order
   `status`/`commits`/`tests`/`decisions`/`unresolved` so an earlier field
-  name inside a free-text value is not split off). A reply without the
+  name inside a free-text value is not split off). Thin reports
+  (`commits`/`decisions`/`unresolved` none, `tests` not-run/empty) include
+  the prose body before the block as `body_excerpt` (first 600 characters,
+  with an ellipsis when truncated). A reply without the
   block does not advance the state
   during the grace period; once the grace elapses it is settled as
   `abandoned` (no-report).

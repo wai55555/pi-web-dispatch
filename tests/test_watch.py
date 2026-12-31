@@ -910,3 +910,14 @@ def test_run_cycle_skipped_reports_warning(tmp_path, monkeypatch):
         assert "warning" in r
 
 
+
+
+def test_terminal_payload_includes_body_excerpt(tmp_path):
+    state = tmp_path / "s.json"
+    state.write_text('{"notified": [], "last_collect": {}}')
+    snap = {"a": dict(_st("a", "replied"),
+                      report={"status": "done",
+                              "body_excerpt": "investigation body"})}
+    r = pw.cycle(states_fn=_seq(snap), statuses_fn=lambda: {},
+                 registry_fn=lambda: REG, state_path=state)
+    assert r["transitions"][0]["report"]["body_excerpt"] == "investigation body"

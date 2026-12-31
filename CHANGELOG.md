@@ -34,6 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Thin reports (`commits`/`decisions`/`unresolved` none and `tests`
+  not-run or empty) now attach the first 600 characters of the prose body
+  before the structured block as `body_excerpt` (with an ellipsis when
+  truncated), while rich reports stay unchanged. The excerpt flows through
+  the ledger report and the watch terminal payload.
 - Preflight now verifies that messages can be fetched with the registry
   cwd (`limit=1`) even when the session appears in statuses. A 404 for a
   listed session is a `cwd-mismatch` and stops the send before dispatch
