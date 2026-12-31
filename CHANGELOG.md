@@ -40,10 +40,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Manual hook-less watch now creates/advances a pending entry for manually
+  delivered deferred ids (keeping the hook-retry timer and hook_deferred)
+  so the consumer can ack them; pending markers match actual delivery
+  counts. `PI_WEB_DISPATCH_WATCH_IN_HOOK` only treats `1`/`true`/`yes`/
+  `on` as true and asynchronous relays are told to unset it or set
+  `0`/`false` before acking after the hook returns.
+- Thin-report excerpts now drop earlier report blocks/template echoes line
+  by line (including standalone `(hash:...)` lines) without discarding
+  ordinary prose that merely mentions a marker or starts with a field-like
+  word; verbatim `<...>` placeholders still count as empty.
+- README/README.ja and the CLI docstring now list `watch ack` exit codes
+  (1 for not_pending/missing-invalid state/hook-inner ack, 6 for ack
+  validation errors), note partial ack success for mixed calls, describe
+  steer exit 7 as any preflight failure (unreachable/unexpected fetch
+  error/malformed response), and align the thin-report wording with the
+  design.
 - `watch ack` rejects `--dry-run` / `--on-terminal` combinations and an
   empty id list as validation errors (state untouched), exits nonzero when
-  any id is not pending or the state file is missing/invalid (still not
-  marking unknown ids notified), and fails immediately without waiting on
+  any id is not pending or the state file is missing/invalid (pending ids
+  in a mixed call are still acknowledged and written as partial success,
+  and unknown ids are never marked notified), and fails immediately without waiting on
   the watch lock when called from inside an `--on-terminal` hook
   (signalled via `PI_WEB_DISPATCH_WATCH_IN_HOOK`).
 - Pending emit counts advance only when a hook actually runs: a transition
@@ -68,8 +85,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   statuses with a failed fetch remains `missing` and other fetch failures
   surface as unreachable. `--steer` checks the same before delivery (404
   stops it; after preflight succeeds, a non-404 error in the extra check
-  is ignored, while preflight itself exits 7 when PI WEB is unreachable),
-  and flush holds mismatch queues.
+  is ignored, while preflight itself exits 7 when it cannot verify the
+  steer (PI WEB unreachable, unexpected fetch error, or malformed
+  response)), and flush holds mismatch queues.
 - `--put-first` now rolls back files newly created by a failed run (a
   later PUT failing deletes earlier files created by this run; pre-existing
   files are never deleted), compares truncated readbacks' returned prefix

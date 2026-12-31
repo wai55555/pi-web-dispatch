@@ -1056,10 +1056,12 @@ def test_manual_watch_preserves_hook_deferred_and_pending_timer(tmp_path):
                         registry_fn=lambda: REG, state_path=state,
                         now_fn=lambda: 1010.0)
     assert [t["dispatch_id"] for t in r_manual["transitions"]] == ["a"]
+    assert r_manual["transitions"][0]["emits"] == 2
+    assert r_manual["transitions"][0]["renotify"] is True
     saved = json.loads(state.read_text())
     assert saved["hook_deferred"] == ["a"]
     assert saved["pending"]["a"]["last_emit_at"] == 1000.0
-    assert saved["pending"]["a"]["emits"] == 1
+    assert saved["pending"]["a"]["emits"] == 2
     ran = []
     r_hook = pw.cycle(states_fn=_seq(snap), statuses_fn=lambda: {},
                       registry_fn=lambda: REG, state_path=state,
@@ -1068,3 +1070,53 @@ def test_manual_watch_preserves_hook_deferred_and_pending_timer(tmp_path):
                           json.loads(payload)["dispatch_id"]))
     assert ran == ["a"]
     assert [t["dispatch_id"] for t in r_hook["transitions"]] == ["a"]
+
+
+def test_manual_watch_deferred_without_pending_is_ackable(tmp_path):
+    state = tmp_path / "s.json"
+    state.write_text(json.dumps({
+        "notified": [], "last_collect": {}, "hook_deferred": ["a"]}))
+    snap = {"a": dict(_st("a", "replied"), report={"status": "done"})}
+    r_manual = pw.cycle(states_fn=_seq(snap), statuses_fn=lambda: {},
+                        registry_fn=lambda: REG, state_path=state,
+                        now_fn=lambda: 1000.0)
+    assert [t["dispatch_id"] for t in r_manual["transitions"]] == ["a"]
+    assert "renotify" not in r_manual["transitions"][0]
+    saved = json.loads(state.read_text())
+    assert saved["hook_deferred"] == ["a"]
+    assert saved["pending"]["a"]["emits"] == 1
+    assert pw.ack(["a"], state_path=state) == {
+        "acked": ["a"], "not_pending": []}
+    saved = json.loads(state.read_text())
+    assert saved["notified"] == ["a"]
+    assert saved["pending"] == {}
+    assert saved["hook_deferred"] == []
+    r_again = pw.cycle(states_fn=_seq(snap), statuses_fn=lambda: {},
+                       registry_fn=lambda: REG, state_path=state,
+                       now_fn=lambda: 2000.0)
+    assert r_again["transitions"] == []
+
+
+@pytest.mark.parametrize("value", ["0", "false", "FALSE", "no", "off"])
+def test_ack_allowed_with_falsey_hook_env(tmp_path, monkeypatch, value):
+    did = "a" * 16
+    state = tmp_path / "s.json"
+    state.write_text(json.dumps({
+        "notified": [], "last_collect": {},
+        "pending": {did: {"first_emit_at": 1000.0,
+                          "last_emit_at": 1000.0, "emits": 1}}}))
+    monkeypatch.setenv(pw.WATCH_HOOK_ENV, value)
+    assert pw.ack([did], state_path=state)["acked"] == [did]
+
+
+@pytest.mark.parametrize("value", ["1", "true", "YES", "on"])
+def test_ack_refused_with_truthy_hook_env(tmp_path, monkeypatch, value):
+    did = "a" * 16
+    state = tmp_path / "s.json"
+    state.write_text(json.dumps({
+        "notified": [], "last_collect": {},
+        "pending": {did: {"first_emit_at": 1000.0,
+                          "last_emit_at": 1000.0, "emits": 1}}}))
+    monkeypatch.setenv(pw.WATCH_HOOK_ENV, value)
+    with pytest.raises(RuntimeError, match="inside --on-terminal hook"):
+        pw.ack([did], state_path=state)

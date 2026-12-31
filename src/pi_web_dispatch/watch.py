@@ -96,7 +96,8 @@ WATCH_HOOK_ENV = "PI_WEB_DISPATCH_WATCH_IN_HOOK"
 
 def in_watch_hook():
     """True when running inside an --on-terminal hook subprocess."""
-    return bool(os.environ.get(WATCH_HOOK_ENV))
+    value = (os.environ.get(WATCH_HOOK_ENV) or "").strip().lower()
+    return value in ("1", "true", "yes", "on")
 
 
 def _states():
@@ -883,10 +884,21 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
         elif not on_terminal:
             # Without --on-terminal the JSON consumer is responsible for
             # acking; transitions stay pending and renotify until acked.
-            # Keep hook_deferred retries untouched for the next hook cycle.
+            # Deferred hook retries remain in hook_deferred; a manual
+            # delivery still creates/advances a pending entry so it can be
+            # acked, but preserves the existing last_emit_at timer for the
+            # hook retry (except for a brand-new pending entry).
             for t in result["transitions"]:
                 did = t["dispatch_id"]
                 if did in hook_deferred:
+                    pend, emits = transition_meta.get(did, (None, 1))
+                    pending[did] = {
+                        "first_emit_at": (pend or {}).get("first_emit_at")
+                        or now,
+                        "last_emit_at": (pend or {}).get("last_emit_at")
+                        if pend else now,
+                        "emits": emits,
+                    }
                     continue
                 mark_pending(did)
         elif on_terminal:

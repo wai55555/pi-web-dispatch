@@ -6571,3 +6571,53 @@ def test_parse_report_placeholder_fields_are_thin_and_get_excerpt():
     rep = pd.parse_report(text, did)
     assert rep["status"] == "done"
     assert "Investigation prose" in rep["body_excerpt"]
+
+
+def test_parse_report_thin_keeps_prose_marker_and_field_like_lines():
+    did = "0123456789abcdef"
+    text = ("Summary prose line.\n"
+            "status: this is prose, not a report field\n"
+            "note: see [pi-dispatch-report] marker mention\n\n"
+            f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+            "commits: none\ntests: not-run\ndecisions: none\nunresolved: none")
+    rep = pd.parse_report(text, did)
+    assert "Summary prose line." in rep["body_excerpt"]
+    assert "status: this is prose" in rep["body_excerpt"]
+    assert "marker mention" in rep["body_excerpt"]
+
+
+def test_parse_report_thin_ignores_template_echo_hash_line():
+    did = "0123456789abcdef"
+    text = ("Investigation body before template echo.\n\n"
+            f"[pi-dispatch-report] id:<dispatch_id>\n"
+            "status: <exactly one of done|partial|blocked>\n"
+            "commits:<sha,...|none>\ntests:<summary|not-run>\n"
+            "decisions:<ID=adopted|ID=rejected:reason;...|none>\n"
+            "unresolved:<items;...|none>\n(hash:0123456789ab)\n\n"
+            f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+            "commits: none\ntests: not-run\ndecisions: none\nunresolved: none")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done"
+    assert "Investigation body before template echo." in rep["body_excerpt"]
+    assert "(hash:" not in rep["body_excerpt"]
+
+
+def test_watch_ack_cli_partial_success_mixed_call(env, capsys):
+    did_a, did_b, did_c = "a" * 16, "b" * 16, "c" * 16
+    state_path = env["tmp"] / "watch_state.json"
+    state_path.write_text(json.dumps({
+        "notified": [], "last_collect": {},
+        "pending": {
+            did_a: {"first_emit_at": 1000.0,
+                    "last_emit_at": 1000.0, "emits": 1},
+            did_b: {"first_emit_at": 1000.0,
+                    "last_emit_at": 1000.0, "emits": 1},
+        },
+    }), encoding="utf-8")
+    assert pd.main(["watch", "ack", did_a, did_c]) == 1
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out == {"acked": [did_a], "not_pending": [did_c]}
+    saved = json.loads(state_path.read_text())
+    assert saved["notified"] == [did_a]
+    assert did_a not in saved["pending"] and did_b in saved["pending"]
+    assert did_c not in saved["notified"]

@@ -34,7 +34,8 @@ Data files live in the data directory:
 
 Exit codes:
   0  ok (accepted, duplicate detected, dry-run, collect/status/flush/doctor/watch ok)
-  1  watch cycle recorded errors (details in its JSON output)
+  1  watch cycle recorded errors (details in its JSON output), or watch ack
+     returned 1 (not_pending ids, missing/invalid state, or ack inside a hook)
   2  --wait timed out (the dispatch itself was accepted; state stays "sent")
   3  configuration error (unknown project, unregistered/missing session,
      model mismatch, active /goal, doctor could not reach pi-web), an
@@ -43,7 +44,9 @@ Exit codes:
   4  queued (destination busy, or max_active reached, or pi-web unreachable)
   5  send outcome unknown (recorded as "unknown"; never resent automatically)
   6  package validation error (including put-first target/local file checks)
-  7  steer not sent (pi-web unreachable; --steer is never queued)
+     or watch ack validation error (--dry-run/--on-terminal with ack, no ids)
+  7  steer not sent because preflight failed (pi-web unreachable, unexpected
+     fetch error, or malformed response; --steer is never queued)
 """
 import argparse
 import concurrent.futures
@@ -2346,15 +2349,39 @@ def _attach_body_excerpt(report, lines, idx):
     if not thin:
         return
     prefix_lines = list(lines[:idx])
-    # Do not let an earlier report block or a quote of the report template
-    # occupy the excerpt; only prose after the last report-like line counts.
-    start = 0
-    for j, line in enumerate(prefix_lines):
-        if REPORT_MARKER in line \
-                or _REPORT_FIELD_LINE_RE.match(line) \
-                or _dedicated_id_token(line) is not None:
-            start = j + 1
-    prefix_lines = prefix_lines[start:]
+    # Drop earlier report blocks and template echoes (from a marker line
+    # through its report-like lines and standalone hash line) so they do
+    # not occupy the excerpt, without discarding ordinary prose that merely
+    # mentions a marker or starts with a field-like word. A real earlier
+    # report resets the body boundary; a template echo (placeholders with
+    # angle brackets) only removes its own lines so prose before it stays.
+    hash_line_re = re.compile(r"^\(hash:[0-9a-fA-F]+\)$")
+    filtered = []
+    i = 0
+    while i < len(prefix_lines):
+        line = prefix_lines[i]
+        if line.lstrip().startswith(REPORT_MARKER):
+            block = [line]
+            i += 1
+            while i < len(prefix_lines):
+                nxt = prefix_lines[i]
+                stripped = nxt.strip()
+                if (not stripped
+                        or _REPORT_FIELD_LINE_RE.match(nxt)
+                        or _dedicated_id_token(nxt) is not None
+                        or nxt.lstrip().startswith(REPORT_MARKER)
+                        or hash_line_re.match(stripped)):
+                    block.append(nxt)
+                    i += 1
+                    continue
+                break
+            is_echo = any("<" in b for b in block)
+            if not is_echo:
+                filtered = []
+            continue
+        filtered.append(line)
+        i += 1
+    prefix_lines = filtered
     marker_line = lines[idx] if 0 <= idx < len(lines) else ""
     pos = marker_line.find(REPORT_MARKER)
     prefix = marker_line[:pos] if pos > 0 else ""

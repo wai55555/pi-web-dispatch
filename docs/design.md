@@ -113,12 +113,18 @@ renotify every 600 seconds with `renotify`/`emits` and re-run
 `--on-terminal`; pending emits are only advanced when a hook actually
 runs (deferred/never-run hooks keep their first-delivery count), and a
 manual hook-less watch cycle preserves `hook_deferred` retries and their
-pending timer. Ack waits for the watch lock, ignores ids that are not
-pending (without marking them notified; the CLI exits nonzero when any id
-is not pending), rejects `--dry-run`/`--on-terminal`/no-id invocations as
-validation errors, and treats a repeated ack as success. `ack` from inside
-an `--on-terminal` hook is refused immediately (the hook subprocess has
-`PI_WEB_DISPATCH_WATCH_IN_HOOK` set) instead of deadlocking on the held
+pending timer while still creating/advancing a pending entry for
+manually delivered deferred ids so they can be acked (markers match the
+actual delivery count). Ack waits for the watch lock, ignores ids that
+are not pending (without marking them notified; the CLI exits nonzero
+when any id is not pending, and pending ids in a mixed call are still
+acknowledged and written as a partial success), rejects
+`--dry-run`/`--on-terminal`/no-id invocations as validation errors, and
+treats a repeated ack as success. `ack` from inside an `--on-terminal`
+hook is refused immediately (the hook subprocess has
+`PI_WEB_DISPATCH_WATCH_IN_HOOK` set; only `1`/`true`/`yes`/`on` count as
+true, and an asynchronous relay that acks after the hook returns must
+unset it or set it to `0`/`false`) instead of deadlocking on the held
 watch lock; ack only after the hook returns.
 
 ## Registry
@@ -199,9 +205,12 @@ Report contract: ...
   `body_excerpt` (with `…` when longer); rich reports do not, to avoid
   duplication. A trailing `(hash:...)` marker copied into a field value is
   stripped before the thin check, verbatim `<...>` template placeholders
-  count as empty, and only prose after the last earlier report-like line
-  (marker or field line) forms the excerpt. The excerpt is stored in the
-  ledger report and included in watch terminal payloads.
+  count as empty, and earlier report blocks / template echoes (from a
+  marker line through its report-like lines and standalone hash line) are
+  removed so they do not occupy the excerpt; ordinary prose that merely
+  mentions a marker or starts with a field-like word is preserved. The
+  excerpt is stored in the ledger report and included in watch terminal
+  payloads.
 - Bodies containing secret-like patterns (common token/key shapes) are
   rejected before sending. Credentials do not belong in packages.
 
@@ -738,7 +747,7 @@ Design points, each from an observed failure mode:
 
 | Situation | Handling |
 |---|---|
-| PI WEB unreachable | Queue the package; retry next cycle (for `--steer`, not sent, not queued, exit 7) |
+| PI WEB unreachable | Queue the package; retry next cycle (for `--steer`, or any preflight failure that cannot verify it: not sent, not queued, exit 7) |
 | Session busy / human using it | Queue; do not interrupt |
 | Session does not exist | Stop and report; never recreate automatically |
 | Registry cwd differs from the session (messages 404) | `cwd-mismatch`: stop before dispatch (exit 3); put-first places nothing; steer stops; flush holds |
@@ -764,8 +773,10 @@ applies the message with `streamingBehavior: "steer"`, so a correction
 joins the running turn at the next injection point (on an idle session it
 is a normal prompt). Missing sessions and `expected_model` mismatches
 still stop it; if `expected_model` is set but the session is absent from
-statuses, the model cannot be verified and a steer is not sent. If PI WEB
-is unreachable, a steer is not sent and not queued (exit 7). The message
+statuses, the model cannot be verified and a steer is not sent. If
+preflight cannot verify the steer (PI WEB unreachable, an unexpected
+fetch error, or a malformed response), a steer is not sent and not queued
+(exit 7). The message
 carries no report contract — the correction is absorbed into the running
 turn's final report — and the ledger event is the terminal `steered`
 state, occupying no slot. `--goal`, `--save-first`, and `--wait` cannot
