@@ -8,6 +8,7 @@ import shlex
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 from pathlib import Path
 
@@ -963,10 +964,13 @@ def test_send_and_dry_run_fetch_only_message_tail(env, monkeypatch):
 
     monkeypatch.setattr(pd, "call", spy)
     assert pd.main(send_args(env["body"]) + ["--dry-run"]) == 0
-    assert paths and all("limit=400" in p for p in paths)
+    # idempotency check is limit=400, preflight cwd check is limit=1
+    assert paths and all(("limit=400" in p or "limit=1" in p)
+                         for p in paths)
     paths.clear()
     assert pd.main(send_args(env["body"])) == 0
-    assert paths and all("limit=400" in p for p in paths)
+    assert paths and all(("limit=400" in p or "limit=1" in p)
+                         for p in paths)
 
 
 def test_preflight_existence_check_fetches_limit_one(env, monkeypatch):
@@ -983,6 +987,80 @@ def test_preflight_existence_check_fetches_limit_one(env, monkeypatch):
     assert pd.main(send_args(env["body"])) == 0
     assert any("limit=1" in p for p in paths)
     assert any("limit=400" in p for p in paths)
+
+
+def test_preflight_cwd_mismatch_when_messages_404(env, monkeypatch):
+    monkeypatch.setattr(pd, "fetch_statuses",
+                        lambda: {"sess-1": {"sessionId": "sess-1",
+                                            "isStreaming": False,
+                                            "activity": {"phase": "idle"}}})
+
+    def _404(session, cwd, limit=None):
+        raise urllib.error.HTTPError("url", 404, "Not Found", None, None)
+
+    monkeypatch.setattr(pd, "fetch_messages", _404)
+    proj = {"session": "sess-1", "cwd": "/home/user/projects/demo-app",
+            "max_active": 1}
+    outcome, reason = pd.preflight("demo-app", proj, {})
+    assert outcome == "cwd-mismatch"
+    assert "/home/user/projects/demo-app" in reason
+
+
+def test_preflight_missing_when_no_status_and_messages_fail(monkeypatch):
+    monkeypatch.setattr(pd, "fetch_statuses", lambda: {})
+
+    def _fail(session, cwd, limit=None):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(pd, "fetch_messages", _fail)
+    proj = {"session": "sess-1", "cwd": "/home/user/projects/demo-app",
+            "max_active": 1}
+    outcome, _ = pd.preflight("demo-app", proj, {})
+    assert outcome == "missing"
+
+
+def test_preflight_ok_when_messages_fetchable(monkeypatch):
+    monkeypatch.setattr(pd, "fetch_statuses",
+                        lambda: {"sess-1": {"sessionId": "sess-1",
+                                            "isStreaming": False,
+                                            "activity": {"phase": "idle"}}})
+    monkeypatch.setattr(pd, "fetch_messages",
+                        lambda session, cwd, limit=None: [])
+    proj = {"session": "sess-1", "cwd": "/home/user/projects/demo-app",
+            "max_active": 1}
+    outcome, _ = pd.preflight("demo-app", proj, {})
+    assert outcome == "ok"
+
+
+def test_send_cwd_mismatch_stops_before_put_first_placement(env, monkeypatch):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+    monkeypatch.setattr(pd, "fetch_messages",
+                        lambda session, cwd, **kw: (_ for _ in ()).throw(
+                            urllib.error.HTTPError("url", 404, "Not Found",
+                                                    None, None)))
+    rc = pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")]))
+    assert rc == 3
+    assert env["fake"].ws_puts == []
+    assert env["fake"].apply_count == 0
+
+
+def test_flush_holds_cwd_mismatch_queue(env, monkeypatch):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    env["fake"].set_idle("sess-1")
+
+    def _404_on_preflight(session, cwd, limit=None):
+        if limit == 1:
+            raise urllib.error.HTTPError("url", 404, "Not Found", None, None)
+        return []
+
+    monkeypatch.setattr(pd, "fetch_messages", _404_on_preflight)
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    assert list((env["tmp"] / "queue").glob("*.json"))
 
 
 def test_wait_polling_fetches_only_message_tail(env, monkeypatch):
@@ -4964,6 +5042,15 @@ def test_send_fetch_failure_preflight_missing_or_model_mismatch(env, monkeypatch
     env["fake"].statuses["sess-1"]["model"] = {
         "provider": "provider-b", "id": "model-y"}
     (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+
+    def flaky_fetch(session, cwd, limit=None):
+        if session == "sess-missing":
+            raise RuntimeError("messages down")
+        if limit == 1:
+            return []
+        raise RuntimeError("messages down")
+
+    monkeypatch.setattr(pd, "fetch_messages", flaky_fetch)
     assert pd.main(send_args(env["body"])) == 3
 
 

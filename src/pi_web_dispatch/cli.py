@@ -1764,7 +1764,7 @@ def apply_message(session, cwd, text, streaming_behavior=None,
 
 def preflight(project_key, proj, states, steer=False):
     """Pre-send checks. Returns (outcome, reason) where outcome is one of
-    "ok" | "queue" | "missing" | "model-mismatch"
+    "ok" | "queue" | "missing" | "model-mismatch" | "cwd-mismatch"
     (unreachability is raised as an exception). With steer=True, only the
     existence and model checks apply; busy/max_active are bypassed.
     """
@@ -1781,15 +1781,27 @@ def preflight(project_key, proj, states, steer=False):
         return "queue", runtime_error
     statuses = fetch_statuses()  # raises if unreachable; caller handles it
     entry = statuses.get(session)
-    if entry is None:
-        # Not in statuses: confirm existence by fetching messages (tail only)
-        try:
-            fetch_messages(session, proj["cwd"], limit=1)
-        except Exception:
+    # Even when the session is in statuses, verify messages can be fetched
+    # with the registry cwd: a cwd mismatch yields 404 and would otherwise
+    # dispatch into a state collect cannot read back.
+    try:
+        fetch_messages(session, proj["cwd"], limit=1)
+    except urllib.error.HTTPError as e:
+        if e.code == 404 and entry is not None:
+            return "cwd-mismatch", (
+                f"could not fetch session messages at registry cwd "
+                f"{proj['cwd']} (404); the actual session cwd may differ "
+                "from the registry cwd; fix the registry")
+        if entry is None:
             return "missing", "session does not exist"
-    elif not isinstance(entry, dict):
+        raise
+    except Exception:
+        if entry is None:
+            return "missing", "session does not exist"
+        raise
+    if entry is not None and not isinstance(entry, dict):
         return "queue", "session status entry is malformed"
-    else:
+    if isinstance(entry, dict):
         activity = entry.get("activity")
         if activity is not None and not isinstance(activity, dict):
             return "queue", "session status activity is malformed"
@@ -3826,7 +3838,7 @@ def _cmd_send_locked(args):
                 print(f"ERROR: pi-web unreachable: {pe}; steer not sent "
                       "(not queued)", file=sys.stderr)
                 return 7
-            if outcome in ("missing", "model-mismatch"):
+            if outcome in ("missing", "model-mismatch", "cwd-mismatch"):
                 suffix = ("not recreated automatically"
                           if outcome == "missing" else "nothing was sent")
                 print(f"ERROR: {reason} (project {args.project}, "
@@ -3841,7 +3853,7 @@ def _cmd_send_locked(args):
             outcome, reason = preflight(args.project, proj, states)
         except Exception:
             outcome, reason = None, None
-        if outcome in ("missing", "model-mismatch"):
+        if outcome in ("missing", "model-mismatch", "cwd-mismatch"):
             suffix = ("not recreated automatically"
                       if outcome == "missing" else "nothing was sent")
             print(f"ERROR: {reason} (project {args.project}, "
@@ -3899,11 +3911,22 @@ def _cmd_send_locked(args):
             print(f"ERROR: pi-web unreachable: {e}; steer not sent (not queued)",
                   file=sys.stderr)
             return 7
-        if outcome in ("missing", "model-mismatch"):
+        if outcome in ("missing", "model-mismatch", "cwd-mismatch"):
             suffix = "not recreated automatically" if outcome == "missing" else "nothing was sent"
             print(f"ERROR: {reason} (project {args.project}, "
                   f"session={proj['session']}); {suffix}", file=sys.stderr)
             return 3
+        try:
+            fetch_messages(proj["session"], proj["cwd"], limit=1)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                print(f"ERROR: could not fetch session messages at registry "
+                      f"cwd {proj['cwd']} (404); the actual session cwd may "
+                      "differ from the registry cwd; fix the registry before "
+                      "retrying", file=sys.stderr)
+                return 3
+        except Exception:
+            pass  # unreachable/other errors do not block a steer
         if not ledger_gate():
             return 1
         result = deliver(dispatch_id, args.project, proj, args.type, args.base,
@@ -3951,7 +3974,7 @@ def _cmd_send_locked(args):
                       history_snapshot=send_history_snapshot)
         print(f"QUEUED: dispatch {dispatch_id} queued (pi-web unreachable)")
         return 4
-    if outcome in ("missing", "model-mismatch"):
+    if outcome in ("missing", "model-mismatch", "cwd-mismatch"):
         suffix = "not recreated automatically" if outcome == "missing" else "nothing was sent"
         print(f"ERROR: {reason} (project {args.project}, session={proj['session']}); "
               f"{suffix}", file=sys.stderr)
@@ -3976,7 +3999,7 @@ def _cmd_send_locked(args):
                       history_snapshot=send_history_snapshot)
             print(f"QUEUED: dispatch {dispatch_id} queued (pi-web unreachable)")
             return 4
-        if outcome in ("missing", "model-mismatch"):
+        if outcome in ("missing", "model-mismatch", "cwd-mismatch"):
             print(f"ERROR: {reason} (project {args.project}, "
                   f"session={proj['session']}); nothing was sent",
                   file=sys.stderr)

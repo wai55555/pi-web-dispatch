@@ -19,7 +19,9 @@ Claude Code、Grok Build、あるいは単なるスクリプトやスケジュ�
   固定の Pi セッションと作業ディレクトリに対応付けます。記憶頼みの
   セッションID直指定はありません。
 - **送出前確認（preflight）。** セッションの存在、idle 状態、想定モデル
-  （任意）、プロジェクトの `max_active` 上限を確認してから送ります。
+  （任意）、プロジェクトの `max_active` 上限に加え、registry の cwd で
+  メッセージを取得できることを確認してから送ります（statuses にある
+  セッションで 404 なら `cwd-mismatch` として送出前に終了コード 3）。
   宛先が稼働中なら割り込まずキューに入れます。
 - **冪等性。** 同一内容（プロジェクト＋base＋本文）は、前回の dispatch が
   未終了の間は二度送りません。台帳とセッション既存メッセージの両方で
@@ -349,7 +351,7 @@ sha256 とバイト数を確認するよう指示します（不一致・不在�
 | 0 | 正常（受理・重複検出・dry-run・collect/status/flush/watch/doctor 正常） |
 | 1 | エラー記録（`watch`/`status` のエラーは JSON/stderr 出力で台帳読み取りエラー、orphan キュー、キュー一覧エラー含む。`send` は読み取りエラー時に非 dry-run の適用を拒否し dry-run でも明示エラー。`collect`/`flush` は台帳読み取りエラー、キュー一覧・隔離回復・マーカーエラー、台帳不在時のキュー保持、orphan 除去の明示、エラー付きで保持またはスキップした不正キュー項目、queued 状態が台帳に残る bad-meta 保持を含む） |
 | 2 | `--wait` タイムアウト。dispatch 自体は受理済みで `sent` のまま |
-| 3 | `send`／`--steer`／`doctor` 経路の設定エラー（未知のプロジェクト、セッション未登録・不存在、`expected_model` 不一致、未完了 `/goal`、doctor 到達不可）、send/steer での PI WEB による適用拒否（`refused`：未達が確定。再送前にセッションを復旧または置き換える）、または send／`--dry-run` での put-first 配置失敗・ターゲット競合（`/goal` は未送出。メッセージ読み取りには末尾・ページング上限が適用） |
+| 3 | `send`／`--steer`／`doctor` 経路の設定エラー（未知のプロジェクト、セッション未登録・不存在、registry cwd 不一致、`expected_model` 不一致、未完了 `/goal`、doctor 到達不可）、send/steer での PI WEB による適用拒否（`refused`：未達が確定。再送前にセッションを復旧または置き換える）、または send／`--dry-run` での put-first 配置失敗・ターゲット競合（`/goal` は未送出。メッセージ読み取りには末尾・ページング上限が適用） |
 | 4 | キュー投入（宛先 busy、`max_active` 到達、PI WEB 到達不可） |
 | 5 | 送信結果不明。`unknown` として記録し、自動再送しない |
 | 6 | パッケージ検証エラー（put-first のターゲット制約、ローカルファイルの UTF-8・秘密情報検査、重複ターゲット、曖昧な `--put-file` 指定、登録済み workspace 外のターゲットを含む） |

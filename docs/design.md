@@ -268,8 +268,14 @@ retroactively considered.
    than the tail may be missed. Collect/reconcile history reads are paged
    from the tail; their classification semantics remain unchanged.
 3. Preflight: session registered and existing, expected model matches,
-   session idle, unfinished count below `max_active`. Busy or full means
-   queue, not interrupt.
+   session idle, unfinished count below `max_active`, and messages are
+   fetchable with the registry cwd (`limit=1`). A 404 for a session that
+   is present in statuses is a `cwd-mismatch` (exit 3, nothing placed or
+   sent); a session absent from statuses with a failed fetch is `missing`,
+   and other fetch failures surface as unreachable. Busy or full means
+   queue, not interrupt. `--steer` runs the same check before delivery
+   (404 stops it, other errors do not block the correction), and flush
+   holds queued entries whose preflight returns `cwd-mismatch`.
 4. Take the per-session lock, read seq state, send via `operations/apply`.
    Seq drift resynchronizes from `standing.appliedThrough`. Seq state is
    written atomically (tmp + rename).
@@ -709,6 +715,7 @@ Design points, each from an observed failure mode:
 | PI WEB unreachable | Queue the package; retry next cycle (for `--steer`, not sent, not queued, exit 7) |
 | Session busy / human using it | Queue; do not interrupt |
 | Session does not exist | Stop and report; never recreate automatically |
+| Registry cwd differs from the session (messages 404) | `cwd-mismatch`: stop before dispatch (exit 3); put-first places nothing; steer stops; flush holds |
 | Model differs from `expected_model` | Stop; nothing sent |
 | Unfinished `/goal` in session | Stop (send) / hold (flush) |
 | put-first placement failure | Abort with exit 3; no `/goal` sent; never fall back to save-first |

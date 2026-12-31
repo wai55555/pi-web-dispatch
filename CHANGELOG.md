@@ -34,6 +34,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Preflight now verifies that messages can be fetched with the registry
+  cwd (`limit=1`) even when the session appears in statuses. A 404 for a
+  listed session is a `cwd-mismatch` and stops the send before dispatch
+  (exit 3; put-first places nothing), while a session missing from
+  statuses with a failed fetch remains `missing` and other fetch failures
+  surface as unreachable. `--steer` checks the same before delivery (404
+  stops it; unreachable/other errors do not block corrections), and flush
+  holds mismatch queues.
 - `--put-first` now rolls back files newly created by a failed run (a
   later PUT failing deletes earlier files created by this run; pre-existing
   files are never deleted), compares truncated readbacks' returned prefix

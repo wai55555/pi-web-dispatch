@@ -19,8 +19,10 @@ with any of them. What it adds over sending a raw message:
   each project to one fixed Pi session and working directory. No sending to
   a session id typed from memory.
 - **Preflight.** Before sending it checks that the session exists, is idle,
-  is running the expected model (optional), and is under the project's
-  `max_active` limit. If the destination is busy, the package is queued
+  is running the expected model (optional), is under the project's
+  `max_active` limit, and that messages can be fetched with the registry
+  cwd (a 404 for a listed session is a `cwd-mismatch` reported before
+  dispatch, exit 3). If the destination is busy, the package is queued
   instead of interrupting.
 - **Idempotency.** Identical content (project + base + body) is never sent
   twice while a previous dispatch is unfinished, checked against both the
@@ -389,7 +391,7 @@ small-file fallback.
 | 0 | ok (accepted, duplicate detected, dry-run, collect/status/flush/watch/doctor ok) |
 | 1 | errors recorded (`watch`/`status` cycle errors in JSON/stderr, including ledger read errors, orphan queue files, and queue-listing errors; `send` refuses non-dry-run applies when the ledger has read errors and reports dry-run ledger errors; `collect`/`flush` ledger read errors, queue-listing/quarantine errors, held queue files while the ledger is missing/empty, announced orphan removal, and invalid/malformed queue entries held or skipped with an error, including held bad-meta entries whose dispatch is still queued) |
 | 2 | `--wait` timed out; the dispatch was accepted and stays `sent` |
-| 3 | configuration errors on the `send` / `--steer` / `doctor` paths (unknown project, unregistered or missing session, `expected_model` mismatch, active `/goal`, doctor unreachable), an apply refused by PI WEB on send/steer (non-delivery confirmed; restore or replace the session before resending), or a put-first placement failure or target conflict on send or `--dry-run` (no `/goal` sent; tail/paging bounds still apply to message reads) |
+| 3 | configuration errors on the `send` / `--steer` / `doctor` paths (unknown project, unregistered or missing session, registry cwd mismatch, `expected_model` mismatch, active `/goal`, doctor unreachable), an apply refused by PI WEB on send/steer (non-delivery confirmed; restore or replace the session before resending), or a put-first placement failure or target conflict on send or `--dry-run` (no `/goal` sent; tail/paging bounds still apply to message reads) |
 | 4 | queued (destination busy, `max_active` reached, or PI WEB unreachable) |
 | 5 | send outcome unknown; recorded as `unknown`, never resent automatically |
 | 6 | package validation error (including put-first target restrictions, local file UTF-8/secret checks, duplicate targets, ambiguous `--put-file` specs, and targets outside every registered workspace) |
