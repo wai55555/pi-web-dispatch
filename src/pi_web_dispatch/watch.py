@@ -25,6 +25,12 @@ frees and replies are collected without an agent polling.
   each successful notification, and a crash between command completion and
   that save can re-run one command. Hook stdout/stderr is captured and not
   mixed into watch's JSON output.
+- Terminal alerts are ack-based: transitions emitted enter ``pending``
+  (first_emit_at/last_emit_at/emits) and only move to ``notified`` after
+  ``pi-web-dispatch watch ack <dispatch_id>...``. Unacked alerts renotify
+  every 600 seconds with ``renotify``/``emits`` markers and re-run
+  ``--on-terminal``. Ack waits for the watch lock; ids not in pending are
+  not marked notified, and a repeated ack succeeds.
 - The state file is validated: a missing file is treated as the first run
   (existing terminals are seeded as notified), while an unreadable or
   malformed file is reported as an error and left untouched so notifications
@@ -81,6 +87,10 @@ ON_TERMINAL_TOTAL_BUDGET = 300
 NO_ACTIVITY_THROTTLE_SECONDS = 60
 SHORT_THROTTLE_SENTINELS = (
     "__no_activity__", "__statuses_unavailable__", "__status_entry_invalid__")
+# Unacknowledged terminal alerts renotify at this interval. The hook wake
+# happens only when transitions is non-empty, so each renotify wakes the
+# agent once.
+RENOTIFY_INTERVAL_SECONDS = 600
 
 
 def _states():
@@ -159,6 +169,27 @@ def _load_watch_state(path):
         return "invalid", "watch state seed_cutoff must be finite"
     if seed_pending and seed_cutoff is None:
         return "invalid", "watch state seed_pending requires seed_cutoff"
+    pending_raw = data.get("pending", {})
+    if not isinstance(pending_raw, dict):
+        return "invalid", "watch state pending must be an object"
+    pending = {}
+    for did, entry in pending_raw.items():
+        if not isinstance(did, str):
+            return "invalid", "watch state pending keys must be dispatch ids"
+        if not isinstance(entry, dict):
+            return "invalid", "watch state pending entry must be an object"
+        first = entry.get("first_emit_at")
+        last = entry.get("last_emit_at")
+        emits = entry.get("emits")
+        if not _finite_number(first) or not _finite_number(last):
+            return "invalid", (
+                "watch state pending timestamps must be finite numbers")
+        if isinstance(emits, bool) or not isinstance(emits, int) \
+                or emits < 1:
+            return "invalid", (
+                "watch state pending emits must be a positive integer")
+        pending[did] = {"first_emit_at": float(first),
+                        "last_emit_at": float(last), "emits": emits}
     normalized_lc = {}
     for did, entry in last_collect.items():
         if not isinstance(did, str):
@@ -184,7 +215,8 @@ def _load_watch_state(path):
     return "ok", {"notified": list(notified), "last_collect": normalized_lc,
                   "hook_deferred": list(hook_deferred),
                   "seed_pending": seed_pending,
-                  "seed_cutoff": seed_cutoff}
+                  "seed_cutoff": seed_cutoff,
+                  "pending": pending}
 
 
 def _throttle_limit(activity):
@@ -193,18 +225,7 @@ def _throttle_limit(activity):
     return pd.GRACE_SECONDS
 
 
-def _save_watch_state(path, notified, last_collect, after,
-                      hook_deferred=None, seed_pending=False,
-                      seed_cutoff=None, force=False):
-    data = {
-        "notified": sorted(notified),
-        "last_collect": {
-            d: v for d, v in last_collect.items()
-            if after.get(d, {}).get("state") in ("sent", "unknown")},
-        "hook_deferred": list(hook_deferred or []),
-        "seed_pending": bool(seed_pending),
-        "seed_cutoff": seed_cutoff,
-    }
+def _write_watch_state(path, data, force=False):
     payload = json.dumps(data, ensure_ascii=True)
     if not force:
         try:
@@ -238,6 +259,68 @@ def _save_watch_state(path, notified, last_collect, after,
         except Exception:
             pass
         raise
+
+
+def _save_watch_state(path, notified, last_collect, after,
+                      hook_deferred=None, seed_pending=False,
+                      seed_cutoff=None, pending=None, force=False):
+    pending_map = pending if isinstance(pending, dict) else {}
+    data = {
+        "notified": sorted(notified),
+        "last_collect": {
+            d: v for d, v in last_collect.items()
+            if after.get(d, {}).get("state") in ("sent", "unknown")},
+        "hook_deferred": list(hook_deferred or []),
+        "seed_pending": bool(seed_pending),
+        "seed_cutoff": seed_cutoff,
+        "pending": {
+            d: {"first_emit_at": p.get("first_emit_at"),
+                "last_emit_at": p.get("last_emit_at"),
+                "emits": p.get("emits")}
+            for d, p in pending_map.items()
+            if d not in notified
+            and _transition_state(after.get(d, {})) in WATCH_TERMINAL},
+    }
+    _write_watch_state(path, data, force=force)
+
+
+def ack(dispatch_ids, state_path=None):
+    """Move acknowledged terminal alerts from pending to notified.
+
+    An id that is not pending (and not already notified) is not marked as
+    notified, so a mistaken ack cannot bury an unnotified terminal. A
+    repeated ack of an already-notified id succeeds. The caller must hold
+    the watch lock.
+    """
+    state_path = Path(state_path or _state_path())
+    status, loaded = _load_watch_state(state_path)
+    if status != "ok":
+        return {"acked": [], "not_pending": list(dispatch_ids)}
+    notified = set(loaded.get("notified") or [])
+    pending = dict(loaded.get("pending") or {})
+    hook_deferred = list(loaded.get("hook_deferred") or [])
+    acked, not_pending = [], []
+    for did in dispatch_ids:
+        if did in pending:
+            del pending[did]
+            notified.add(did)
+            acked.append(did)
+        elif did in notified:
+            acked.append(did)  # repeated ack succeeds
+        else:
+            not_pending.append(did)
+    data = {
+        "notified": sorted(notified),
+        "last_collect": loaded.get("last_collect") or {},
+        "hook_deferred": [d for d in hook_deferred
+                          if d not in notified],
+        "seed_pending": bool(loaded.get("seed_pending")),
+        "seed_cutoff": loaded.get("seed_cutoff"),
+        "pending": {d: p for d, p in pending.items()
+                    if d not in notified},
+    }
+    _write_watch_state(state_path, data, force=True)
+    return {"acked": acked, "not_pending": not_pending}
 
 
 def _run_on_terminal(cmd, payload, timeout=None):
@@ -345,6 +428,7 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
     queued = sum(1 for s in before.values() if s.get("state") == "queued")
     result = {"queued": queued, "flushed": False, "collected": [],
               "transitions": [], "dry_run": dry_run, "errors": []}
+    now = None
     queue_files = []
     if using_default_states:
         queue_files, orphan_files, queue_error = pd.scan_queue_files(before)
@@ -439,7 +523,8 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
     if load_status == "invalid":
         _add_error(result, "watch_state", error=loaded)
         wstate = {"notified": [], "last_collect": {},
-                  "hook_deferred": [], "seed_pending": False}
+                  "hook_deferred": [], "seed_pending": False,
+                  "pending": {}}
     elif load_status == "missing":
         seed_pending = (using_default_states
                         and (not ledger_ready or initial_ledger_error))
@@ -450,10 +535,12 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                       if s.get("state") in WATCH_TERMINAL],
                   "last_collect": {}, "hook_deferred": [],
                   "seed_pending": seed_pending,
-                  "seed_cutoff": time.time() if seed_pending else None}
+                  "seed_cutoff": time.time() if seed_pending else None,
+                  "pending": {}}
     else:
         wstate = loaded
     notified = set(wstate.get("notified") or [])
+    pending = dict(wstate.get("pending") or {})
     last_collect = dict(wstate.get("last_collect") or {})
     hook_deferred = list(wstate.get("hook_deferred") or [])
     seed_pending = bool(wstate.get("seed_pending"))
@@ -469,7 +556,8 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
         try:
             _save_watch_state(state_path, notified, last_collect, {},
                               hook_deferred, seed_pending=True,
-                              seed_cutoff=seed_cutoff, force=True)
+                              seed_cutoff=seed_cutoff, pending=pending,
+                              force=True)
         except Exception as e:
             _add_error(result, "watch_state_save", exc=e)
     hook_invalid = on_terminal is not None and (
@@ -734,6 +822,7 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
         try:
             _save_watch_state(state_path, notified, last_collect, after,
                               hook_deferred=hook_deferred,
+                              pending=pending,
                               seed_pending=seed_pending,
                               seed_cutoff=seed_cutoff, force=force)
             return True
@@ -744,19 +833,37 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
             return False
 
     if state_valid and after_ok and not ledger_error_active:
+        if now is None:
+            now = (now_fn or time.time)()
         for did, st in after.items():
             wire_state = _transition_state(st)
-            if wire_state in WATCH_TERMINAL and did not in notified:
-                t = {"dispatch_id": did, "project": st.get("project"),
-                     "state": wire_state}
-                if st.get("report"):
-                    t["report"] = st["report"]
-                result["transitions"].append(t)
+            if wire_state not in WATCH_TERMINAL or did in notified:
+                continue
+            pend = pending.get(did) if isinstance(pending.get(did), dict) else None
+            retry = did in hook_deferred
+            if pend is not None and not retry \
+                    and now - (pend.get("last_emit_at") or 0) \
+                    < RENOTIFY_INTERVAL_SECONDS:
+                continue  # waiting for ack; do not wake until the interval
+            t = {"dispatch_id": did, "project": st.get("project"),
+                 "state": wire_state}
+            if st.get("report"):
+                t["report"] = st["report"]
+            emits = (pend.get("emits") or 0) + 1 if pend else 1
+            if emits > 1:
+                t["renotify"] = True
+                t["emits"] = emits
+            result["transitions"].append(t)
+            pending[did] = {
+                "first_emit_at": (pend or {}).get("first_emit_at") or now,
+                "last_emit_at": now,
+                "emits": emits,
+            }
         if hook_invalid:
             pass
         elif not on_terminal:
-            for t in result["transitions"]:
-                notified.add(t["dispatch_id"])
+            # Without --on-terminal the JSON consumer is responsible for
+            # acking; transitions stay pending and renotify until acked.
             hook_deferred = []
         elif on_terminal:
             order = {d: i for i, d in enumerate(hook_deferred)}
@@ -813,9 +920,7 @@ def cycle(dry_run=False, on_terminal=None, flush_fn=None, states_fn=None,
                                    dispatch_id=did)
                         failed_ids.append(did)
                     else:
-                        notified.add(did)
-                        hook_deferred = [
-                            x for x in ordered_ids if x not in notified]
+                        hook_deferred = [x for x in hook_deferred if x != did]
                         persist()
                 hook_deferred = deferred_front + failed_ids
         if after_ok:

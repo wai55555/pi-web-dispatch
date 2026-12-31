@@ -237,7 +237,15 @@ a warning field and exits 0 (a benign overlap with a running cycle).
 `watch --on-terminal
 CMD` runs CMD for each transition with the transition JSON on stdin, so a
 scheduler or agent hook only needs to wake up when something actually
-finished. Sends and flushes are serialized by a shared send lock across idempotency
+finished. Terminal alerts are ack-based: emitted transitions stay in
+`pending` (`first_emit_at`, `last_emit_at`, `emits`) until the relaying
+side runs `pi-web-dispatch watch ack <dispatch_id>...`; without an ack
+they renotify every 600 seconds with `renotify: true` and `emits`, and
+`--on-terminal` runs again. Ack only after relaying the alert or
+confirming it was processed; handing off a relay request without
+relaying leaves it pending. `watch ack` waits for the watch lock, does
+not mark ids that are not pending as notified, and treats a repeated ack
+as success. Sends and flushes are serialized by a shared send lock across idempotency
 checks, preflight, and delivery. `--wait` releases the send lock while
 waiting (including nested `--save-first` waits), and `--dry-run` skips the
 lock. Sessions without `lastActivityAt` use a shorter 60-second collection

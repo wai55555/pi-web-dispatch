@@ -106,6 +106,14 @@ There is no daemon. A scheduler or orchestrator loop runs `collect`, then
 `flush`, then decides the next `send`. The ledger is the only memory between
 runs.
 
+Watch terminal alerts are ack-based: transitions emitted by `watch` enter
+`pending` (first_emit_at/last_emit_at/emits) and move to `notified` only
+after `pi-web-dispatch watch ack <dispatch_id>...`. Unacked alerts
+renotify every 600 seconds with `renotify`/`emits` and re-run
+`--on-terminal`; ack waits for the watch lock, ignores ids that are not
+pending (without marking them notified), and treats a repeated ack as
+success. Ack only after relaying the alert or confirming it was processed.
+
 ## Registry
 
 ```json

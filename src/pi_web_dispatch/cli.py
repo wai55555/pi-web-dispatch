@@ -5395,6 +5395,10 @@ def build_parser():
     p.add_argument("--dry-run", action="store_true",
                    help="report queued count and pending transitions without "
                         "side effects or running hooks")
+    p.add_argument("command", nargs="?", choices=["ack"],
+                   help="ack: mark terminal alerts as acknowledged")
+    p.add_argument("dispatch_ids", nargs="*",
+                   help="dispatch ids to ack with `watch ack`")
     p.set_defaults(func=cmd_watch)
 
     p = sub.add_parser("register-session",
@@ -5410,6 +5414,18 @@ def build_parser():
 
 def cmd_watch(args):
     from . import watch
+    if getattr(args, "command", None) == "ack":
+        try:
+            _ensure_dirs()
+            lock_path = locks_dir() / "watch.lock"
+            with _writer_lock(lock_path):
+                result = watch.ack(getattr(args, "dispatch_ids", []))
+        except Exception as e:
+            print(f"ERROR: watch ack failed: {type(e).__name__}: {e}",
+                  file=sys.stderr)
+            return 1
+        print(json.dumps(result, ensure_ascii=True))
+        return 0
     if args.on_terminal is not None and not args.on_terminal.strip():
         raise ValidationError("--on-terminal must not be empty")
     result = watch.run_cycle(dry_run=args.dry_run,

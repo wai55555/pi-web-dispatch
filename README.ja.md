@@ -207,6 +207,14 @@ idle なセッションから返信を collect し、
 終端遷移を JSON として出力します。`watch --on-terminal CMD`
 は遷移ごとに CMD を実行し、遷移 JSON を stdin に渡すので、スケジューラや
 エージェントフックは実際に何かが終わったときだけ起きれば済みます。
+終端通知は ack 方式です：出した遷移は `pending`（`first_emit_at`・
+`last_emit_at`・`emits`）に入り、転送側が
+`pi-web-dispatch watch ack <dispatch_id>...` を実行するまで `notified` に
+移りません。ack が無ければ600秒ごとに `renotify: true` と `emits` 付きで
+再通知し、`--on-terminal` を再実行します。転送完了または処理済みを確認
+した後だけ ack してください。転送依頼を渡しただけで転送していない場合は
+pending のままにします。`watch ack` は watch ロックを待って取得し、
+pending に無い id を通知済みにせず、二重 ack は成功扱いです。
 flush は手動 `flush` とロックで排他されます。send と flush は冪等性確認・
 preflight・送出まで共通の send ロックで直列化されます（`--save-first` は
 再入可能、`--wait` 中は待機前にロックを解放（入れ子の save-first wait も

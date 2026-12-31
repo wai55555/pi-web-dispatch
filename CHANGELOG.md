@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `watch ack <dispatch_id>...`: terminal alerts are now ack-based. Each
+  transition enters `pending` (first_emit_at/last_emit_at/emits) and moves
+  to `notified` only after `watch ack`; unacked alerts renotify every 600
+  seconds with `renotify`/`emits` and re-run `--on-terminal`. Ack waits
+  for the watch lock, refuses to mark ids that are not pending as
+  notified, and treats a repeated ack as success.
 - `send --goal --put-first` places goal files directly through PI WEB's
   workspace file API (entry file, `--put-file` files, then
   `<goal-path>.manifest.json` last as the commit point) and sends a short

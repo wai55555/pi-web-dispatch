@@ -6449,3 +6449,25 @@ def test_quoted_steer_marker_is_not_a_steer_message():
             quoted,
             _msg("assistant", _report_text_for(steer_id))]
     assert pd.find_steer_report(msgs, d1) is None
+
+
+def test_watch_ack_cli_pending_only_and_double_ack(env, capsys):
+    did = "a" * 16
+    state_path = env["tmp"] / "watch_state.json"
+    state_path.write_text(json.dumps({
+        "notified": [],
+        "last_collect": {},
+        "pending": {did: {"first_emit_at": 1000.0,
+                          "last_emit_at": 1000.0, "emits": 1}},
+    }), encoding="utf-8")
+    assert pd.main(["watch", "ack", did]) == 0
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out == {"acked": [did], "not_pending": []}
+    saved = json.loads(state_path.read_text())
+    assert did in saved["notified"] and did not in saved["pending"]
+    # double ack succeeds; unknown id is not marked notified
+    assert pd.main(["watch", "ack", did, "b" * 16]) == 0
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out == {"acked": [did], "not_pending": ["b" * 16]}
+    saved = json.loads(state_path.read_text())
+    assert "b" * 16 not in saved["notified"]
