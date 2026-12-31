@@ -39,7 +39,7 @@ Claude Code、Grok Build、あるいは単なるスクリプトやスケジュ�
   1セッションの先読み失敗はその dispatch に隔離されます。
 - **報告契約。** 各パッケージの末尾に構造化ブロック
   （`status / commits / tests / decisions / unresolved`）を必須とし、
-  `collect` が機械解析します。各フィールドは別行でも、マーカー後の同じ
+  簡潔な雛形を `collect` が機械解析します。各フィールドは別行でも、マーカー後の同じ
   1行にすべて並んでも解析されます（次のマーカーまでをフィールド名で
   分割し、`status`/`commits`/`tests`/`decisions`/`unresolved` の正規順
   のみを採用するため、自由文値中の前のフィールド名は分割されません）。

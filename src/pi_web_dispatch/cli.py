@@ -890,13 +890,15 @@ SECRET_PATTERNS = [
     re.compile(r"AKIA[A-Z0-9]{16}"),
 ]
 
+# Keep the "exactly one of" wording on status: it guards against verbatim
+# copying of the choice alternatives (observed failure); do not remove it.
 REPORT_BLOCK_SPEC = """\
 [pi-dispatch-report] id:{dispatch_id}
 status: <exactly one of done|partial|blocked>
-commits: <sha, ...> | none
-tests: <summary of tests run and their results> | not-run
-decisions: <finding-id>=adopted | <finding-id>=rejected:<reason>, separated by ; | none
-unresolved: <remaining items, separated by ;> | none"""
+commits:<sha,...|none>
+tests:<summary|not-run>
+decisions:<ID=adopted|ID=rejected:reason;...|none>
+unresolved:<items;...|none>"""
 
 
 class ConfigError(Exception):
@@ -965,7 +967,7 @@ def build_package(dispatch_id, dtype, project, base, content_hash, body):
     are ledger-recording arguments and are not put in the package.
     """
     return (f"{body.rstrip()}\n\n"
-            "End the final report with the following block:\n"
+            "End the report with:\n"
             + REPORT_BLOCK_SPEC.format(dispatch_id=dispatch_id)
             + f"\n(hash:{content_hash[:12]})\n")
 
@@ -1018,11 +1020,10 @@ def build_goal_message(dispatch_id, goal_path, content_hash, body=""):
     return (
         f"/goal Read {goal_path} and complete the work exactly as instructed there.\n\n"
         + verify
-        + "On completion, include the following structured block, filled in "
-        "with values and keeping the exact line format, in the goal_complete "
-        "summary (not in final text). If you cannot complete the work or need "
-        "a decision, write status: blocked with the reason in the summary "
-        "and stop:\n"
+        + "On completion, fill in the following block with values and include "
+        "it at the end of the goal_complete summary (not in final text). If "
+        "you cannot complete the work, write status: blocked with the reason "
+        "in the summary and stop:\n"
         + REPORT_BLOCK_SPEC.format(dispatch_id=dispatch_id).replace("  ", "")
         + f"\n(hash:{content_hash[:12]})\n"
     )
@@ -1097,11 +1098,10 @@ def build_goal_put_first_message(dispatch_id, goal_path, manifest_path,
         "file exists with the recorded sha256 and byte count. If the manifest "
         "is missing, or any file is absent or does not match, do no work and "
         "finish blocked with the reason.\n\n"
-        "On completion, include the following structured block, filled in "
-        "with values and keeping the exact line format, in the goal_complete "
-        "summary (not in final text). If you cannot complete the work or need "
-        "a decision, write status: blocked with the reason in the summary "
-        "and stop:\n"
+        "On completion, fill in the following block with values and include "
+        "it at the end of the goal_complete summary (not in final text). If "
+        "you cannot complete the work, write status: blocked with the reason "
+        "in the summary and stop:\n"
         + REPORT_BLOCK_SPEC.format(dispatch_id=dispatch_id).replace("  ", "")
         + f"\n(hash:{content_hash[:12]})\n"
     )

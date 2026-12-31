@@ -40,8 +40,8 @@ with any of them. What it adds over sending a raw message:
   fetched once per session; ledger transitions stay serial and one
   session's prefetch failure is isolated to that dispatch.
 - **A report contract.** Each package ends with a required structured block
-  (`status / commits / tests / decisions / unresolved`) that `collect`
-  parses mechanically. The block's fields may be on separate lines or all
+  (`status / commits / tests / decisions / unresolved`) in a compact
+  template that `collect` parses mechanically. The block's fields may be on separate lines or all
   on one line after the marker (fields are split by field name up to the
   next marker, honoring only the canonical order
   `status`/`commits`/`tests`/`decisions`/`unresolved` so an earlier field

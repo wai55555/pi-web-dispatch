@@ -150,10 +150,10 @@ A normal dispatch is a fixed structure: header, body, report-contract footer.
 Report contract: ...
   [pi-dispatch-report] id:<dispatch_id>
   status: <exactly one of done|partial|blocked>
-  commits: <sha, ...> | none
-  tests: <summary of tests run and their results> | not-run
-  decisions: <finding-id>=adopted | <finding-id>=rejected:<reason>, separated by ; | none
-  unresolved: <remaining items, separated by ;> | none
+  commits:<sha,...|none>
+  tests:<summary|not-run>
+  decisions:<ID=adopted|ID=rejected:reason;...|none>
+  unresolved:<items;...|none>
 ```
 
 - `dispatch_id` is a random 16-hex id. The idempotency key is separate: a
@@ -590,8 +590,8 @@ Before starting, verify that the sha256 of <goal-path> (newlines normalized
 to LF) equals <hash>. If the file is missing or does not match, do not
 start work; write status: blocked with the reason in the summary and stop.
 
-On completion, include the following structured block ... in the
-goal_complete summary (not in final text). ...
+On completion, fill in the following block with values and include it at
+the end of the goal_complete summary (not in final text). ...
 [pi-dispatch-report] id:<dispatch_id>
 ...
 (hash:<hash12>)

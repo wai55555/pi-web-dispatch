@@ -25,6 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `manifest_path` and the placed targets. `--save-first` remains the
   small-file fallback.
 
+### Changed
+
+- The report template is slimmer: the placeholder text and the package
+  and `/goal` lead-ins are shorter while field names, the marker, the
+  standalone `(hash:...)` line, and the `status` single-choice wording are
+  unchanged (the parser is untouched).
+
 ### Fixed
 
 - `--put-first` now rolls back files newly created by a failed run (a

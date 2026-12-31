@@ -211,6 +211,31 @@ def test_build_package_body_first_and_footer():
     assert lines[-1] == f"(hash:{ch[:12]})"
 
 
+def test_report_template_is_slim_and_keeps_single_choice_wording():
+    template = pd.REPORT_BLOCK_SPEC
+    assert "status: <exactly one of done|partial|blocked>" in template
+    assert "commits:<sha,...|none>" in template
+    assert "tests:<summary|not-run>" in template
+    assert "decisions:<ID=adopted|ID=rejected:reason;...|none>" in template
+    assert "unresolved:<items;...|none>" in template
+    ch = pd.compute_content_hash("demo-app", "abc1234", "body text")
+    pkg = pd.build_package("deadbeefcafe1234", "review-fix", "demo-app",
+                           "abc1234", ch, "body text")
+    assert "End the report with:\n" in pkg
+    assert "End the final report with the following block:" not in pkg
+    goal = pd.build_goal_message("deadbeefcafe1234", "/tmp/goal.md", ch,
+                                 "body text")
+    assert "goal_complete summary" in goal
+    assert "not in final text" in goal
+    assert "status: blocked with the reason in the summary" in goal
+    assert "keeping the exact line format" not in goal
+    put_goal = pd.build_goal_put_first_message(
+        "deadbeefcafe1234", "/tmp/goal.md", "/tmp/goal.md.manifest.json", ch)
+    assert "goal_complete summary" in put_goal
+    assert "not in final text" in put_goal
+    assert "keeping the exact line format" not in put_goal
+
+
 def test_steer_message_asks_original_id_in_report():
     msg = pd.build_steer_message("a" * 16, "demo-app", "h" * 64, "fix it")
     assert msg.splitlines()[0].startswith("[steer correction]")
