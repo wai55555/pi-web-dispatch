@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.6.0] - 2026-12-29
+## [0.7.0] - 2027-01-01
 
 ### Added
 
@@ -17,21 +17,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   seconds with `renotify`/`emits` and re-run `--on-terminal`. Ack waits
   for the watch lock, refuses to mark ids that are not pending as
   notified, and treats a repeated ack as success.
-- `send --goal --put-first` places goal files directly through PI WEB's
-  workspace file API (entry file, `--put-file` files, then
-  `<goal-path>.manifest.json` last as the commit point) and sends a short
-  `/goal` message that verifies every manifest file's sha256 and byte
-  count. Targets must be absolute, whitespace-free, free of dotfile or
-  dot-folder components, and use an allowed text extension; local files
-  must be strict UTF-8 and pass the secret scan. Targets outside every
-  registered workspace are validation errors (exit 6) with no placement;
-  placement failures abort with exit 3 and no `/goal`. An identical existing
-  file (matching size and sha256, or a truncated readback whose returned
-  content matches the local prefix) counts as already placed; differing
-  existing files require `--put-overwrite`. The content hash includes each placed
-  target path and its sha256, and the ledger detail records
-  `manifest_path` and the placed targets. `--save-first` remains the
-  small-file fallback.
 
 ### Changed
 
@@ -90,6 +75,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is ignored, while preflight itself exits 7 when it cannot verify the
   steer (PI WEB unreachable, unexpected fetch error, or malformed
   response)), and flush holds mismatch queues.
+
+## [0.6.0] - 2026-12-29
+
+### Added
+
+- `send --goal --put-first` places goal files directly through PI WEB's
+  workspace file API (entry file, `--put-file` files, then
+  `<goal-path>.manifest.json` last as the commit point) and sends a short
+  `/goal` message that verifies every manifest file's sha256 and byte
+  count. Targets must be absolute, whitespace-free, free of dotfile or
+  dot-folder components, and use an allowed text extension; local files
+  must be strict UTF-8 and pass the secret scan. Targets outside every
+  registered workspace are validation errors (exit 6) with no placement;
+  placement failures abort with exit 3 and no `/goal`. An identical existing
+  file (matching size and sha256, or a truncated readback whose returned
+  content matches the local prefix) counts as already placed; differing
+  existing files require `--put-overwrite`. The content hash includes each placed
+  target path and its sha256, and the ledger detail records
+  `manifest_path` and the placed targets. `--save-first` remains the
+  small-file fallback.
+
+### Fixed
+
 - `--put-first` now rolls back files newly created by a failed run (a
   later PUT failing deletes earlier files created by this run; pre-existing
   files are never deleted), compares truncated readbacks' returned prefix
@@ -471,7 +479,8 @@ First public release.
 - `doctor`: connectivity and pi-web version compatibility check.
 - English and Japanese READMEs, `docs/design.md`, and an example registry.
 
-[Unreleased]: https://github.com/wai55555/pi-web-dispatch/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/wai55555/pi-web-dispatch/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/wai55555/pi-web-dispatch/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/wai55555/pi-web-dispatch/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/wai55555/pi-web-dispatch/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/wai55555/pi-web-dispatch/compare/v0.3.0...v0.4.0
