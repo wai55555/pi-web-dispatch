@@ -19,8 +19,10 @@ with any of them. What it adds over sending a raw message:
   each project to one fixed Pi session and working directory. No sending to
   a session id typed from memory.
 - **Preflight.** Before sending it checks that the session exists, is idle,
-  is running the expected model (optional), and is under the project's
-  `max_active` limit. If the destination is busy, the package is queued
+  is running the expected model (optional), is under the project's
+  `max_active` limit, and that messages can be fetched with the registry
+  cwd (a 404 for a listed session is a `cwd-mismatch` reported before
+  dispatch, exit 3). If the destination is busy, the package is queued
   instead of interrupting.
 - **Idempotency.** Identical content (project + base + body) is never sent
   twice while a previous dispatch is unfinished, checked against both the
@@ -40,12 +42,18 @@ with any of them. What it adds over sending a raw message:
   fetched once per session; ledger transitions stay serial and one
   session's prefetch failure is isolated to that dispatch.
 - **A report contract.** Each package ends with a required structured block
-  (`status / commits / tests / decisions / unresolved`) that `collect`
-  parses mechanically. The block's fields may be on separate lines or all
+  (`status / commits / tests / decisions / unresolved`) in a compact
+  template that `collect` parses mechanically. The block's fields may be on separate lines or all
   on one line after the marker (fields are split by field name up to the
   next marker, honoring only the canonical order
   `status`/`commits`/`tests`/`decisions`/`unresolved` so an earlier field
-  name inside a free-text value is not split off). A reply without the
+  name inside a free-text value is not split off). Thin reports
+  (`commits`/`decisions`/`unresolved` none, `tests` not-run/empty) include
+  the prose before the block as `body_excerpt` (first 600 characters, with
+  an ellipsis when truncated), excluding earlier report blocks/template
+  echoes and standalone `(hash:...)` lines; verbatim `<...>` placeholder
+  fields count as empty and hash markers in field values are ignored for
+  the thin check. A reply without the
   block does not advance the state
   during the grace period; once the grace elapses it is settled as
   `abandoned` (no-report).
@@ -70,7 +78,10 @@ with any of them. What it adds over sending a raw message:
   stop has finished. It carries no report contract and occupies no
   `max_active` slot (terminal `steered` state). Missing-session and
   `expected_model` checks still apply (an `expected_model` that cannot be
-  verified because the session is absent from statuses stops a steer).
+  verified because the session is absent from statuses stops a steer). A
+  registry cwd mismatch (messages 404) stops a steer with exit 3; a
+  preflight failure (PI WEB unreachable, unexpected fetch error, or
+  malformed response) stops it with exit 7.
 - **Fail-closed guards.** Bodies containing secret-like patterns are
   rejected. A send whose outcome cannot be confirmed is recorded as
   `unknown` and never resent automatically; `collect` settles it by looking
@@ -231,7 +242,25 @@ a warning field and exits 0 (a benign overlap with a running cycle).
 `watch --on-terminal
 CMD` runs CMD for each transition with the transition JSON on stdin, so a
 scheduler or agent hook only needs to wake up when something actually
-finished. Sends and flushes are serialized by a shared send lock across idempotency
+finished. Terminal alerts are ack-based: emitted transitions stay in
+`pending` (`first_emit_at`, `last_emit_at`, `emits`) until the relaying
+side runs `pi-web-dispatch watch ack <dispatch_id>...`; without an ack
+they renotify every 600 seconds with `renotify: true` and `emits`, and
+`--on-terminal` runs again. Ack only after relaying the alert or
+confirming it was processed; handing off a relay request without
+relaying leaves it pending. Do not run `watch ack` from inside
+`--on-terminal` (the hook runs while the watch lock is held; the hook
+subprocess sets `PI_WEB_DISPATCH_WATCH_IN_HOOK`, and an inner ack fails
+immediately without waiting on the lock; only truthy values `1`/`true`/
+`yes`/`on` count, and an asynchronous relay that acks after the hook
+returns must unset `PI_WEB_DISPATCH_WATCH_IN_HOOK` or set it to `0`/`false`).
+`watch ack` waits for the watch lock outside hooks, does not mark ids that
+are not pending as notified, and treats a repeated ack as success. `watch
+ack` rejects `--dry-run`, `--on-terminal`, and an empty id list as
+validation errors. It exits nonzero when any id is not pending or the
+state file is missing/invalid; pending ids in the same call are still
+acknowledged and written even when another id is not_pending (partial
+success), while unknown ids are never marked notified. Sends and flushes are serialized by a shared send lock across idempotency
 checks, preflight, and delivery. `--wait` releases the send lock while
 waiting (including nested `--save-first` waits), and `--dry-run` skips the
 lock. Sessions without `lastActivityAt` use a shorter 60-second collection
@@ -387,13 +416,13 @@ small-file fallback.
 | Code | Meaning |
 |---|---|
 | 0 | ok (accepted, duplicate detected, dry-run, collect/status/flush/watch/doctor ok) |
-| 1 | errors recorded (`watch`/`status` cycle errors in JSON/stderr, including ledger read errors, orphan queue files, and queue-listing errors; `send` refuses non-dry-run applies when the ledger has read errors and reports dry-run ledger errors; `collect`/`flush` ledger read errors, queue-listing/quarantine errors, held queue files while the ledger is missing/empty, announced orphan removal, and invalid/malformed queue entries held or skipped with an error, including held bad-meta entries whose dispatch is still queued) |
+| 1 | errors recorded (`watch`/`status` cycle errors in JSON/stderr, including ledger read errors, orphan queue files, and queue-listing errors; `watch ack` returns 1 for not_pending ids, a missing/invalid watch state, or an ack invoked inside an `--on-terminal` hook; `send` refuses non-dry-run applies when the ledger has read errors and reports dry-run ledger errors; `collect`/`flush` ledger read errors, queue-listing/quarantine errors, held queue files while the ledger is missing/empty, announced orphan removal, and invalid/malformed queue entries held or skipped with an error, including held bad-meta entries whose dispatch is still queued) |
 | 2 | `--wait` timed out; the dispatch was accepted and stays `sent` |
-| 3 | configuration errors on the `send` / `--steer` / `doctor` paths (unknown project, unregistered or missing session, `expected_model` mismatch, active `/goal`, doctor unreachable), an apply refused by PI WEB on send/steer (non-delivery confirmed; restore or replace the session before resending), or a put-first placement failure or target conflict on send or `--dry-run` (no `/goal` sent; tail/paging bounds still apply to message reads) |
+| 3 | configuration errors on the `send` / `--steer` / `doctor` paths (unknown project, unregistered or missing session, registry cwd mismatch, `expected_model` mismatch, active `/goal`, doctor unreachable), an apply refused by PI WEB on send/steer (non-delivery confirmed; restore or replace the session before resending), or a put-first placement failure or target conflict on send or `--dry-run` (no `/goal` sent; tail/paging bounds still apply to message reads) |
 | 4 | queued (destination busy, `max_active` reached, or PI WEB unreachable) |
 | 5 | send outcome unknown; recorded as `unknown`, never resent automatically |
-| 6 | package validation error (including put-first target restrictions, local file UTF-8/secret checks, duplicate targets, ambiguous `--put-file` specs, and targets outside every registered workspace) |
-| 7 | `--steer` not sent because PI WEB was unreachable (steer is never queued) |
+| 6 | package validation error (including put-first target restrictions, local file UTF-8/secret checks, duplicate targets, ambiguous `--put-file` specs, and targets outside every registered workspace) or `watch ack` validation error (`--dry-run`/`--on-terminal` combined with ack, or an empty id list) |
+| 7 | `--steer` not sent because preflight failed (PI WEB unreachable, unexpected fetch error, or malformed response; steer is never queued) |
 
 ## Design
 

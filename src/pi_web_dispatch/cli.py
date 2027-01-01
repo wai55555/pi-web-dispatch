@@ -34,7 +34,8 @@ Data files live in the data directory:
 
 Exit codes:
   0  ok (accepted, duplicate detected, dry-run, collect/status/flush/doctor/watch ok)
-  1  watch cycle recorded errors (details in its JSON output)
+  1  watch cycle recorded errors (details in its JSON output), or watch ack
+     returned 1 (not_pending ids, missing/invalid state, or ack inside a hook)
   2  --wait timed out (the dispatch itself was accepted; state stays "sent")
   3  configuration error (unknown project, unregistered/missing session,
      model mismatch, active /goal, doctor could not reach pi-web), an
@@ -43,7 +44,9 @@ Exit codes:
   4  queued (destination busy, or max_active reached, or pi-web unreachable)
   5  send outcome unknown (recorded as "unknown"; never resent automatically)
   6  package validation error (including put-first target/local file checks)
-  7  steer not sent (pi-web unreachable; --steer is never queued)
+     or watch ack validation error (--dry-run/--on-terminal with ack, no ids)
+  7  steer not sent because preflight failed (pi-web unreachable, unexpected
+     fetch error, or malformed response; --steer is never queued)
 """
 import argparse
 import concurrent.futures
@@ -890,13 +893,15 @@ SECRET_PATTERNS = [
     re.compile(r"AKIA[A-Z0-9]{16}"),
 ]
 
+# Keep the "exactly one of" wording on status: it guards against verbatim
+# copying of the choice alternatives (observed failure); do not remove it.
 REPORT_BLOCK_SPEC = """\
 [pi-dispatch-report] id:{dispatch_id}
 status: <exactly one of done|partial|blocked>
-commits: <sha, ...> | none
-tests: <summary of tests run and their results> | not-run
-decisions: <finding-id>=adopted | <finding-id>=rejected:<reason>, separated by ; | none
-unresolved: <remaining items, separated by ;> | none"""
+commits:<sha,...|none>
+tests:<summary|not-run>
+decisions:<ID=adopted|ID=rejected:reason;...|none>
+unresolved:<items;...|none>"""
 
 
 class ConfigError(Exception):
@@ -965,7 +970,7 @@ def build_package(dispatch_id, dtype, project, base, content_hash, body):
     are ledger-recording arguments and are not put in the package.
     """
     return (f"{body.rstrip()}\n\n"
-            "End the final report with the following block:\n"
+            "End the report with:\n"
             + REPORT_BLOCK_SPEC.format(dispatch_id=dispatch_id)
             + f"\n(hash:{content_hash[:12]})\n")
 
@@ -1018,11 +1023,10 @@ def build_goal_message(dispatch_id, goal_path, content_hash, body=""):
     return (
         f"/goal Read {goal_path} and complete the work exactly as instructed there.\n\n"
         + verify
-        + "On completion, include the following structured block, filled in "
-        "with values and keeping the exact line format, in the goal_complete "
-        "summary (not in final text). If you cannot complete the work or need "
-        "a decision, write status: blocked with the reason in the summary "
-        "and stop:\n"
+        + "On completion, fill in the following block with values and include "
+        "it at the end of the goal_complete summary (not in final text). If "
+        "you cannot complete the work, write status: blocked with the reason "
+        "in the summary and stop:\n"
         + REPORT_BLOCK_SPEC.format(dispatch_id=dispatch_id).replace("  ", "")
         + f"\n(hash:{content_hash[:12]})\n"
     )
@@ -1097,11 +1101,10 @@ def build_goal_put_first_message(dispatch_id, goal_path, manifest_path,
         "file exists with the recorded sha256 and byte count. If the manifest "
         "is missing, or any file is absent or does not match, do no work and "
         "finish blocked with the reason.\n\n"
-        "On completion, include the following structured block, filled in "
-        "with values and keeping the exact line format, in the goal_complete "
-        "summary (not in final text). If you cannot complete the work or need "
-        "a decision, write status: blocked with the reason in the summary "
-        "and stop:\n"
+        "On completion, fill in the following block with values and include "
+        "it at the end of the goal_complete summary (not in final text). If "
+        "you cannot complete the work, write status: blocked with the reason "
+        "in the summary and stop:\n"
         + REPORT_BLOCK_SPEC.format(dispatch_id=dispatch_id).replace("  ", "")
         + f"\n(hash:{content_hash[:12]})\n"
     )
@@ -1764,7 +1767,7 @@ def apply_message(session, cwd, text, streaming_behavior=None,
 
 def preflight(project_key, proj, states, steer=False):
     """Pre-send checks. Returns (outcome, reason) where outcome is one of
-    "ok" | "queue" | "missing" | "model-mismatch"
+    "ok" | "queue" | "missing" | "model-mismatch" | "cwd-mismatch"
     (unreachability is raised as an exception). With steer=True, only the
     existence and model checks apply; busy/max_active are bypassed.
     """
@@ -1781,15 +1784,9 @@ def preflight(project_key, proj, states, steer=False):
         return "queue", runtime_error
     statuses = fetch_statuses()  # raises if unreachable; caller handles it
     entry = statuses.get(session)
-    if entry is None:
-        # Not in statuses: confirm existence by fetching messages (tail only)
-        try:
-            fetch_messages(session, proj["cwd"], limit=1)
-        except Exception:
-            return "missing", "session does not exist"
-    elif not isinstance(entry, dict):
+    if entry is not None and not isinstance(entry, dict):
         return "queue", "session status entry is malformed"
-    else:
+    if isinstance(entry, dict):
         activity = entry.get("activity")
         if activity is not None and not isinstance(activity, dict):
             return "queue", "session status activity is malformed"
@@ -1797,6 +1794,24 @@ def preflight(project_key, proj, states, steer=False):
             phase = activity.get("phase")
             if phase is not None and not isinstance(phase, str):
                 return "queue", "session status activity phase is malformed"
+    # Even when the session is in statuses, verify messages can be fetched
+    # with the registry cwd: a cwd mismatch yields 404 and would otherwise
+    # dispatch into a state collect cannot read back.
+    try:
+        fetch_messages(session, proj["cwd"], limit=1)
+    except urllib.error.HTTPError as e:
+        if e.code == 404 and entry is not None:
+            return "cwd-mismatch", (
+                f"could not fetch session messages at registry cwd "
+                f"{proj['cwd']} (404); the actual session cwd may differ "
+                "from the registry cwd; fix the registry")
+        if entry is None:
+            return "missing", "session does not exist"
+        raise
+    except Exception:
+        if entry is None:
+            return "missing", "session does not exist"
+        raise
     expected_model = proj.get("expected_model")
     if expected_model:
         if entry is None:
@@ -2311,6 +2326,72 @@ def _marker_ctx_suffix(line):
                 or _CLOSING_SUFFIX_RE.fullmatch(stripped))
 
 
+def _attach_body_excerpt(report, lines, idx):
+    """Attach the report body excerpt for thin reports only.
+
+    Thin reports (commits/decisions/unresolved none, tests not-run or
+    empty) are often investigation notes where the prose body is the real
+    content; rich reports are left unchanged to avoid duplication.
+    """
+    def bare(value):
+        # Models sometimes copy the trailing (hash:...) line into the last
+        # field; drop it before comparing field values.
+        value = re.sub(r"\(hash:[0-9a-fA-F]+\)", "", value or "").strip()
+        if value.startswith("<") and value.endswith(">"):
+            return ""  # verbatim template placeholder, not real content
+        return value
+
+    thin = (bare(report.get("commits", "none")) in ("none", "")
+            and bare(report.get("decisions", "none")) in ("none", "")
+            and bare(report.get("unresolved", "none")) in ("none", "")
+            and bare(report.get("tests", "not-run")) in (
+                "not-run", "none", ""))
+    if not thin:
+        return
+    prefix_lines = list(lines[:idx])
+    # Drop earlier report blocks and template echoes (from a marker line
+    # through its report-like lines and standalone hash line) so they do
+    # not occupy the excerpt, without discarding ordinary prose that merely
+    # mentions a marker or starts with a field-like word. A real earlier
+    # report resets the body boundary; a template echo (placeholders with
+    # angle brackets) only removes its own lines so prose before it stays.
+    hash_line_re = re.compile(r"^\(hash:[0-9a-fA-F]+\)$")
+    filtered = []
+    i = 0
+    while i < len(prefix_lines):
+        line = prefix_lines[i]
+        if line.lstrip().startswith(REPORT_MARKER):
+            block = [line]
+            i += 1
+            while i < len(prefix_lines):
+                nxt = prefix_lines[i]
+                stripped = nxt.strip()
+                if (not stripped
+                        or _REPORT_FIELD_LINE_RE.match(nxt)
+                        or _dedicated_id_token(nxt) is not None
+                        or nxt.lstrip().startswith(REPORT_MARKER)
+                        or hash_line_re.match(stripped)):
+                    block.append(nxt)
+                    i += 1
+                    continue
+                break
+            is_echo = any("<" in b for b in block)
+            if not is_echo:
+                filtered = []
+            continue
+        filtered.append(line)
+        i += 1
+    prefix_lines = filtered
+    marker_line = lines[idx] if 0 <= idx < len(lines) else ""
+    pos = marker_line.find(REPORT_MARKER)
+    prefix = marker_line[:pos] if pos > 0 else ""
+    if prefix.strip():
+        prefix_lines.append(prefix)
+    body = "\n".join(prefix_lines).strip()
+    if body:
+        report["body_excerpt"] = body[:600] + ("…" if len(body) > 600 else "")
+
+
 def _parse_report_with_markers(lines, marker_indices, dispatch_id,
                                return_line=False):
     id_re = _report_id_re(dispatch_id)
@@ -2464,6 +2545,7 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id,
         norm = STATUS_SYNONYMS.get(raw.lower())
         if norm:
             report["status"] = norm
+            _attach_body_excerpt(report, lines, idx)
             result_report = report
             selected_line = idx
             prior_valid = True
@@ -2475,6 +2557,7 @@ def _parse_report_with_markers(lines, marker_indices, dispatch_id,
                ("commits", "tests", "decisions", "unresolved")):
             report["status_raw"] = raw
             report["status"] = "partial"
+            _attach_body_excerpt(report, lines, idx)
             result_report = report
             selected_line = idx
             prior_valid = True
@@ -3826,7 +3909,7 @@ def _cmd_send_locked(args):
                 print(f"ERROR: pi-web unreachable: {pe}; steer not sent "
                       "(not queued)", file=sys.stderr)
                 return 7
-            if outcome in ("missing", "model-mismatch"):
+            if outcome in ("missing", "model-mismatch", "cwd-mismatch"):
                 suffix = ("not recreated automatically"
                           if outcome == "missing" else "nothing was sent")
                 print(f"ERROR: {reason} (project {args.project}, "
@@ -3841,7 +3924,7 @@ def _cmd_send_locked(args):
             outcome, reason = preflight(args.project, proj, states)
         except Exception:
             outcome, reason = None, None
-        if outcome in ("missing", "model-mismatch"):
+        if outcome in ("missing", "model-mismatch", "cwd-mismatch"):
             suffix = ("not recreated automatically"
                       if outcome == "missing" else "nothing was sent")
             print(f"ERROR: {reason} (project {args.project}, "
@@ -3899,11 +3982,24 @@ def _cmd_send_locked(args):
             print(f"ERROR: pi-web unreachable: {e}; steer not sent (not queued)",
                   file=sys.stderr)
             return 7
-        if outcome in ("missing", "model-mismatch"):
+        if outcome in ("missing", "model-mismatch", "cwd-mismatch"):
             suffix = "not recreated automatically" if outcome == "missing" else "nothing was sent"
             print(f"ERROR: {reason} (project {args.project}, "
                   f"session={proj['session']}); {suffix}", file=sys.stderr)
             return 3
+        try:
+            fetch_messages(proj["session"], proj["cwd"], limit=1)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                print(f"ERROR: could not fetch session messages at registry "
+                      f"cwd {proj['cwd']} (404); the actual session cwd may "
+                      "differ from the registry cwd; fix the registry before "
+                      "retrying", file=sys.stderr)
+                return 3
+        except Exception:
+            # 404 stops a steer; other errors in this extra check do not
+            # block it (preflight already handled unreachable cases).
+            pass
         if not ledger_gate():
             return 1
         result = deliver(dispatch_id, args.project, proj, args.type, args.base,
@@ -3951,7 +4047,7 @@ def _cmd_send_locked(args):
                       history_snapshot=send_history_snapshot)
         print(f"QUEUED: dispatch {dispatch_id} queued (pi-web unreachable)")
         return 4
-    if outcome in ("missing", "model-mismatch"):
+    if outcome in ("missing", "model-mismatch", "cwd-mismatch"):
         suffix = "not recreated automatically" if outcome == "missing" else "nothing was sent"
         print(f"ERROR: {reason} (project {args.project}, session={proj['session']}); "
               f"{suffix}", file=sys.stderr)
@@ -3976,7 +4072,7 @@ def _cmd_send_locked(args):
                       history_snapshot=send_history_snapshot)
             print(f"QUEUED: dispatch {dispatch_id} queued (pi-web unreachable)")
             return 4
-        if outcome in ("missing", "model-mismatch"):
+        if outcome in ("missing", "model-mismatch", "cwd-mismatch"):
             print(f"ERROR: {reason} (project {args.project}, "
                   f"session={proj['session']}); nothing was sent",
                   file=sys.stderr)
@@ -5340,6 +5436,10 @@ def build_parser():
     p.add_argument("--dry-run", action="store_true",
                    help="report queued count and pending transitions without "
                         "side effects or running hooks")
+    p.add_argument("command", nargs="?", choices=["ack"],
+                   help="ack: mark terminal alerts as acknowledged")
+    p.add_argument("dispatch_ids", nargs="*",
+                   help="dispatch ids to ack with `watch ack`")
     p.set_defaults(func=cmd_watch)
 
     p = sub.add_parser("register-session",
@@ -5355,6 +5455,30 @@ def build_parser():
 
 def cmd_watch(args):
     from . import watch
+    if getattr(args, "command", None) == "ack":
+        if getattr(args, "dry_run", False):
+            raise ValidationError("watch ack cannot be combined with --dry-run")
+        if getattr(args, "on_terminal", None) is not None:
+            raise ValidationError(
+                "watch ack cannot be combined with --on-terminal")
+        ids = list(getattr(args, "dispatch_ids", []) or [])
+        if not ids:
+            raise ValidationError("watch ack requires at least one dispatch id")
+        if watch.in_watch_hook():
+            print("ERROR: watch ack cannot run from inside --on-terminal "
+                  "hook; ack after the hook returns", file=sys.stderr)
+            return 1
+        try:
+            _ensure_dirs()
+            lock_path = locks_dir() / "watch.lock"
+            with _writer_lock(lock_path):
+                result = watch.ack(ids)
+        except Exception as e:
+            print(f"ERROR: watch ack failed: {type(e).__name__}: {e}",
+                  file=sys.stderr)
+            return 1
+        print(json.dumps(result, ensure_ascii=True))
+        return 1 if result.get("not_pending") else 0
     if args.on_terminal is not None and not args.on_terminal.strip():
         raise ValidationError("--on-terminal must not be empty")
     result = watch.run_cycle(dry_run=args.dry_run,

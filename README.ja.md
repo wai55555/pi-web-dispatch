@@ -19,7 +19,9 @@ Claude Code、Grok Build、あるいは単なるスクリプトやスケジュ�
   固定の Pi セッションと作業ディレクトリに対応付けます。記憶頼みの
   セッションID直指定はありません。
 - **送出前確認（preflight）。** セッションの存在、idle 状態、想定モデル
-  （任意）、プロジェクトの `max_active` 上限を確認してから送ります。
+  （任意）、プロジェクトの `max_active` 上限に加え、registry の cwd で
+  メッセージを取得できることを確認してから送ります（statuses にある
+  セッションで 404 なら `cwd-mismatch` として送出前に終了コード 3）。
   宛先が稼働中なら割り込まずキューに入れます。
 - **冪等性。** 同一内容（プロジェクト＋base＋本文）は、前回の dispatch が
   未終了の間は二度送りません。台帳とセッション既存メッセージの両方で
@@ -39,10 +41,15 @@ Claude Code、Grok Build、あるいは単なるスクリプトやスケジュ�
   1セッションの先読み失敗はその dispatch に隔離されます。
 - **報告契約。** 各パッケージの末尾に構造化ブロック
   （`status / commits / tests / decisions / unresolved`）を必須とし、
-  `collect` が機械解析します。各フィールドは別行でも、マーカー後の同じ
+  簡潔な雛形を `collect` が機械解析します。各フィールドは別行でも、マーカー後の同じ
   1行にすべて並んでも解析されます（次のマーカーまでをフィールド名で
   分割し、`status`/`commits`/`tests`/`decisions`/`unresolved` の正規順
   のみを採用するため、自由文値中の前のフィールド名は分割されません）。
+  薄い報告（`commits`/`decisions`/`unresolved` が none、`tests` が
+  not-run/空）にはブロック前の本文冒頭600字を `body_excerpt` として
+  添えます（超過時は省略記号）。旧報告ブロック・テンプレートエコーや
+  単独の `(hash:...)` 行は除外し、verbatim の `<...>` プレースホルダは
+  空欄扱い、欄値中の hash マーカーは薄さ判定前に除去します。
   ブロックの無い返信では猶予期間中は状態が進まず、猶予経過後に
   `abandoned`（no-report）へ終端化されます。
 - **`/goal` モード。** 長い仕様実装向けに、ヘッダなしの `/goal <パス>`
@@ -62,7 +69,10 @@ Claude Code、Grok Build、あるいは単なるスクリプトやスケジュ�
   ことがありません。報告契約はなく、`max_active` 枠も占有しません
   （終端状態 `steered`）。セッション不存在・`expected_model` 不一致の
   検査は引き続き適用されます（セッションが statuses に無く
-  `expected_model` を確認できない場合も steer は止まります）。
+  `expected_model` を確認できない場合も steer は止まります）。registry
+  cwd 不一致（messages 404）は終了コード 3 で steer を止め、preflight
+  失敗（PI WEB 到達不可・予期しない取得エラー・不正なレスポンス）は
+  終了コード 7 で止まります。
 - **fail-closed なガード。** 秘密情報らしきパターンを含む本文は拒否します。
   結果を確認できない送信は `unknown` として記録し、自動再送しません
   （`collect` がセッション内の dispatch id で確定させます）。未完了の
@@ -201,6 +211,25 @@ idle なセッションから返信を collect し、
 終端遷移を JSON として出力します。`watch --on-terminal CMD`
 は遷移ごとに CMD を実行し、遷移 JSON を stdin に渡すので、スケジューラや
 エージェントフックは実際に何かが終わったときだけ起きれば済みます。
+終端通知は ack 方式です：出した遷移は `pending`（`first_emit_at`・
+`last_emit_at`・`emits`）に入り、転送側が
+`pi-web-dispatch watch ack <dispatch_id>...` を実行するまで `notified` に
+移りません。ack が無ければ600秒ごとに `renotify: true` と `emits` 付きで
+再通知し、`--on-terminal` を再実行します。転送完了または処理済みを確認
+した後だけ ack してください。転送依頼を渡しただけで転送していない場合は
+pending のままにします。`--on-terminal` フックの内側から `watch ack` を
+実行しないでください（フック実行中は watch ロックが保持されており、
+フック子プロセスには `PI_WEB_DISPATCH_WATCH_IN_HOOK` が設定されるため、
+内側の ack はロック待ちに入らず即座にエラーになります。真と解釈される
+値は `1`/`true`/`yes`/`on` のみで、フック復帰後に非同期 relay が ack する
+構成では `PI_WEB_DISPATCH_WATCH_IN_HOOK` を unset するか `0`/`false` に
+してください）。フック外の
+`watch ack` は watch ロックを待って取得し、pending に無い id を通知済みに
+せず、二重 ack は成功扱いです。`watch ack` は `--dry-run`・
+`--on-terminal`・id なしを検証エラーとして拒否します。not_pending の id
+が含まれる場合や状態ファイル不在・不正時は非ゼロ終了しますが、同じ呼び
+出し内の pending の id は通知済みとして書き込まれます（部分成功）。
+未知の id は通知済みになりません。
 flush は手動 `flush` とロックで排他されます。send と flush は冪等性確認・
 preflight・送出まで共通の send ロックで直列化されます（`--save-first` は
 再入可能、`--wait` 中は待機前にロックを解放（入れ子の save-first wait も
@@ -347,13 +376,13 @@ sha256 とバイト数を確認するよう指示します（不一致・不在�
 | コード | 意味 |
 |---|---|
 | 0 | 正常（受理・重複検出・dry-run・collect/status/flush/watch/doctor 正常） |
-| 1 | エラー記録（`watch`/`status` のエラーは JSON/stderr 出力で台帳読み取りエラー、orphan キュー、キュー一覧エラー含む。`send` は読み取りエラー時に非 dry-run の適用を拒否し dry-run でも明示エラー。`collect`/`flush` は台帳読み取りエラー、キュー一覧・隔離回復・マーカーエラー、台帳不在時のキュー保持、orphan 除去の明示、エラー付きで保持またはスキップした不正キュー項目、queued 状態が台帳に残る bad-meta 保持を含む） |
+| 1 | エラー記録（`watch`/`status` のエラーは JSON/stderr 出力で台帳読み取りエラー、orphan キュー、キュー一覧エラー含む。`watch ack` は not_pending の id、watch state の不在・不正、`--on-terminal` フック内からの ack 実行で終了コード 1。`send` は読み取りエラー時に非 dry-run の適用を拒否し dry-run でも明示エラー。`collect`/`flush` は台帳読み取りエラー、キュー一覧・隔離回復・マーカーエラー、台帳不在時のキュー保持、orphan 除去の明示、エラー付きで保持またはスキップした不正キュー項目、queued 状態が台帳に残る bad-meta 保持を含む） |
 | 2 | `--wait` タイムアウト。dispatch 自体は受理済みで `sent` のまま |
-| 3 | `send`／`--steer`／`doctor` 経路の設定エラー（未知のプロジェクト、セッション未登録・不存在、`expected_model` 不一致、未完了 `/goal`、doctor 到達不可）、send/steer での PI WEB による適用拒否（`refused`：未達が確定。再送前にセッションを復旧または置き換える）、または send／`--dry-run` での put-first 配置失敗・ターゲット競合（`/goal` は未送出。メッセージ読み取りには末尾・ページング上限が適用） |
+| 3 | `send`／`--steer`／`doctor` 経路の設定エラー（未知のプロジェクト、セッション未登録・不存在、registry cwd 不一致、`expected_model` 不一致、未完了 `/goal`、doctor 到達不可）、send/steer での PI WEB による適用拒否（`refused`：未達が確定。再送前にセッションを復旧または置き換える）、または send／`--dry-run` での put-first 配置失敗・ターゲット競合（`/goal` は未送出。メッセージ読み取りには末尾・ページング上限が適用） |
 | 4 | キュー投入（宛先 busy、`max_active` 到達、PI WEB 到達不可） |
 | 5 | 送信結果不明。`unknown` として記録し、自動再送しない |
-| 6 | パッケージ検証エラー（put-first のターゲット制約、ローカルファイルの UTF-8・秘密情報検査、重複ターゲット、曖昧な `--put-file` 指定、登録済み workspace 外のターゲットを含む） |
-| 7 | PI WEB 到達不可により `--steer` を未送出（steer はキューに入らない） |
+| 6 | パッケージ検証エラー（put-first のターゲット制約、ローカルファイルの UTF-8・秘密情報検査、重複ターゲット、曖昧な `--put-file` 指定、登録済み workspace 外のターゲットを含む）または `watch ack` の検証エラー（ack と `--dry-run`／`--on-terminal` の併用、id なし） |
+| 7 | preflight 失敗（PI WEB 到達不可・予期しない取得エラー・不正なレスポンス）により `--steer` を未送出（steer はキューに入らない） |
 
 ## 設計
 

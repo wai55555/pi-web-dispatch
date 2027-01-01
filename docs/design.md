@@ -106,6 +106,27 @@ There is no daemon. A scheduler or orchestrator loop runs `collect`, then
 `flush`, then decides the next `send`. The ledger is the only memory between
 runs.
 
+Watch terminal alerts are ack-based: transitions emitted by `watch` enter
+`pending` (first_emit_at/last_emit_at/emits) and move to `notified` only
+after `pi-web-dispatch watch ack <dispatch_id>...`. Unacked alerts
+renotify every 600 seconds with `renotify`/`emits` and re-run
+`--on-terminal`; pending emits are only advanced when a hook actually
+runs (deferred/never-run hooks keep their first-delivery count), and a
+manual hook-less watch cycle preserves `hook_deferred` retries and their
+pending timer while still creating/advancing a pending entry for
+manually delivered deferred ids so they can be acked (markers match the
+actual delivery count). Ack waits for the watch lock, ignores ids that
+are not pending (without marking them notified; the CLI exits nonzero
+when any id is not pending, and pending ids in a mixed call are still
+acknowledged and written as a partial success), rejects
+`--dry-run`/`--on-terminal`/no-id invocations as validation errors, and
+treats a repeated ack as success. `ack` from inside an `--on-terminal`
+hook is refused immediately (the hook subprocess has
+`PI_WEB_DISPATCH_WATCH_IN_HOOK` set; only `1`/`true`/`yes`/`on` count as
+true, and an asynchronous relay that acks after the hook returns must
+unset it or set it to `0`/`false`) instead of deadlocking on the held
+watch lock; ack only after the hook returns.
+
 ## Registry
 
 ```json
@@ -150,10 +171,10 @@ A normal dispatch is a fixed structure: header, body, report-contract footer.
 Report contract: ...
   [pi-dispatch-report] id:<dispatch_id>
   status: <exactly one of done|partial|blocked>
-  commits: <sha, ...> | none
-  tests: <summary of tests run and their results> | not-run
-  decisions: <finding-id>=adopted | <finding-id>=rejected:<reason>, separated by ; | none
-  unresolved: <remaining items, separated by ;> | none
+  commits:<sha,...|none>
+  tests:<summary|not-run>
+  decisions:<ID=adopted|ID=rejected:reason;...|none>
+  unresolved:<items;...|none>
 ```
 
 - `dispatch_id` is a random 16-hex id. The idempotency key is separate: a
@@ -178,7 +199,18 @@ Report contract: ...
 - `collect` advances a dispatch to `replied` only when this block is present
   with a single status value. The contract template itself
   (`status: <exactly one of done|partial|blocked>`, or the copied choice
-  notation) is never mistaken for a reply.
+  notation) is never mistaken for a reply. A thin report (commits,
+  decisions, and unresolved all `none`; tests `not-run`, `none`, or empty)
+  carries the first 600 characters of the prose before the block as
+  `body_excerpt` (with `…` when longer); rich reports do not, to avoid
+  duplication. A trailing `(hash:...)` marker copied into a field value is
+  stripped before the thin check, verbatim `<...>` template placeholders
+  count as empty, and earlier report blocks / template echoes (from a
+  marker line through its report-like lines and standalone hash line) are
+  removed so they do not occupy the excerpt; ordinary prose that merely
+  mentions a marker or starts with a field-like word is preserved. The
+  excerpt is stored in the ledger report and included in watch terminal
+  payloads.
 - Bodies containing secret-like patterns (common token/key shapes) are
   rejected before sending. Credentials do not belong in packages.
 
@@ -268,8 +300,17 @@ retroactively considered.
    than the tail may be missed. Collect/reconcile history reads are paged
    from the tail; their classification semantics remain unchanged.
 3. Preflight: session registered and existing, expected model matches,
-   session idle, unfinished count below `max_active`. Busy or full means
-   queue, not interrupt.
+   session idle, unfinished count below `max_active`, and messages are
+   fetchable with the registry cwd (`limit=1`). Malformed status entries
+   are reported as queue before the cwd fetch check. A 404 for a session
+   that is present in statuses is a `cwd-mismatch` (exit 3, nothing placed
+   or sent); a session absent from statuses with a failed fetch is
+   `missing`, and other fetch failures surface as unreachable. Busy or full
+   means queue, not interrupt. `--steer` runs the same check before
+   delivery (404 stops it; after preflight succeeds, a non-404 error in the
+   extra check is ignored, while preflight itself exits 7 when PI WEB is
+   unreachable), and flush holds queued entries whose preflight returns
+   `cwd-mismatch`.
 4. Take the per-session lock, read seq state, send via `operations/apply`.
    Seq drift resynchronizes from `standing.appliedThrough`. Seq state is
    written atomically (tmp + rename).
@@ -590,8 +631,8 @@ Before starting, verify that the sha256 of <goal-path> (newlines normalized
 to LF) equals <hash>. If the file is missing or does not match, do not
 start work; write status: blocked with the reason in the summary and stop.
 
-On completion, include the following structured block ... in the
-goal_complete summary (not in final text). ...
+On completion, fill in the following block with values and include it at
+the end of the goal_complete summary (not in final text). ...
 [pi-dispatch-report] id:<dispatch_id>
 ...
 (hash:<hash12>)
@@ -706,9 +747,10 @@ Design points, each from an observed failure mode:
 
 | Situation | Handling |
 |---|---|
-| PI WEB unreachable | Queue the package; retry next cycle (for `--steer`, not sent, not queued, exit 7) |
+| PI WEB unreachable | Queue the package; retry next cycle (for `--steer`, or any preflight failure that cannot verify it: not sent, not queued, exit 7) |
 | Session busy / human using it | Queue; do not interrupt |
 | Session does not exist | Stop and report; never recreate automatically |
+| Registry cwd differs from the session (messages 404) | `cwd-mismatch`: stop before dispatch (exit 3); put-first places nothing; steer stops; flush holds |
 | Model differs from `expected_model` | Stop; nothing sent |
 | Unfinished `/goal` in session | Stop (send) / hold (flush) |
 | put-first placement failure | Abort with exit 3; no `/goal` sent; never fall back to save-first |
@@ -731,8 +773,10 @@ applies the message with `streamingBehavior: "steer"`, so a correction
 joins the running turn at the next injection point (on an idle session it
 is a normal prompt). Missing sessions and `expected_model` mismatches
 still stop it; if `expected_model` is set but the session is absent from
-statuses, the model cannot be verified and a steer is not sent. If PI WEB
-is unreachable, a steer is not sent and not queued (exit 7). The message
+statuses, the model cannot be verified and a steer is not sent. If
+preflight cannot verify the steer (PI WEB unreachable, an unexpected
+fetch error, or a malformed response), a steer is not sent and not queued
+(exit 7). The message
 carries no report contract — the correction is absorbed into the running
 turn's final report — and the ledger event is the terminal `steered`
 state, occupying no slot. `--goal`, `--save-first`, and `--wait` cannot

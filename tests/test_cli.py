@@ -8,6 +8,7 @@ import shlex
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 from pathlib import Path
 
@@ -209,6 +210,31 @@ def test_build_package_body_first_and_footer():
     assert "decisions:" in pkg
     assert "status: <exactly one of done|partial|blocked>" in pkg
     assert lines[-1] == f"(hash:{ch[:12]})"
+
+
+def test_report_template_is_slim_and_keeps_single_choice_wording():
+    template = pd.REPORT_BLOCK_SPEC
+    assert "status: <exactly one of done|partial|blocked>" in template
+    assert "commits:<sha,...|none>" in template
+    assert "tests:<summary|not-run>" in template
+    assert "decisions:<ID=adopted|ID=rejected:reason;...|none>" in template
+    assert "unresolved:<items;...|none>" in template
+    ch = pd.compute_content_hash("demo-app", "abc1234", "body text")
+    pkg = pd.build_package("deadbeefcafe1234", "review-fix", "demo-app",
+                           "abc1234", ch, "body text")
+    assert "End the report with:\n" in pkg
+    assert "End the final report with the following block:" not in pkg
+    goal = pd.build_goal_message("deadbeefcafe1234", "/tmp/goal.md", ch,
+                                 "body text")
+    assert "goal_complete summary" in goal
+    assert "not in final text" in goal
+    assert "status: blocked with the reason in the summary" in goal
+    assert "keeping the exact line format" not in goal
+    put_goal = pd.build_goal_put_first_message(
+        "deadbeefcafe1234", "/tmp/goal.md", "/tmp/goal.md.manifest.json", ch)
+    assert "goal_complete summary" in put_goal
+    assert "not in final text" in put_goal
+    assert "keeping the exact line format" not in put_goal
 
 
 def test_steer_message_asks_original_id_in_report():
@@ -938,10 +964,13 @@ def test_send_and_dry_run_fetch_only_message_tail(env, monkeypatch):
 
     monkeypatch.setattr(pd, "call", spy)
     assert pd.main(send_args(env["body"]) + ["--dry-run"]) == 0
-    assert paths and all("limit=400" in p for p in paths)
+    # idempotency check is limit=400, preflight cwd check is limit=1
+    assert paths and all(("limit=400" in p or "limit=1" in p)
+                         for p in paths)
     paths.clear()
     assert pd.main(send_args(env["body"])) == 0
-    assert paths and all("limit=400" in p for p in paths)
+    assert paths and all(("limit=400" in p or "limit=1" in p)
+                         for p in paths)
 
 
 def test_preflight_existence_check_fetches_limit_one(env, monkeypatch):
@@ -958,6 +987,80 @@ def test_preflight_existence_check_fetches_limit_one(env, monkeypatch):
     assert pd.main(send_args(env["body"])) == 0
     assert any("limit=1" in p for p in paths)
     assert any("limit=400" in p for p in paths)
+
+
+def test_preflight_cwd_mismatch_when_messages_404(env, monkeypatch):
+    monkeypatch.setattr(pd, "fetch_statuses",
+                        lambda: {"sess-1": {"sessionId": "sess-1",
+                                            "isStreaming": False,
+                                            "activity": {"phase": "idle"}}})
+
+    def _404(session, cwd, limit=None):
+        raise urllib.error.HTTPError("url", 404, "Not Found", None, None)
+
+    monkeypatch.setattr(pd, "fetch_messages", _404)
+    proj = {"session": "sess-1", "cwd": "/home/user/projects/demo-app",
+            "max_active": 1}
+    outcome, reason = pd.preflight("demo-app", proj, {})
+    assert outcome == "cwd-mismatch"
+    assert "/home/user/projects/demo-app" in reason
+
+
+def test_preflight_missing_when_no_status_and_messages_fail(monkeypatch):
+    monkeypatch.setattr(pd, "fetch_statuses", lambda: {})
+
+    def _fail(session, cwd, limit=None):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(pd, "fetch_messages", _fail)
+    proj = {"session": "sess-1", "cwd": "/home/user/projects/demo-app",
+            "max_active": 1}
+    outcome, _ = pd.preflight("demo-app", proj, {})
+    assert outcome == "missing"
+
+
+def test_preflight_ok_when_messages_fetchable(monkeypatch):
+    monkeypatch.setattr(pd, "fetch_statuses",
+                        lambda: {"sess-1": {"sessionId": "sess-1",
+                                            "isStreaming": False,
+                                            "activity": {"phase": "idle"}}})
+    monkeypatch.setattr(pd, "fetch_messages",
+                        lambda session, cwd, limit=None: [])
+    proj = {"session": "sess-1", "cwd": "/home/user/projects/demo-app",
+            "max_active": 1}
+    outcome, _ = pd.preflight("demo-app", proj, {})
+    assert outcome == "ok"
+
+
+def test_send_cwd_mismatch_stops_before_put_first_placement(env, monkeypatch):
+    spec = env["tmp"] / "spec.md"
+    spec.write_text("spec", encoding="utf-8")
+    monkeypatch.setattr(pd, "fetch_messages",
+                        lambda session, cwd, **kw: (_ for _ in ()).throw(
+                            urllib.error.HTTPError("url", 404, "Not Found",
+                                                    None, None)))
+    rc = pd.main(put_first_args(
+        env, [(spec, "/home/user/projects/demo-app/spec.md")]))
+    assert rc == 3
+    assert env["fake"].ws_puts == []
+    assert env["fake"].apply_count == 0
+
+
+def test_flush_holds_cwd_mismatch_queue(env, monkeypatch):
+    env["fake"].streaming = True
+    env["fake"].add_session("sess-1")
+    assert pd.main(send_args(env["body"])) == 4
+    env["fake"].set_idle("sess-1")
+
+    def _404_on_preflight(session, cwd, limit=None):
+        if limit == 1:
+            raise urllib.error.HTTPError("url", 404, "Not Found", None, None)
+        return []
+
+    monkeypatch.setattr(pd, "fetch_messages", _404_on_preflight)
+    assert pd.main(["flush"]) == 0
+    assert env["fake"].apply_count == 0
+    assert list((env["tmp"] / "queue").glob("*.json"))
 
 
 def test_wait_polling_fetches_only_message_tail(env, monkeypatch):
@@ -1082,6 +1185,68 @@ def test_collect_single_line_report_replied(env):
     assert st["state"] == "replied"
     assert st["report"]["commits"] == "abc1234"
     assert st["report"]["unresolved"] == "none"
+
+
+def test_parse_report_thin_fields_carry_body_excerpt():
+    text = ("Checked the live state. Usage is 39/10,000 and the original "
+            "is available.\n\n"
+            "[pi-dispatch-report] id:0123456789abcdef status: done "
+            "commits: none tests: not-run decisions: none unresolved: none")
+    rep = pd.parse_report(text, "0123456789abcdef")
+    assert rep["status"] == "done"
+    assert "Checked the live state" in rep["body_excerpt"]
+    assert "Usage is 39/10,000" in rep["body_excerpt"]
+
+
+def test_parse_report_rich_fields_no_body_excerpt():
+    text = ("Implemented the change.\n\n"
+            "[pi-dispatch-report] id:0123456789abcdef status: done "
+            "commits: abc1234 tests: pytest 10 passed decisions: none "
+            "unresolved: none")
+    rep = pd.parse_report(text, "0123456789abcdef")
+    assert "body_excerpt" not in rep
+
+
+def test_parse_report_thin_excerpt_is_capped_with_ellipsis():
+    body = "x" * 750
+    text = (f"{body}\n\n"
+            "[pi-dispatch-report] id:0123456789abcdef\nstatus: done\n"
+            "commits: none\ntests: not-run\ndecisions: none\n"
+            "unresolved: none")
+    rep = pd.parse_report(text, "0123456789abcdef")
+    assert rep["body_excerpt"] == "x" * 600 + "…"
+
+
+def test_parse_report_thin_with_hash_line_in_unresolved():
+    text = ("Summary result: 437,187 items total.\n\n"
+            "[pi-dispatch-report] id:0123456789abcdef\nstatus: done\n"
+            "commits:none\ntests:not-run\ndecisions:none\n"
+            "unresolved:none\n(hash:e3e4bb897c54)")
+    rep = pd.parse_report(text, "0123456789abcdef")
+    assert "437,187 items" in rep["body_excerpt"]
+
+
+def test_parse_report_rich_fields_with_hash_does_not_get_excerpt():
+    text = ("Body prose.\n\n"
+            "[pi-dispatch-report] id:0123456789abcdef\nstatus: done\n"
+            "commits: abc1234 tests: ok decisions: none\n"
+            "unresolved: none (hash:e3e4bb897c54)")
+    rep = pd.parse_report(text, "0123456789abcdef")
+    assert "body_excerpt" not in rep
+
+
+def test_collect_thin_report_keeps_body_excerpt_in_ledger(env):
+    assert pd.main(send_args(env["body"])) == 0
+    did = _sent_dispatch_id(env)
+    env["fake"].inject_assistant(
+        "sess-1",
+        "Investigation result: all checks passed.\n\n"
+        f"[pi-dispatch-report] id:{did} status: done "
+        "commits: none tests: not-run decisions: none unresolved: none")
+    assert pd.main(["collect"]) == 0
+    st = pd.derive_states(pd.read_ledger())[did]
+    assert st["state"] == "replied"
+    assert "Investigation result" in st["report"]["body_excerpt"]
 
 
 # ---------------------------------------------------------------- collect paging
@@ -4939,6 +5104,15 @@ def test_send_fetch_failure_preflight_missing_or_model_mismatch(env, monkeypatch
     env["fake"].statuses["sess-1"]["model"] = {
         "provider": "provider-b", "id": "model-y"}
     (env["tmp"] / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+
+    def flaky_fetch(session, cwd, limit=None):
+        if session == "sess-missing":
+            raise RuntimeError("messages down")
+        if limit == 1:
+            return []
+        raise RuntimeError("messages down")
+
+    monkeypatch.setattr(pd, "fetch_messages", flaky_fetch)
     assert pd.main(send_args(env["body"])) == 3
 
 
@@ -6275,3 +6449,175 @@ def test_quoted_steer_marker_is_not_a_steer_message():
             quoted,
             _msg("assistant", _report_text_for(steer_id))]
     assert pd.find_steer_report(msgs, d1) is None
+
+
+def test_watch_ack_cli_pending_only_and_double_ack(env, capsys):
+    did = "a" * 16
+    state_path = env["tmp"] / "watch_state.json"
+    state_path.write_text(json.dumps({
+        "notified": [],
+        "last_collect": {},
+        "pending": {did: {"first_emit_at": 1000.0,
+                          "last_emit_at": 1000.0, "emits": 1}},
+    }), encoding="utf-8")
+    assert pd.main(["watch", "ack", did]) == 0
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out == {"acked": [did], "not_pending": []}
+    saved = json.loads(state_path.read_text())
+    assert did in saved["notified"] and did not in saved["pending"]
+    # double ack succeeds; an unknown id is reported and exits nonzero
+    assert pd.main(["watch", "ack", did]) == 0
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out == {"acked": [did], "not_pending": []}
+    assert pd.main(["watch", "ack", did, "b" * 16]) == 1
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out == {"acked": [did], "not_pending": ["b" * 16]}
+    saved = json.loads(state_path.read_text())
+    assert "b" * 16 not in saved["notified"]
+
+
+def test_watch_ack_cli_rejects_combination_and_empty_ids(env, capsys):
+    did = "a" * 16
+    state_path = env["tmp"] / "watch_state.json"
+    original = json.dumps({
+        "notified": [], "last_collect": {},
+        "pending": {did: {"first_emit_at": 1000.0,
+                          "last_emit_at": 1000.0, "emits": 1}},
+    })
+    state_path.write_text(original, encoding="utf-8")
+    for args in (["watch", "--dry-run", "ack", did],
+                 ["watch", "ack", did, "--dry-run"],
+                 ["watch", "--on-terminal", "notify", "ack", did],
+                 ["watch", "ack", did, "--on-terminal", "notify"],
+                 ["watch", "ack"]):
+        assert pd.main(args) == 6
+        capsys.readouterr()
+        assert state_path.read_text() == original
+        assert did in json.loads(state_path.read_text())["pending"]
+
+
+def test_watch_ack_cli_state_missing_or_invalid_nonzero(env, capsys):
+    did = "a" * 16
+    state_path = env["tmp"] / "watch_state.json"
+    assert pd.main(["watch", "ack", did]) == 1
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out == {"acked": [], "not_pending": [did]}
+    assert not state_path.exists()
+    state_path.write_text("not json", encoding="utf-8")
+    assert pd.main(["watch", "ack", did]) == 1
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out == {"acked": [], "not_pending": [did]}
+    assert state_path.read_text() == "not json"
+
+
+def test_watch_ack_cli_refuses_inside_hook_without_locking(env, monkeypatch,
+                                                          capsys):
+    did = "a" * 16
+    state_path = env["tmp"] / "watch_state.json"
+    original = json.dumps({
+        "notified": [], "last_collect": {},
+        "pending": {did: {"first_emit_at": 1000.0,
+                          "last_emit_at": 1000.0, "emits": 1}},
+    })
+    state_path.write_text(original, encoding="utf-8")
+    monkeypatch.setenv("PI_WEB_DISPATCH_WATCH_IN_HOOK", "1")
+
+    def no_lock(*a, **kw):
+        raise AssertionError("ack must not wait for the watch lock "
+                             "inside a hook")
+
+    monkeypatch.setattr(pd, "_writer_lock", no_lock)
+    assert pd.main(["watch", "ack", did]) == 1
+    err = capsys.readouterr().err
+    assert "inside --on-terminal hook" in err
+    assert state_path.read_text() == original
+
+
+def test_preflight_malformed_status_entry_before_cwd_check(env, monkeypatch):
+    monkeypatch.setattr(pd, "fetch_statuses", lambda: {"sess-1": "oops"})
+
+    def _404(session, cwd, limit=None):
+        raise urllib.error.HTTPError("url", 404, "Not Found", None, None)
+
+    monkeypatch.setattr(pd, "fetch_messages", _404)
+    proj = {"session": "sess-1", "cwd": "/home/user/projects/demo-app",
+            "max_active": 1}
+    outcome, reason = pd.preflight("demo-app", proj, {})
+    assert outcome == "queue" and "malformed" in reason
+
+
+def test_parse_report_thin_ignores_previous_report_and_template_echo():
+    did = "0123456789abcdef"
+    text = ("old prose that should not be the excerpt\n\n"
+            f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+            "commits: old\ntests: old\ndecisions: none\nunresolved: none\n\n"
+            "Actual investigation body before the final block.\n\n"
+            f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+            "commits: none\ntests: not-run\ndecisions: none\nunresolved: none")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done"
+    assert "Actual investigation body" in rep["body_excerpt"]
+    assert "old prose" not in rep["body_excerpt"]
+    assert "commits: old" not in rep["body_excerpt"]
+
+
+def test_parse_report_placeholder_fields_are_thin_and_get_excerpt():
+    did = "0123456789abcdef"
+    text = ("Investigation prose for a template-echo report.\n\n"
+            f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+            "commits:<sha,...|none>\ntests:<summary|not-run>\n"
+            "decisions:<ID=adopted|ID=rejected:reason;...|none>\n"
+            "unresolved:<items;...|none>")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done"
+    assert "Investigation prose" in rep["body_excerpt"]
+
+
+def test_parse_report_thin_keeps_prose_marker_and_field_like_lines():
+    did = "0123456789abcdef"
+    text = ("Summary prose line.\n"
+            "status: this is prose, not a report field\n"
+            "note: see [pi-dispatch-report] marker mention\n\n"
+            f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+            "commits: none\ntests: not-run\ndecisions: none\nunresolved: none")
+    rep = pd.parse_report(text, did)
+    assert "Summary prose line." in rep["body_excerpt"]
+    assert "status: this is prose" in rep["body_excerpt"]
+    assert "marker mention" in rep["body_excerpt"]
+
+
+def test_parse_report_thin_ignores_template_echo_hash_line():
+    did = "0123456789abcdef"
+    text = ("Investigation body before template echo.\n\n"
+            f"[pi-dispatch-report] id:<dispatch_id>\n"
+            "status: <exactly one of done|partial|blocked>\n"
+            "commits:<sha,...|none>\ntests:<summary|not-run>\n"
+            "decisions:<ID=adopted|ID=rejected:reason;...|none>\n"
+            "unresolved:<items;...|none>\n(hash:0123456789ab)\n\n"
+            f"[pi-dispatch-report] id:{did}\nstatus: done\n"
+            "commits: none\ntests: not-run\ndecisions: none\nunresolved: none")
+    rep = pd.parse_report(text, did)
+    assert rep["status"] == "done"
+    assert "Investigation body before template echo." in rep["body_excerpt"]
+    assert "(hash:" not in rep["body_excerpt"]
+
+
+def test_watch_ack_cli_partial_success_mixed_call(env, capsys):
+    did_a, did_b, did_c = "a" * 16, "b" * 16, "c" * 16
+    state_path = env["tmp"] / "watch_state.json"
+    state_path.write_text(json.dumps({
+        "notified": [], "last_collect": {},
+        "pending": {
+            did_a: {"first_emit_at": 1000.0,
+                    "last_emit_at": 1000.0, "emits": 1},
+            did_b: {"first_emit_at": 1000.0,
+                    "last_emit_at": 1000.0, "emits": 1},
+        },
+    }), encoding="utf-8")
+    assert pd.main(["watch", "ack", did_a, did_c]) == 1
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out == {"acked": [did_a], "not_pending": [did_c]}
+    saved = json.loads(state_path.read_text())
+    assert saved["notified"] == [did_a]
+    assert did_a not in saved["pending"] and did_b in saved["pending"]
+    assert did_c not in saved["notified"]
